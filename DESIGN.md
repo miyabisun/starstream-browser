@@ -1,0 +1,184 @@
+---
+version: alpha
+name: Sumi / Yuki (starstream-browser)
+description: Sumi（暗色・墨）とYuki（明色・雪）に基づく分離Workspaceブラウザ starstream-browser の意匠規則。
+colors:
+  surface: "#131517"
+  surface-subtle: "#1a1d20"
+  surface-raised: "#22262a"
+  surface-sunken: "#0e1012"
+  scrim: "rgba(0, 0, 0, 0.6)"
+  on-surface: "#eceff2"
+  muted: "#97a0aa"
+  border-subtle: "#2d3238"
+  border-control: "#6d757f"
+  hover: "rgba(255, 255, 255, 0.06)"
+  active: "rgba(255, 255, 255, 0.11)"
+  primary: "#7aa5d8"
+  on-primary: "#0d1a29"
+  primary-hover: "#92b7e2"
+  primary-subtle: "rgba(122, 165, 216, 0.16)"
+  link: "#7fb0e5"
+  success: "#4ac47c"
+  success-subtle: "#152d20"
+  on-success: "#0a2114"
+  warning: "#e5a93b"
+  warning-subtle: "#2d2310"
+  on-warning: "#211604"
+  danger: "#f26d6d"
+  danger-subtle: "#361a1b"
+  on-danger: "#290a0a"
+typography:
+  h1:
+    fontFamily: system-ui
+    fontSize: 20px
+    fontWeight: 600
+    lineHeight: 1.3
+  h2:
+    fontFamily: system-ui
+    fontSize: 16px
+    fontWeight: 600
+    lineHeight: 1.35
+  body:
+    fontFamily: system-ui
+    fontSize: 15px
+    fontWeight: 400
+    lineHeight: 1.6
+  label:
+    fontFamily: system-ui
+    fontSize: 14px
+    fontWeight: 500
+    lineHeight: 1.3
+  body-sm:
+    fontFamily: system-ui
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.5
+  caption:
+    fontFamily: system-ui
+    fontSize: 12px
+    fontWeight: 400
+    lineHeight: 1.4
+rounded:
+  sm: 6px
+  md: 8px
+  lg: 12px
+  full: 9999px
+spacing:
+  sp-1: 4px
+  sp-2: 8px
+  sp-3: 12px
+  sp-4: 16px
+  sp-5: 24px
+components:
+  toolbar:
+    backgroundColor: "{colors.surface-subtle}"
+    textColor: "{colors.on-surface}"
+    typography: "{typography.label}"
+    height: 44px
+  tab-strip:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.on-surface}"
+    typography: "{typography.body-sm}"
+    height: 36px
+  hairline:
+    backgroundColor: "{colors.border-subtle}"
+    height: 1px
+  control-border:
+    backgroundColor: "{colors.border-control}"
+    height: 1px
+  input:
+    backgroundColor: "{colors.surface-sunken}"
+    textColor: "{colors.on-surface}"
+    typography: "{typography.body-sm}"
+    rounded: "{rounded.sm}"
+    padding: 8px
+  button-primary:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.on-primary}"
+    typography: "{typography.label}"
+    rounded: "{rounded.sm}"
+    padding: 8px
+  button-secondary:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.on-surface}"
+    typography: "{typography.label}"
+    rounded: "{rounded.sm}"
+    padding: 8px
+  button-quiet:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.muted}"
+    typography: "{typography.label}"
+    rounded: "{rounded.sm}"
+    padding: 6px
+  button-danger:
+    backgroundColor: "{colors.danger-subtle}"
+    textColor: "{colors.danger}"
+    typography: "{typography.label}"
+    rounded: "{rounded.sm}"
+    padding: 8px
+  sheet:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.on-surface}"
+    rounded: "{rounded.lg}"
+    padding: 16px
+---
+
+# starstream-browser Design System
+
+## 雰囲気と密度
+
+純ニュートラルの墨（Sumi・暗色・既定）と雪（Yuki・明色）を基調とし、スレートブルーを主色（`primary`）に据える。外観設定は Sumi、Yuki、Auto（OS の明暗設定への追従）の 3 択を持ち、明示的に選ばれたテーマは保持し、Auto を選んだときだけ OS の外観に従う。
+
+閲覧領域を最大化するため外枠の密度は高密度とする。OS 標準のウィンドウ枠と重複する独自タイトル帯は置かず、上部クロームは 1 行のツールバー（44px）と 1 行のタブ帯（36px）の合計 80px 以内に収め、残りの領域をすべて Web コンテンツ面に充てる。通常窓（1280×800）では高さの 10%、最小窓（800×560）でも 14.3% に収まり、定常ステータス文言や初回説明は固定帯に常設しない。数値、残り秒数、ワンタイムコード、ポート番号はすべて等幅数字で揃える。
+
+## 6 層カラートークン
+
+各 OS の外枠、シート、ポップオーバーは Rust の `theme` モジュールに定義した単一の 6 層カラートークンを参照する。黄・琥珀系は注意・警告（`warning`）専用とし、`primary` や選択強調には使わない。塗り面の文字には必ず対応する `on-*` トークンを組み合わせ、明暗両テーマで通常文字 4.5:1 以上、操作枠（`border-control`）およびフォーカス枠（`primary`）3.0:1 以上のコントラスト比を保つ。
+
+| トークン | Sumi（暗色・既定） | Yuki（明色） | 用途 |
+| --- | --- | --- | --- |
+| `surface` | `#131517` | `#f6f7f8` | 基準面、タブ帯 |
+| `surface-subtle` | `#1a1d20` | `#edeff2` | ツールバー、控えめな帯 |
+| `surface-raised` | `#22262a` | `#ffffff` | アクティブタブ、シート、ポップオーバー、副ボタン |
+| `surface-sunken` | `#0e1012` | `#f0f2f4` | URL 入力欄、シート内入力欄 |
+| `scrim` | `rgba(0, 0, 0, 0.6)` | `rgba(28, 32, 36, 0.4)` | モーダル・シート背面の遮蔽幕 |
+| `on-surface` | `#eceff2` | `#1c2024` | 主本文、見出し、操作ラベル、アイコン |
+| `muted` | `#97a0aa` | `#586069` | 補足メタ、非アクティブタブ文字、入力ラベル |
+| `border-subtle` | `#2d3238` | `#dcdfe4` | 帯の区切り線、シート・ポップオーバー外枠 |
+| `border-control` | `#6d757f` | `#818891` | 操作部品枠（背景比 3.0:1 以上） |
+| `hover` | `rgba(255, 255, 255, 0.06)` | `rgba(28, 32, 36, 0.06)` | 無彩色ホバー重ね色 |
+| `active` | `rgba(255, 255, 255, 0.11)` | `rgba(28, 32, 36, 0.11)` | 無彩色押下重ね色 |
+| `primary` | `#7aa5d8` | `#2c4e78` | 主操作塗り、フォーカス枠、選択枠、読込指標 |
+| `on-primary` | `#0d1a29` | `#ffffff` | `primary` / `primary-hover` 上の文字 |
+| `primary-hover` | `#92b7e2` | `#213d60` | 主操作ホバー塗り |
+| `primary-subtle` | `rgba(122, 165, 216, 0.16)` | `rgba(44, 78, 120, 0.10)` | 選択行や優先候補の淡い面 |
+| `link` | `#7fb0e5` | `#1d5a9e` | 案内文中リンク |
+| `success` / `success-subtle` / `on-success` | `#4ac47c` / `#152d20` / `#0a2114` | `#176d3b` / `#e7f5ec` / `#ffffff` | 完了状態の前景色・淡い面・塗り上文字 |
+| `warning` / `warning-subtle` / `on-warning` | `#e5a93b` / `#2d2310` / `#211604` | `#8f5900` / `#fdf2d8` / `#ffffff` | 注意・警告専用の前景色・淡い面・塗り上文字 |
+| `danger` / `danger-subtle` / `on-danger` | `#f26d6d` / `#361a1b` / `#290a0a` | `#b42921` / `#fbeae8` / `#ffffff` | 失敗・破壊操作の前景色・淡い面・塗り上文字 |
+
+## 寸法・書体・境界戦略
+
+書体は OS 標準の `system-ui` を使い、追加フォントは同梱しない。文字スケールは `h1`（20px/600）、`h2`（16px/600）、`body`（15px/400）、`label`（14px/500）、`body-sm`（13px/400）、`caption`（12px/400・`muted`）の 6 役割に限定する。
+
+余白は `4 / 8 / 12 / 16 / 24px` の段階を守り、項目内（8px 以下）より項目間（12px）、項目間よりセクション間（24px）を広く取る。角丸はボタン・入力欄・タブの小部品に `6px`、カード面に `8px`、シート・ポップオーバーに `12px`、状態バッジのみに `9999px` を適用する。影はシートやポップオーバーなど浮遊レイヤー（`0 8px 32px rgba(0, 0, 0, 0.25)`）だけに使い、装飾グラデーションは使わない。
+
+領域の区切りは `surface-subtle`（ツールバー）、`surface`（タブ帯）、`surface-raised`（アクティブタブ・浮遊面）、`surface-sunken`（入力欄）の面段差と `1px` の `border-subtle` 線で表す。アイコンは `24×24` 基準・線幅 `2px`・round cap/join・`currentColor` のベクター図形に統一し、絵文字や文字記号での代用は行わない。
+
+## 操作の 4 階層とフォーカス指標
+
+画面内の操作部品は重要度と危険度に応じて 4 階層へ振り分け、1 行に同格の枠付きボタンを 4 個以上並べない。排他的なライフサイクル操作（再読込と読込停止など）は単一スロットで切り替える。
+
+| 階層 | 外観規則 | 割り当て基準 |
+| --- | --- | --- |
+| Primary | `primary` 塗り + `on-primary` 文字（ホバー時 `primary-hover`） | 画面または開いているシートにつき最大 1 つだけの主操作 |
+| Secondary | `surface-raised` 面 + `border-control` 枠 + 無彩色 `hover` / `active` | Workspace 切替やキャンセルなどの副操作 |
+| Quiet | 透明面・枠なし + 無彩色 `hover` / `active` | 履歴移動、再読込/停止、タブ追加、タブ閉鎖などの高頻度補助操作 |
+| Destructive | 通常 `danger-subtle` 面 + `danger` 枠/文字、ホバー時 `danger` 塗り + `on-danger` 文字 | Workspace 削除・データ消去などの破壊的操作 |
+
+無効状態の操作部品は不透明度 50% と `border-control` 破線枠を併用し、色だけで可否を示さない。キーボード操作では全操作部品へ到達可能とし、ボタンやタブなどの一般部品には `2px` の `primary` 外側フォーカス輪郭（`2px` オフセット）を描く。自身の外枠を持つ入力欄は二重枠にせず、枠自体を隙間なしの `2px` 相当 `primary` 単線に切り替えてフォーカスを示す。アニメーションは `150ms` 以内に留め、OS の視差効果・動きを減らす設定が有効なときは停止する。
+
+## 禁止する表現と配置
+
+上部クロームが 2 段を超えて膨らみ通常窓の 15% や最小窓の 25% を超える配置、1 画面に Primary ボタンを 2 個以上置く構成、黄・琥珀系を主操作に使う配色は採用しない。入力欄への外側輪郭の重ね描きによる二重枠、`filter: brightness()` や主色ティントによるホバー表現、固定帯とシート内での同一状態の重複表示、可視ラベルを欠く入力欄も禁止する。

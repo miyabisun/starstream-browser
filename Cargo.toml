@@ -8,6 +8,27 @@ description = "Vaultwarden-first lightweight browser with isolated workspace win
 repository = "https://github.com/miyabisun/starstream-browser"
 
 [dependencies]
+aes = "0.9.4"
+argon2 = "0.6.0"
+base64 = "0.23.1"
+cbc = { version = "0.2.1", features = ["alloc"] }
+hkdf = "0.13.0"
+hmac = "0.13.0"
+pbkdf2 = "0.13.0"
+psl = "2.1.282"
+rsa = { version = "0.10.0", features = ["sha1"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+ureq = { version = "3.4.2", features = ["json"] }
+url = "2.5.8"
+uuid = { version = "1.21.0", features = ["v4", "serde"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+rand = "0.10.4"
+tempfile = "3.27.0"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

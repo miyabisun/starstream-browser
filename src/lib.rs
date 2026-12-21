@@ -1,5 +1,13 @@
 //! Shared browser core for Starstream across macOS, Windows, and Linux headless MCP.
 
+pub mod storage;
+pub mod tabs;
+pub mod theme;
+pub mod totp;
+pub mod url_input;
+pub mod vaultwarden;
+pub mod workspace;
+
 /// Returns the current package version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
