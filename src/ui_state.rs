@@ -40,6 +40,15 @@ pub enum ActiveOverlay {
     VaultCandidatePopover,
 }
 
+impl ActiveOverlay {
+    pub const fn is_modal_sheet(self) -> bool {
+        matches!(
+            self,
+            Self::WorkspaceSheet | Self::VaultUnlockSheet | Self::VaultManageSheet
+        )
+    }
+}
+
 /// Resolved Vaultwarden main toolbar control state and button tier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultToolbarControl {
@@ -90,6 +99,11 @@ pub struct ChromeLayout {
     pub vault_button: RectF,
     pub vault_manage_button: Option<RectF>,
     pub theme_button: RectF,
+    /// Horizontal scrollable viewport inside the tab strip that never overlaps `new_tab_button`.
+    pub tabs_viewport_rect: RectF,
+    /// Total scrollable width of all tab pills placed inside `tabs_viewport_rect`.
+    pub tabs_content_width: f64,
+    /// Tab pill rectangles in `tabs_viewport_rect`-local document coordinates.
     pub tab_rects: Vec<RectF>,
     pub new_tab_button: RectF,
 }
@@ -265,7 +279,8 @@ impl ChromeLayout {
         let addr_w = (vault_button.x - group_gap - addr_x).max(160.0);
         let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
 
-        let (tab_rects, new_tab_button) = Self::compute_tab_strip(w, toolbar_h, strip_h, tab_count);
+        let (tabs_viewport_rect, tabs_content_width, tab_rects, new_tab_button) =
+            Self::compute_tab_strip(w, toolbar_h, strip_h, tab_count);
 
         Self {
             toolbar_rect,
@@ -279,6 +294,8 @@ impl ChromeLayout {
             vault_button,
             vault_manage_button,
             theme_button,
+            tabs_viewport_rect,
+            tabs_content_width,
             tab_rects,
             new_tab_button,
         }
@@ -289,31 +306,55 @@ impl ChromeLayout {
         toolbar_h: f64,
         strip_h: f64,
         tab_count: usize,
-    ) -> (Vec<RectF>, RectF) {
+    ) -> (RectF, f64, Vec<RectF>, RectF) {
+        const MIN_TAB_WIDTH: f64 = 88.0;
+        const MAX_TAB_WIDTH: f64 = 200.0;
+
         let pad_x = 8.0;
         let tab_h = 28.0;
-        let tab_y = toolbar_h + (strip_h - tab_h) * 0.5;
+        let local_tab_y = (strip_h - tab_h) * 0.5;
+        let global_tab_y = toolbar_h + local_tab_y;
         let plus_size = 28.0;
         let tab_gap = 4.0;
 
         let mut tab_rects = Vec::with_capacity(tab_count);
         if tab_count == 0 {
-            return (tab_rects, RectF::new(pad_x, tab_y, plus_size, plus_size));
+            let empty_vp = RectF::new(pad_x, toolbar_h, 0.0, strip_h);
+            return (
+                empty_vp,
+                0.0,
+                tab_rects,
+                RectF::new(pad_x, global_tab_y, plus_size, plus_size),
+            );
         }
 
+        let max_viewport_w = (window_width - pad_x * 2.0 - plus_size - tab_gap).max(MIN_TAB_WIDTH);
         let count_f = u32::try_from(tab_count).map_or(f64::from(u32::MAX), f64::from);
-        let available_for_tabs =
-            (window_width - pad_x * 2.0 - plus_size - tab_gap * count_f).max(count_f * 48.0);
-        let each_tab_w = (available_for_tabs / count_f).clamp(48.0, 200.0);
+        let total_gaps = (count_f - 1.0).max(0.0) * tab_gap;
+        let ideal_each_w = (max_viewport_w - total_gaps) / count_f;
+        let each_tab_w = ideal_each_w.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
 
-        let mut cursor_x = pad_x;
-        for _ in 0..tab_count {
-            let rect = RectF::new(cursor_x, tab_y, each_tab_w, tab_h);
-            cursor_x = rect.right() + tab_gap;
+        let mut cursor_x = 0.0;
+        for idx in 0..tab_count {
+            let rect = RectF::new(cursor_x, local_tab_y, each_tab_w, tab_h);
+            cursor_x = if idx + 1 < tab_count {
+                rect.right() + tab_gap
+            } else {
+                rect.right()
+            };
             tab_rects.push(rect);
         }
-        let plus_x = cursor_x.min(window_width - pad_x - plus_size);
-        (tab_rects, RectF::new(plus_x, tab_y, plus_size, plus_size))
+
+        let content_w = cursor_x;
+        let viewport_w = content_w.min(max_viewport_w);
+        let tabs_viewport_rect = RectF::new(pad_x, toolbar_h, viewport_w, strip_h);
+        let plus_x = (tabs_viewport_rect.right() + tab_gap).min(window_width - pad_x - plus_size);
+        (
+            tabs_viewport_rect,
+            content_w,
+            tab_rects,
+            RectF::new(plus_x, global_tab_y, plus_size, plus_size),
+        )
     }
 }
 
@@ -691,13 +732,62 @@ mod tests {
             }
             if let Some(last_tab) = layout.tab_rects.last() {
                 assert!(
-                    last_tab.right() <= layout.new_tab_button.x,
-                    "last tab before + button"
+                    last_tab.right() <= layout.tabs_content_width + 0.01,
+                    "last tab fits within tabs_content_width"
                 );
             }
             assert!(
+                layout.tabs_viewport_rect.right() <= layout.new_tab_button.x,
+                "tabs viewport sits strictly left of + button"
+            );
+            assert!(
                 layout.new_tab_button.right() <= w - 8.0 + 0.01,
                 "new tab + button never overflows tab strip width at {w}px"
+            );
+        }
+    }
+
+    #[test]
+    fn twenty_tabs_fit_scrollable_viewport_without_overlapping_new_tab_button() {
+        for (w, h) in [
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        ] {
+            let layout = ChromeLayout::compute(w, h, 20, true);
+            assert_eq!(layout.tab_rects.len(), 20, "20 tab rects computed");
+            assert!(
+                layout.tabs_viewport_rect.x >= 8.0,
+                "tabs viewport respects left padding"
+            );
+            assert!(
+                layout.tabs_viewport_rect.right() + 4.0 <= layout.new_tab_button.x + 0.01,
+                "tabs_viewport_rect ({:?}) must never overlap + button ({:?}) at {w}px",
+                layout.tabs_viewport_rect,
+                layout.new_tab_button
+            );
+            assert!(
+                layout.new_tab_button.right() <= w - 8.0 + 0.01,
+                "+ button stays inside window width at {w}px"
+            );
+            assert!(
+                layout.tabs_content_width > layout.tabs_viewport_rect.width,
+                "20 tabs exceed viewport width and activate horizontal scrolling at {w}px"
+            );
+            for tab in &layout.tab_rects {
+                assert!(
+                    tab.width >= 88.0,
+                    "each tab retains >= 88pt width for title + 24x24 close hit rect"
+                );
+            }
+            for pair in layout.tab_rects.windows(2) {
+                assert!(
+                    pair[0].right() < pair[1].x,
+                    "adjacent scrollable tab pills must not overlap"
+                );
+            }
+            assert!(
+                layout.tab_rects.last().unwrap().right() <= layout.tabs_content_width + 0.01,
+                "last tab fits within scrollable tabs_content_width"
             );
         }
     }

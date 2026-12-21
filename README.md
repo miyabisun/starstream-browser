@@ -96,7 +96,6 @@ codesign --force --deep --sign - dist/Starstream.app
 | --- | --- |
 | `--state <path>` | 状態保存 JSON のパスを指定（環境変数 `STARSTREAM_STATE_PATH`） |
 | `--print-info-plist` | `Starstream.app` 用の `Info.plist` XML を標準出力へ出力 |
-| `--smoke-verify <dir>` | ローカルモックを用いた実ウィンドウ自動検品を実行し画像とメトリクスを出力 |
 | `-V`, `--version` | バージョンを表示 |
 | `-h`, `--help` | 使い方を表示 |
 

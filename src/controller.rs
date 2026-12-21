@@ -218,6 +218,7 @@ pub struct VaultStatusViewModel {
     pub label: String,
     pub tier: String,
     pub is_unlocked: bool,
+    pub is_unlocking: bool,
     pub server_url: String,
     pub email: String,
     pub item_count: usize,
@@ -276,7 +277,10 @@ pub struct WindowViewModel {
     pub vault_rect: SerializedRect,
     pub vault_manage_rect: Option<SerializedRect>,
     pub theme_rect: SerializedRect,
+    pub tabs_viewport_rect: SerializedRect,
+    pub tabs_content_width: f64,
     pub new_tab_rect: SerializedRect,
+    pub active_tab_id: String,
     pub navigation: NavStateViewModel,
     pub address_text: String,
     pub vault: VaultStatusViewModel,
@@ -294,8 +298,11 @@ pub struct WindowViewModel {
 pub struct AppController {
     state_path: PathBuf,
     persisted: PersistedBrowserState,
+    state_dirty: bool,
     system_appearance: SystemAppearance,
     vault: VaultwardenVault,
+    vault_unlock_seq: u64,
+    active_vault_unlock_job: Option<(u64, WindowId)>,
     next_window_seq: u64,
     sessions: BTreeMap<WindowId, WindowUiSession>,
 }
@@ -319,8 +326,11 @@ impl AppController {
         Self {
             state_path,
             persisted: recovered.state,
+            state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
+            vault_unlock_seq: 0,
+            active_vault_unlock_job: None,
             next_window_seq: 0,
             sessions,
         }
@@ -330,8 +340,11 @@ impl AppController {
         Self {
             state_path,
             persisted: PersistedBrowserState::default(),
+            state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
+            vault_unlock_seq: 0,
+            active_vault_unlock_job: None,
             next_window_seq: 0,
             sessions: BTreeMap::new(),
         }
@@ -369,8 +382,26 @@ impl AppController {
         self.persisted.theme_mode.resolve(self.system_appearance)
     }
 
-    pub fn persist(&self) {
+    pub const fn has_dirty_state(&self) -> bool {
+        self.state_dirty
+    }
+
+    pub const fn is_vault_unlock_in_progress(&self) -> bool {
+        self.active_vault_unlock_job.is_some()
+    }
+
+    pub fn persist(&mut self) {
         let _ = save_state_atomic(&self.state_path, &self.persisted);
+        self.state_dirty = false;
+    }
+
+    pub fn flush_dirty_state(&mut self) -> bool {
+        if self.state_dirty {
+            self.persist();
+            true
+        } else {
+            false
+        }
     }
 
     fn alloc_window_id(&mut self) -> WindowId {
@@ -449,6 +480,12 @@ impl AppController {
     }
 
     pub fn handle_window_closed(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if self
+            .active_vault_unlock_job
+            .is_some_and(|(_, wid)| wid == window_id)
+        {
+            self.active_vault_unlock_job = None;
+        }
         self.sessions.remove(&window_id);
         let _ = self.persisted.registry.unbind_window(window_id);
         self.persist();
@@ -461,8 +498,21 @@ impl AppController {
         rect: WindowRect,
     ) -> Vec<PlatformEffect> {
         if let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) {
-            let _ = self.persisted.registry.set_window_rect(ws_id, rect);
-            self.persist();
+            let normalized = WindowRect::new(rect.x, rect.y, rect.width, rect.height);
+            let changed = self
+                .persisted
+                .registry
+                .workspace(ws_id)
+                .is_some_and(|ws| ws.window_rect() != normalized);
+            if changed
+                && self
+                    .persisted
+                    .registry
+                    .set_window_rect(ws_id, normalized)
+                    .is_ok()
+            {
+                self.state_dirty = true;
+            }
         }
         vec![PlatformEffect::SyncWindowUi { window_id }]
     }
@@ -759,10 +809,15 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return;
         };
-        if let Some(ws) = self.persisted.registry.workspace_mut(ws_id)
-            && ws.tabs_mut().update_scroll(tab_id, scroll).is_ok()
-        {
-            self.persist();
+        let normalized = ScrollPosition::new(scroll.x, scroll.y);
+        if let Some(ws) = self.persisted.registry.workspace_mut(ws_id) {
+            let changed = ws
+                .tabs()
+                .tab(tab_id)
+                .is_some_and(|t| t.scroll != normalized);
+            if changed && ws.tabs_mut().update_scroll(tab_id, normalized).is_ok() {
+                self.state_dirty = true;
+            }
         }
     }
 
@@ -783,6 +838,13 @@ impl AppController {
             if session.pending_delete_workspace_id.is_some() {
                 session.pending_delete_workspace_id = None;
             } else {
+                if session.overlay == ActiveOverlay::VaultUnlockSheet
+                    && self
+                        .active_vault_unlock_job
+                        .is_some_and(|(_, wid)| wid == window_id)
+                {
+                    self.active_vault_unlock_job = None;
+                }
                 session.overlay = ActiveOverlay::None;
                 session.overlay_error = None;
             }
@@ -796,11 +858,11 @@ impl AppController {
         name: &str,
         preferred_folder: Option<String>,
     ) -> Vec<PlatformEffect> {
-        let new_ws_id = match self
-            .persisted
-            .registry
-            .create_workspace(name, preferred_folder)
-        {
+        let new_ws_id = match self.persisted.registry.create_workspace_near(
+            name,
+            preferred_folder,
+            Some(caller_window_id),
+        ) {
             Ok(id) => id,
             Err(err) => {
                 let session = self.sessions.entry(caller_window_id).or_default();
@@ -945,6 +1007,123 @@ impl AppController {
         self.open_overlay(window_id, target)
     }
 
+    pub fn begin_vault_unlock(
+        &mut self,
+        window_id: WindowId,
+        server_url: &str,
+        email: &str,
+        master_password_is_empty: bool,
+    ) -> Result<(u64, VaultwardenClient, Vec<PlatformEffect>), Vec<PlatformEffect>> {
+        if self.active_vault_unlock_job.is_some() {
+            return Err(Vec::new());
+        }
+        let client = match VaultwardenClient::new(server_url) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay = ActiveOverlay::VaultUnlockSheet;
+                session.overlay_error = Some(format!("サーバー URL を確認してください: {err}"));
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        if email.trim().is_empty() || master_password_is_empty {
+            let session = self.sessions.entry(window_id).or_default();
+            session.overlay = ActiveOverlay::VaultUnlockSheet;
+            session.overlay_error =
+                Some("メールアドレスとマスターパスワードを入力してください".into());
+            return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+        }
+
+        self.vault_unlock_seq = self.vault_unlock_seq.saturating_add(1);
+        let job_id = self.vault_unlock_seq;
+        self.active_vault_unlock_job = Some((job_id, window_id));
+
+        let session = self.sessions.entry(window_id).or_default();
+        session.overlay = ActiveOverlay::VaultUnlockSheet;
+        session.overlay_error = None;
+        Ok((job_id, client, self.sync_all_windows_effects()))
+    }
+
+    pub fn execute_vault_unlock_work(
+        client: &VaultwardenClient,
+        email: &str,
+        master_password: Zeroizing<String>,
+        two_factor_code: Option<&str>,
+    ) -> Result<(VaultwardenVault, String, usize), VaultError> {
+        let mut vault = VaultwardenVault::new();
+        let count = vault.unlock(client, email, master_password, two_factor_code)?;
+        Ok((vault, client.server_url().to_owned(), count))
+    }
+
+    pub fn complete_vault_unlock(
+        &mut self,
+        job_id: u64,
+        email: &str,
+        result: Result<(VaultwardenVault, String, usize), VaultError>,
+    ) -> Vec<PlatformEffect> {
+        let Some((active_id, window_id)) = self.active_vault_unlock_job else {
+            return Vec::new();
+        };
+        if active_id != job_id {
+            return Vec::new();
+        }
+        self.active_vault_unlock_job = None;
+
+        match result {
+            Ok((unlocked_vault, clean_server_url, count)) => {
+                self.vault.lock();
+                self.vault = unlocked_vault;
+                self.persisted.vaultwarden_server_url = clean_server_url;
+                self.persisted.vaultwarden_email = Some(email.trim().to_owned());
+                self.persist();
+
+                if self
+                    .persisted
+                    .registry
+                    .workspace_for_window(window_id)
+                    .is_some()
+                {
+                    let session = self.sessions.entry(window_id).or_default();
+                    session.overlay = ActiveOverlay::None;
+                    session.overlay_error = None;
+                    session.vault_needs_two_factor = false;
+                    session.status_notice = Some(StatusNotice {
+                        tone: StatusTone::Success,
+                        message: format!("Vault を解錠しました ({count} 件のログイン項目)"),
+                    });
+                }
+                self.sync_all_windows_effects()
+            }
+            Err(VaultError::TwoFactorRequired) => {
+                if self
+                    .persisted
+                    .registry
+                    .workspace_for_window(window_id)
+                    .is_some()
+                {
+                    let session = self.sessions.entry(window_id).or_default();
+                    session.overlay = ActiveOverlay::VaultUnlockSheet;
+                    session.vault_needs_two_factor = true;
+                    session.overlay_error = Some("二要素認証コードを入力してください".into());
+                }
+                self.sync_all_windows_effects()
+            }
+            Err(err) => {
+                if self
+                    .persisted
+                    .registry
+                    .workspace_for_window(window_id)
+                    .is_some()
+                {
+                    let session = self.sessions.entry(window_id).or_default();
+                    session.overlay = ActiveOverlay::VaultUnlockSheet;
+                    session.overlay_error = Some(format!("解錠できませんでした: {err}"));
+                }
+                self.sync_all_windows_effects()
+            }
+        }
+    }
+
     pub fn submit_vault_unlock(
         &mut self,
         window_id: WindowId,
@@ -953,54 +1132,19 @@ impl AppController {
         master_password: Zeroizing<String>,
         two_factor_code: Option<&str>,
     ) -> Vec<PlatformEffect> {
-        let client = match VaultwardenClient::new(server_url) {
-            Ok(c) => c,
-            Err(err) => {
-                let session = self.sessions.entry(window_id).or_default();
-                session.overlay = ActiveOverlay::VaultUnlockSheet;
-                session.overlay_error = Some(format!("サーバー URL を確認してください: {err}"));
-                return vec![PlatformEffect::SyncWindowUi { window_id }];
-            }
-        };
-
-        match self
-            .vault
-            .unlock(&client, email, master_password, two_factor_code)
-        {
-            Ok(count) => {
-                client
-                    .server_url()
-                    .clone_into(&mut self.persisted.vaultwarden_server_url);
-                self.persisted.vaultwarden_email = Some(email.trim().to_owned());
-                self.persist();
-
-                let session = self.sessions.entry(window_id).or_default();
-                session.overlay = ActiveOverlay::None;
-                session.overlay_error = None;
-                session.vault_needs_two_factor = false;
-                session.status_notice = Some(StatusNotice {
-                    tone: StatusTone::Success,
-                    message: format!("Vault を解錠しました ({count} 件のログイン項目)"),
-                });
-                self.sync_all_windows_effects()
-            }
-            Err(VaultError::TwoFactorRequired) => {
-                let session = self.sessions.entry(window_id).or_default();
-                session.overlay = ActiveOverlay::VaultUnlockSheet;
-                session.vault_needs_two_factor = true;
-                session.overlay_error = Some("二要素認証コードを入力してください".into());
-                vec![PlatformEffect::SyncWindowUi { window_id }]
-            }
-            Err(err) => {
-                let session = self.sessions.entry(window_id).or_default();
-                session.overlay = ActiveOverlay::VaultUnlockSheet;
-                session.overlay_error = Some(format!("解錠できませんでした: {err}"));
-                vec![PlatformEffect::SyncWindowUi { window_id }]
-            }
-        }
+        let (job_id, client, _) =
+            match self.begin_vault_unlock(window_id, server_url, email, master_password.is_empty())
+            {
+                Ok(started) => started,
+                Err(fx) => return fx,
+            };
+        let work_res =
+            Self::execute_vault_unlock_work(&client, email, master_password, two_factor_code);
+        self.complete_vault_unlock(job_id, email, work_res)
     }
 
     pub fn lock_vault(&mut self, caller_window_id: Option<WindowId>) -> Vec<PlatformEffect> {
+        self.active_vault_unlock_job = None;
         self.vault.lock();
         for session in self.sessions.values_mut() {
             if matches!(
@@ -1097,10 +1241,30 @@ impl AppController {
         window_id: WindowId,
         cmd: ShortcutCommand,
     ) -> Vec<PlatformEffect> {
+        let active_overlay = self
+            .sessions
+            .get(&window_id)
+            .map_or(ActiveOverlay::None, |s| s.overlay);
+        if active_overlay.is_modal_sheet() {
+            return Vec::new();
+        }
+
         match cmd {
             ShortcutCommand::NewTab => self.open_new_tab(window_id, None),
             ShortcutCommand::CloseTab => self.close_active_tab(window_id),
-            ShortcutCommand::CloseWindow => vec![PlatformEffect::CloseWindow { window_id }],
+            ShortcutCommand::CloseWindow => {
+                if self
+                    .persisted
+                    .registry
+                    .workspace_for_window(window_id)
+                    .is_none()
+                {
+                    return Vec::new();
+                }
+                let mut effects = vec![PlatformEffect::CloseWindow { window_id }];
+                effects.extend(self.handle_window_closed(window_id));
+                effects
+            }
             ShortcutCommand::FocusAddressBar => vec![PlatformEffect::FocusAddressBar { window_id }],
             ShortcutCommand::ReloadTab => {
                 let Some((tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
@@ -1218,7 +1382,10 @@ impl AppController {
             vault_rect: layout.vault_button.into(),
             vault_manage_rect: layout.vault_manage_button.map(Into::into),
             theme_rect: layout.theme_button.into(),
+            tabs_viewport_rect: layout.tabs_viewport_rect.into(),
+            tabs_content_width: layout.tabs_content_width,
             new_tab_rect: layout.new_tab_button.into(),
+            active_tab_id: active_tab.id.to_string(),
             navigation: NavStateViewModel {
                 can_go_back: active_tab.can_go_back,
                 can_go_forward: active_tab.can_go_forward,
@@ -1274,6 +1441,7 @@ impl AppController {
             label,
             tier: tier_str.into(),
             is_unlocked: self.vault.is_unlocked(),
+            is_unlocking: self.active_vault_unlock_job.is_some(),
             server_url: self
                 .vault
                 .unlocked_server_url()
@@ -1503,6 +1671,243 @@ mod tests {
                 },
             }),
             "reselecting evicted tab1 restores URL and saved scroll position (0, 640)"
+        );
+    }
+
+    #[test]
+    fn close_window_shortcut_unbinds_workspace_and_cascades_new_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let boot_fx = ctrl.bootstrap_initial_window();
+        let first_rect = match &boot_fx[0] {
+            PlatformEffect::CreateWindow { rect, .. } => *rect,
+            other => panic!("expected CreateWindow, got {other:?}"),
+        };
+
+        let create_fx = ctrl.create_and_open_workspace(WindowId(1), "Work", Some("Work".into()));
+        let second_rect = create_fx
+            .iter()
+            .find_map(|e| match e {
+                PlatformEffect::CreateWindow {
+                    window_id: WindowId(2),
+                    rect,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("expected CreateWindow for WindowId(2)");
+        assert!(
+            (second_rect.x - first_rect.x).abs() >= 16.0
+                && (second_rect.y - first_rect.y).abs() >= 16.0,
+            "new Workspace window must cascade away from open window: first={first_rect:?}, second={second_rect:?}"
+        );
+
+        let ws_work = ctrl.persisted().registry.workspaces()[1].id();
+        let close_fx = ctrl.dispatch_shortcut(WindowId(2), ShortcutCommand::CloseWindow);
+        assert!(
+            close_fx.contains(&PlatformEffect::CloseWindow {
+                window_id: WindowId(2)
+            }),
+            "CloseWindow shortcut must emit CloseWindow effect"
+        );
+        assert!(
+            close_fx.contains(&PlatformEffect::SyncWindowUi {
+                window_id: WindowId(1)
+            }),
+            "CloseWindow shortcut must sync remaining open windows"
+        );
+        assert_eq!(
+            ctrl.persisted().registry.window_for_workspace(ws_work),
+            None,
+            "closed Workspace must be unbound from open_windows"
+        );
+
+        let reopen_fx = ctrl.open_or_focus_workspace(ws_work);
+        assert!(
+            reopen_fx.iter().any(|e| matches!(
+                e,
+                PlatformEffect::CreateWindow {
+                    window_id: WindowId(3),
+                    workspace_id,
+                    ..
+                } if *workspace_id == ws_work
+            )),
+            "reopening closed Workspace must spawn a fresh window instead of focusing zombie WindowId(2)"
+        );
+    }
+
+    #[test]
+    fn modal_sheets_block_background_browser_shortcuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted().registry.workspaces()[0].id();
+
+        for sheet in [
+            ActiveOverlay::WorkspaceSheet,
+            ActiveOverlay::VaultUnlockSheet,
+            ActiveOverlay::VaultManageSheet,
+        ] {
+            ctrl.open_overlay(win, sheet);
+            for cmd in [
+                ShortcutCommand::NewTab,
+                ShortcutCommand::CloseTab,
+                ShortcutCommand::FocusAddressBar,
+                ShortcutCommand::ReloadTab,
+                ShortcutCommand::StopLoading,
+                ShortcutCommand::NavigateBack,
+                ShortcutCommand::NavigateForward,
+                ShortcutCommand::SelectTabSlot(0),
+                ShortcutCommand::SelectLastTab,
+                ShortcutCommand::OpenWorkspaceSheet,
+                ShortcutCommand::VaultPrimaryAction,
+                ShortcutCommand::OpenVaultSheet,
+            ] {
+                let fx = ctrl.dispatch_shortcut(win, cmd);
+                assert!(
+                    fx.is_empty(),
+                    "shortcut {cmd:?} must be blocked while modal sheet {sheet:?} is active"
+                );
+            }
+            assert_eq!(
+                ctrl.persisted()
+                    .registry
+                    .workspace(ws_id)
+                    .unwrap()
+                    .virtual_tabs()
+                    .len(),
+                1,
+                "background tab list must stay untouched while {sheet:?} is open"
+            );
+        }
+    }
+
+    #[test]
+    fn debounces_scroll_and_resize_saves_until_flush_or_lifecycle_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        ctrl.persist();
+        assert!(
+            !ctrl.has_dirty_state(),
+            "clean immediately after explicit persist"
+        );
+
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted().registry.workspaces()[0].id();
+        let tab1 = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .unwrap()
+            .active_tab_id();
+
+        ctrl.on_webview_scroll_updated(win, tab1, ScrollPosition::new(12.0, 512.0));
+        ctrl.handle_window_resized(win, WindowRect::new(220.0, 160.0, 1100.0, 720.0));
+        assert!(
+            ctrl.has_dirty_state(),
+            "scroll and resize mark controller state dirty without blocking on F_FULLFSYNC"
+        );
+        let on_disk_before_flush = crate::storage::load_state(&state_path).unwrap();
+        assert_eq!(
+            on_disk_before_flush
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .virtual_tabs()[0]
+                .scroll,
+            ScrollPosition::default(),
+            "disk state must not be rewritten synchronously on scroll/resize"
+        );
+
+        assert!(
+            ctrl.flush_dirty_state(),
+            "flush_dirty_state writes dirty state"
+        );
+        assert!(!ctrl.has_dirty_state(), "dirty flag cleared after flush");
+        let on_disk_after_flush = crate::storage::load_state(&state_path).unwrap();
+        assert_eq!(
+            on_disk_after_flush
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .virtual_tabs()[0]
+                .scroll,
+            ScrollPosition::new(12.0, 512.0),
+            "flushed state contains updated scroll offset"
+        );
+        assert_eq!(
+            on_disk_after_flush
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .window_rect(),
+            WindowRect::new(220.0, 160.0, 1100.0, 720.0),
+            "flushed state contains updated window rect"
+        );
+
+        ctrl.on_webview_scroll_updated(win, tab1, ScrollPosition::new(0.0, 840.0));
+        assert!(ctrl.has_dirty_state(), "dirty after second scroll");
+        ctrl.handle_window_closed(win);
+        assert!(
+            !ctrl.has_dirty_state(),
+            "closing window flushes dirty state immediately"
+        );
+        let on_disk_after_close = crate::storage::load_state(&state_path).unwrap();
+        assert_eq!(
+            on_disk_after_close
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .virtual_tabs()[0]
+                .scroll,
+            ScrollPosition::new(0.0, 840.0),
+            "window close flushed latest scroll offset immediately"
+        );
+    }
+
+    #[test]
+    fn async_vault_unlock_prevents_double_submit_and_ignores_cancelled_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
+
+        let (job1, _client, _fx) = ctrl
+            .begin_vault_unlock(win, "http://127.0.0.1:9123", "alice@example.com", false)
+            .expect("first unlock job starts");
+        let vm = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert!(
+            vm.vault.is_unlocking,
+            "view model marks vault unlock as in progress"
+        );
+        assert!(
+            ctrl.begin_vault_unlock(win, "http://127.0.0.1:9123", "alice@example.com", false)
+                .is_err(),
+            "duplicate unlock submission while job1 is running must be rejected"
+        );
+
+        ctrl.dismiss_overlay(win);
+        let vm_after_cancel = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert!(
+            !vm_after_cancel.vault.is_unlocking,
+            "dismissing unlock sheet clears in-progress state"
+        );
+
+        let late_fx = ctrl.complete_vault_unlock(
+            job1,
+            "alice@example.com",
+            Ok((VaultwardenVault::new(), "http://127.0.0.1:9123".into(), 0)),
+        );
+        assert!(
+            late_fx.is_empty(),
+            "cancelled unlock job result must be discarded cleanly"
         );
     }
 }

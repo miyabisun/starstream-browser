@@ -17,17 +17,18 @@ use std::{
 
 use serde::Serialize;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::{
     controller::AppController,
     macos::{
-        clear_runtime, execute_effects, install_runtime, perform_live_verified_autofill,
-        ss_macos_app_init, ss_macos_capture_window_png, ss_macos_pump_runloop_ms,
-        ss_macos_read_pasteboard_string, ss_macos_release_custom_pasteboard,
-        ss_macos_remove_datastore_sync, ss_macos_webview_eval_js_sync,
+        execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
+        ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
+        ss_macos_open_window_count, ss_macos_pump_runloop_ms, ss_macos_read_pasteboard_string,
+        ss_macos_release_custom_pasteboard, ss_macos_remove_datastore_sync,
+        ss_macos_webview_eval_js_sync, ss_macos_webview_live_url_copy,
         ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_focus,
-        ss_macos_window_live_webview_count, ss_macos_window_set_content_size, sync_window_ui_now,
+        ss_macos_window_live_webview_count, ss_macos_window_perform_close,
+        ss_macos_window_set_content_size, ss_rust_on_vault_unlock_submit, sync_window_ui_now,
         take_owned_cstring, with_controller, with_controller_mut,
     },
     tabs::TabId,
@@ -35,7 +36,7 @@ use crate::{
         DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
         MIN_WINDOW_WIDTH, SystemAppearance, ThemeMode,
     },
-    ui_state::ActiveOverlay,
+    ui_state::{ActiveOverlay, ShortcutCommand},
     vaultwarden::{
         KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
         SyncUri, derive_master_key, derive_master_password_hash, encrypt_type2, stretch_master_key,
@@ -88,6 +89,21 @@ pub struct SecurityGuardMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ProvisionalWorldGuardMetrics {
+    pub isolated_client_world_survived_prototype_pollution: bool,
+    pub provisional_navigation_autofill_blocked: bool,
+    pub provisional_navigation_url_not_spoofed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LifecycleNavigationMetrics {
+    pub spa_push_state_tracked: bool,
+    pub window_close_released_workspace_and_gwindows: bool,
+    pub async_vault_unlock_succeeded: bool,
+    pub scrollable_tab_strip_verified_tabs: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -103,6 +119,8 @@ pub struct SmokeMetrics {
     pub tab_restore: TabRestoreMetrics,
     pub autofill: ControlledAutofillMetrics,
     pub security: SecurityGuardMetrics,
+    pub provisional_and_world_guard: ProvisionalWorldGuardMetrics,
+    pub lifecycle_and_navigation: LifecycleNavigationMetrics,
     pub screenshots: Vec<String>,
 }
 
@@ -251,36 +269,42 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
             if flag_bg.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(cloned) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(cloned);
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let mut cookie_hdr = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
+            thread::spawn(move || {
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    return;
                 }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.eq_ignore_ascii_case("cookie")
-                {
-                    v.trim().clone_into(&mut cookie_hdr);
+                let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut cookie_hdr = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("cookie")
+                    {
+                        v.trim().clone_into(&mut cookie_hdr);
+                    }
                 }
-            }
 
-            let (extra_headers, body) =
-                build_mock_web_response(raw_target, &cookie_hdr, server_title);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+                if raw_target.starts_with("/stall-provisional") {
+                    thread::sleep(Duration::from_millis(750));
+                }
+
+                let (extra_headers, body) =
+                    build_mock_web_response(raw_target, &cookie_hdr, server_title);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
         }
     });
 
@@ -707,12 +731,12 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
             let _ = unsafe { ss_macos_remove_datastore_sync(ws_c.as_ptr()) };
         }
     }
-    // SAFETY: Releases dedicated smoke-test `NSPasteboard`.
+    // SAFETY: Releases dedicated smoke-test `NSPasteboard` and detaches AppKit observers.
     unsafe {
         ss_macos_release_custom_pasteboard(pb_cstr.as_ptr());
+        ss_macos_app_teardown();
     }
-    let _ = with_controller_mut(|c| c.lock_vault(None));
-    clear_runtime();
+    shutdown_runtime_now();
 
     result
 }
@@ -726,12 +750,12 @@ fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
         ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     }
 
-    let unlocked_count = phase_unlock_vault(win_work, env)?;
-    let (cookie_isolated, isolation) = phase_verify_workspace_isolation(win_work, env)?;
-    let (max_live, tab5_id, lru_steps, tab_restore) =
+    let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
+    let (cookie_isolated, close_ok, isolation) = phase_verify_workspace_isolation(win_work, env)?;
+    let (max_live, many_tabs_count, tab5_id, lru_steps, tab_restore) =
         phase_verify_tab_lru_and_scroll(win_work, env)?;
     phase_capture_theme_and_size_matrix(win_work, tab5_id, env)?;
-    let (autofill_applied, origin_blocked, autofill, security) =
+    let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
 
     // SAFETY: Read final live WebView count on Work window.
@@ -752,6 +776,13 @@ fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
         tab_restore,
         autofill,
         security,
+        provisional_and_world_guard: prov_world_guard,
+        lifecycle_and_navigation: LifecycleNavigationMetrics {
+            spa_push_state_tracked: spa_ok,
+            window_close_released_workspace_and_gwindows: close_ok,
+            async_vault_unlock_succeeded: async_unlock_ok,
+            scrollable_tab_strip_verified_tabs: many_tabs_count,
+        },
         screenshots: env.screenshots.clone(),
     };
 
@@ -762,7 +793,7 @@ fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
     Ok(())
 }
 
-fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
+fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, bool), String> {
     let login_url = format!("{}/login", env.origin_a);
     let fx =
         with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default();
@@ -774,44 +805,55 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<usize, S
     execute_effects(fx);
     capture_png(win_work, env, "sumi-vault-unlock-sheet.png")?;
 
-    let fx = with_controller_mut(|c| {
-        c.submit_vault_unlock(
-            win_work,
-            &env.vault_url,
-            &env.vault_email,
-            Zeroizing::new(env.vault_pw.clone()),
-            None,
-        )
-    })
-    .unwrap_or_default();
-    execute_effects(fx);
+    let srv_c = CString::new(env.vault_url.as_str()).map_err(|e| e.to_string())?;
+    let email_c = CString::new(env.vault_email.as_str()).map_err(|e| e.to_string())?;
+    let pw_c = CString::new(env.vault_pw.as_str()).map_err(|e| e.to_string())?;
+    let empty_c = CString::new("").map_err(|e| e.to_string())?;
+
+    // Exercise real asynchronous background-thread unlock + `dispatch_async(dispatch_get_main_queue(), ...)`.
+    ss_rust_on_vault_unlock_submit(
+        win_work.0,
+        srv_c.as_ptr(),
+        email_c.as_ptr(),
+        pw_c.as_ptr(),
+        empty_c.as_ptr(),
+    );
+    let saw_in_progress = with_controller(AppController::is_vault_unlock_in_progress) == Some(true);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if with_controller(|c| c.vault().is_unlocked()) == Some(true) {
+            break;
+        }
+        pump_ms(25);
+    }
 
     let unlocked_count = with_controller(|c| c.vault().item_count()).unwrap_or(0);
     if unlocked_count != 3 {
         return Err(format!(
-            "expected 3 unlocked vault items, got {unlocked_count}"
+            "expected 3 unlocked vault items from async unlock, got {unlocked_count}"
         ));
     }
     let clear_fx = with_controller_mut(|c| c.clear_window_notice(win_work)).unwrap_or_default();
     execute_effects(clear_fx);
-    Ok(unlocked_count)
+    Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
 }
 
 fn phase_verify_workspace_isolation(
     win_work: WindowId,
     env: &mut SmokeEnv,
-) -> Result<(bool, IsolationMetrics), String> {
+) -> Result<(bool, bool, IsolationMetrics), String> {
     let fx = with_controller_mut(|c| {
         c.create_and_open_workspace(win_work, "Personal", Some("Personal".into()))
     })
     .unwrap_or_default();
     execute_effects(fx);
     let win_personal = WindowId(2);
-    if let Some(pid) =
-        with_controller(|c| c.persisted().registry.workspace_for_window(win_personal)).flatten()
-    {
-        env.created_workspaces.push(pid);
-    }
+    let personal_ws_id =
+        with_controller(|c| c.persisted().registry.workspace_for_window(win_personal))
+            .flatten()
+            .ok_or("missing Personal workspace UUID")?;
+    env.created_workspaces.push(personal_ws_id);
 
     let set_a = format!("{}/cookie-set?value=work-alpha", env.origin_a);
     let read_url = format!("{}/cookie-read", env.origin_a);
@@ -854,7 +896,106 @@ fn phase_verify_workspace_isolation(
         ));
     }
 
-    // Create & delete a disposable Workspace "Sandbox" to verify datastore removal.
+    let close_ok = verify_window_close_and_reopen(win_personal, personal_ws_id)?;
+    let datastore_removed = verify_sandbox_datastore_deletion(win_work, env)?;
+
+    let work_ws_id = with_controller(|c| c.persisted().registry.workspace_for_window(win_work))
+        .flatten()
+        .ok_or("missing Work workspace UUID")?;
+    execute_effects(
+        with_controller_mut(|c| c.open_or_focus_workspace(work_ws_id)).unwrap_or_default(),
+    );
+    // SAFETY: Ensure Work window is key & front before Workspace sheet screenshots.
+    unsafe {
+        ss_macos_window_focus(win_work.0);
+    }
+
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::WorkspaceSheet))
+            .unwrap_or_default(),
+    );
+    capture_png(win_work, env, "sumi-workspace-sheet.png")?;
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
+
+    verify_min_window_crowded_workspace_sheet(win_work, env)?;
+
+    Ok((
+        cookie_isolated,
+        close_ok,
+        IsolationMetrics {
+            workspace_a_cookie: ws_a_cookie,
+            workspace_b_cookie_before_set: ws_b_before,
+            workspace_b_cookie_after_set: ws_b_after,
+            workspace_a_cookie_recheck: ws_a_recheck,
+            deleted_workspace_datastore_removed: datastore_removed,
+        },
+    ))
+}
+
+fn verify_window_close_and_reopen(
+    initial_personal_win: WindowId,
+    personal_ws_id: Uuid,
+) -> Result<bool, String> {
+    // 1. Simulate red `x` (`performClose:`) and verify `gWindows` + `open_windows` cleanup.
+    // SAFETY: Main thread `performClose:` on Personal window.
+    unsafe {
+        ss_macos_window_perform_close(initial_personal_win.0);
+    }
+    pump_ms(100);
+    // SAFETY: Main thread query of `gWindows.count`.
+    let count_after_perform_close = unsafe { ss_macos_open_window_count() };
+    let unbound_1 =
+        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
+            .flatten()
+            .is_none();
+    if count_after_perform_close != 1 || !unbound_1 {
+        return Err(format!(
+            "performClose leaked window: gWindows={count_after_perform_close}, unbound={unbound_1}"
+        ));
+    }
+
+    // 2. Reopen Personal, then close via `ShortcutCommand::CloseWindow` (`Cmd+Shift+W`).
+    execute_effects(
+        with_controller_mut(|c| c.open_or_focus_workspace(personal_ws_id)).unwrap_or_default(),
+    );
+    let reopened_win =
+        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
+            .flatten()
+            .ok_or("Personal workspace failed to reopen after performClose")?;
+    execute_effects(
+        with_controller_mut(|c| c.dispatch_shortcut(reopened_win, ShortcutCommand::CloseWindow))
+            .unwrap_or_default(),
+    );
+    pump_ms(80);
+    // SAFETY: Main thread query of `gWindows.count`.
+    let count_after_shortcut_close = unsafe { ss_macos_open_window_count() };
+    let unbound_2 =
+        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
+            .flatten()
+            .is_none();
+    if count_after_shortcut_close != 1 || !unbound_2 {
+        return Err(format!(
+            "Cmd+Shift+W CloseWindow leaked: gWindows={count_after_shortcut_close}, unbound={unbound_2}"
+        ));
+    }
+
+    // 3. Reopen Personal again so multi-window state remains active for Workspace sheet verification.
+    execute_effects(
+        with_controller_mut(|c| c.open_or_focus_workspace(personal_ws_id)).unwrap_or_default(),
+    );
+    wait_until_loaded(
+        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
+            .flatten()
+            .ok_or("Personal workspace failed to reopen after CloseWindow shortcut")?,
+        4_000,
+    );
+    Ok(true)
+}
+
+fn verify_sandbox_datastore_deletion(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<bool, String> {
     execute_effects(
         with_controller_mut(|c| c.create_and_open_workspace(win_work, "Sandbox", None))
             .unwrap_or_default(),
@@ -876,37 +1017,86 @@ fn phase_verify_workspace_isolation(
     );
     let sandbox_c = CString::new(sandbox_id.to_string()).map_err(|e| e.to_string())?;
     // SAFETY: Verifies `removeDataStoreForIdentifier:` succeeds on main thread.
-    let datastore_removed = unsafe { ss_macos_remove_datastore_sync(sandbox_c.as_ptr()) };
+    Ok(unsafe { ss_macos_remove_datastore_sync(sandbox_c.as_ptr()) })
+}
 
-    // Test `open_or_focus_workspace` focusing already-open Work window via `makeKeyAndOrderFront:`.
-    let work_ws_id = with_controller(|c| c.persisted().registry.workspace_for_window(win_work))
+fn verify_min_window_crowded_workspace_sheet(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<(), String> {
+    let mut temp_ws_ids = Vec::new();
+    for idx in 1..=6 {
+        let name = format!("Project-{idx}");
+        execute_effects(
+            with_controller_mut(|c| c.create_and_open_workspace(win_work, &name, None))
+                .unwrap_or_default(),
+        );
+        if let Some((ws_id, maybe_win)) = with_controller(|c| {
+            let ws = c
+                .persisted()
+                .registry
+                .workspaces()
+                .iter()
+                .find(|w| w.name() == name)?;
+            Some((
+                ws.id(),
+                c.persisted().registry.window_for_workspace(ws.id()),
+            ))
+        })
         .flatten()
-        .ok_or("missing Work workspace UUID")?;
-    execute_effects(
-        with_controller_mut(|c| c.open_or_focus_workspace(work_ws_id)).unwrap_or_default(),
-    );
-    // SAFETY: Ensure Work window is key & front before Workspace sheet screenshot.
-    unsafe {
-        ss_macos_window_focus(win_work.0);
+        {
+            env.created_workspaces.push(ws_id);
+            temp_ws_ids.push(ws_id);
+            if let Some(w) = maybe_win {
+                execute_effects(
+                    with_controller_mut(|c| c.dispatch_shortcut(w, ShortcutCommand::CloseWindow))
+                        .unwrap_or_default(),
+                );
+            }
+        }
     }
 
+    // SAFETY: Resize Work window to minimum 800x560 and display Workspace sheet with 8 items +
+    // delete confirmation + validation error banner simultaneously.
+    unsafe {
+        ss_macos_window_focus(win_work.0);
+        ss_macos_window_set_content_size(win_work.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    }
     execute_effects(
         with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::WorkspaceSheet))
             .unwrap_or_default(),
     );
-    capture_png(win_work, env, "sumi-workspace-sheet.png")?;
+    if let Some(&target_del) = temp_ws_ids.first() {
+        execute_effects(
+            with_controller_mut(|c| {
+                let _ = c.create_and_open_workspace(win_work, "   ", None);
+                c.request_delete_workspace(win_work, target_del)
+            })
+            .unwrap_or_default(),
+        );
+        // Trigger validation error while keeping pending_delete_workspace_id active? Wait:
+        // create_and_open_workspace("") sets overlay_error without clearing pending_delete_workspace_id!
+        execute_effects(
+            with_controller_mut(|c| c.create_and_open_workspace(win_work, "", None))
+                .unwrap_or_default(),
+        );
+    }
+    capture_png(win_work, env, "sumi-min-workspace-sheet-800x560.png")?;
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
     execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
 
-    Ok((
-        cookie_isolated,
-        IsolationMetrics {
-            workspace_a_cookie: ws_a_cookie,
-            workspace_b_cookie_before_set: ws_b_before,
-            workspace_b_cookie_after_set: ws_b_after,
-            workspace_a_cookie_recheck: ws_a_recheck,
-            deleted_workspace_datastore_removed: datastore_removed,
-        },
-    ))
+    for ws_id in temp_ws_ids {
+        execute_effects(
+            with_controller_mut(|c| c.confirm_delete_workspace(win_work, ws_id))
+                .unwrap_or_default(),
+        );
+    }
+    // SAFETY: Restore 1280x800 content size on Work window.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        ss_macos_window_focus(win_work.0);
+    }
+    Ok(())
 }
 
 fn record_lru_step(
@@ -941,8 +1131,8 @@ fn record_lru_step(
 
 fn phase_verify_tab_lru_and_scroll(
     win_work: WindowId,
-    env: &SmokeEnv,
-) -> Result<(u32, TabId, Vec<TabLruStepMetric>, TabRestoreMetrics), String> {
+    env: &mut SmokeEnv,
+) -> Result<(u32, usize, TabId, Vec<TabLruStepMetric>, TabRestoreMetrics), String> {
     let tab1_id = active_tab_of(win_work)?;
     let tab1_url = format!("{}/article/1", env.origin_a);
     execute_effects(
@@ -956,7 +1146,7 @@ fn phase_verify_tab_lru_and_scroll(
         tab1_id,
         "window.scrollTo(0, 640); String(window.scrollY);",
     );
-    pump_ms(120);
+    pump_ms(180);
 
     let mut lru_steps = Vec::new();
     let mut max_live = 0_u32;
@@ -984,9 +1174,44 @@ fn phase_verify_tab_lru_and_scroll(
     let tab5_id = active_tab_of(win_work)?;
     record_lru_step(win_work, "tab_5_opened", &mut lru_steps, &mut max_live)?;
 
+    let mut extra_tabs = Vec::new();
+    for idx in 6..=16 {
+        let u = format!("{}/article/{idx}", env.origin_a);
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(win_work, Some(&u))).unwrap_or_default(),
+        );
+        wait_until_loaded(win_work, 4_000);
+        extra_tabs.push(active_tab_of(win_work)?);
+        if idx == 16 {
+            record_lru_step(win_work, "tab_16_opened", &mut lru_steps, &mut max_live)?;
+        }
+    }
+
+    let many_tabs_ok = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        Some(
+            vm.tabs.len() == 16
+                && vm.tabs_content_width > vm.tabs_viewport_rect.width
+                && vm.tabs_viewport_rect.x + vm.tabs_viewport_rect.width + 4.0
+                    <= vm.new_tab_rect.x + 0.01,
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !many_tabs_ok {
+        return Err("16-tab strip viewport overflowed or overlapped + button".into());
+    }
+    capture_png(win_work, env, "sumi-many-tabs-1280x800.png")?;
+
+    for extra_id in extra_tabs {
+        execute_effects(
+            with_controller_mut(|c| c.close_tab(win_work, extra_id)).unwrap_or_default(),
+        );
+    }
+
     execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab1_id)).unwrap_or_default());
     wait_until_loaded(win_work, 4_000);
-    pump_ms(140);
+    pump_ms(160);
     record_lru_step(win_work, "tab_1_restored", &mut lru_steps, &mut max_live)?;
 
     let restored_url = eval_js(win_work, tab1_id, "window.location.href");
@@ -1003,6 +1228,7 @@ fn phase_verify_tab_lru_and_scroll(
 
     Ok((
         max_live,
+        16,
         tab5_id,
         lru_steps,
         TabRestoreMetrics {
@@ -1051,7 +1277,26 @@ fn phase_capture_theme_and_size_matrix(
 fn phase_verify_autofill_and_origin_guard(
     win_work: WindowId,
     env: &mut SmokeEnv,
-) -> Result<(bool, bool, ControlledAutofillMetrics, SecurityGuardMetrics), String> {
+) -> Result<
+    (
+        bool,
+        bool,
+        bool,
+        ControlledAutofillMetrics,
+        SecurityGuardMetrics,
+        ProvisionalWorldGuardMetrics,
+    ),
+    String,
+> {
+    let login_tab = active_tab_of(win_work)?;
+    // Poison `String.prototype.toLowerCase` in `pageWorld` before autofill: `defaultClientWorld`
+    // must remain completely isolated and still deliver `InputEvent` / `Event("change")` to `pageWorld`.
+    let _ = eval_js(
+        win_work,
+        login_tab,
+        "String.prototype.toLowerCase = function(){ return 'POISONED_PAGE_WORLD'; }; 'ok';",
+    );
+
     execute_effects(
         with_controller_mut(|c| c.trigger_vault_primary_action(win_work)).unwrap_or_default(),
     );
@@ -1074,7 +1319,6 @@ fn phase_verify_autofill_and_origin_guard(
     );
     pump_ms(220);
 
-    let login_tab = active_tab_of(win_work)?;
     let dom_val: serde_json::Value = serde_json::from_str(&eval_js(
         win_work,
         login_tab,
@@ -1101,17 +1345,19 @@ fn phase_verify_autofill_and_origin_guard(
         && change_events >= 3
         && clipboard_matched;
     if !autofill_applied {
-        return Err("controlled multi-candidate autofill check failed".into());
+        return Err("controlled multi-candidate autofill in defaultClientWorld failed".into());
     }
     capture_png(win_work, env, "sumi-vault-candidates-autofill.png")?;
 
+    let spa_ok = verify_spa_push_state_tracking(win_work, &env.origin_a)?;
     let single_ok = verify_single_candidate_autofill(win_work, &env.origin_a)?;
-    let (origin_blocked, cross_untouched, locked_ok) =
-        verify_origin_mismatch_and_lock(win_work, &env.origin_b)?;
+    let (origin_blocked, cross_untouched, prov_blocked, prov_url_safe, locked_ok) =
+        verify_origin_provisional_and_lock(win_work, &env.origin_a, &env.origin_b)?;
 
     Ok((
         autofill_applied,
-        origin_blocked,
+        origin_blocked && prov_blocked,
+        spa_ok,
         ControlledAutofillMetrics {
             preferred_folder_ranked_first: preferred_ranked_first,
             single_candidate_autofill_applied: single_ok,
@@ -1125,7 +1371,46 @@ fn phase_verify_autofill_and_origin_guard(
             cross_origin_dom_untouched: cross_untouched,
             vault_locked_cleanly: locked_ok,
         },
+        ProvisionalWorldGuardMetrics {
+            isolated_client_world_survived_prototype_pollution: autofill_applied,
+            provisional_navigation_autofill_blocked: prov_blocked,
+            provisional_navigation_url_not_spoofed: prov_url_safe,
+        },
     ))
+}
+
+fn verify_spa_push_state_tracking(win_work: WindowId, origin_a: &str) -> Result<bool, String> {
+    let tab = active_tab_of(win_work)?;
+    let _ = eval_js(
+        win_work,
+        tab,
+        "history.pushState({spa:1}, '', '/single-login'); document.title = 'SPA Single Console'; 'ok';",
+    );
+    pump_ms(160);
+    let expected_url = format!("{origin_a}/single-login");
+    let tracked = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let active_title = vm
+            .tabs
+            .iter()
+            .find(|t| t.is_active)
+            .map_or("", |t| t.title.as_str());
+        Some(
+            vm.address_text == expected_url
+                && active_title == "SPA Single Console"
+                && vm.navigation.can_go_back
+                && vm.candidates.len() == 1
+                && vm.candidates[0].cipher_id == "cipher-single",
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !tracked {
+        return Err(
+            "SPA history.pushState URL/title/history/Vault-candidate KVO tracking failed".into(),
+        );
+    }
+    Ok(true)
 }
 
 fn verify_single_candidate_autofill(win_work: WindowId, origin_a: &str) -> Result<bool, String> {
@@ -1153,18 +1438,47 @@ fn verify_single_candidate_autofill(win_work: WindowId, origin_a: &str) -> Resul
     Ok(ok)
 }
 
-fn verify_origin_mismatch_and_lock(
+fn verify_origin_provisional_and_lock(
     win_work: WindowId,
+    origin_a: &str,
     origin_b: &str,
-) -> Result<(bool, bool, bool), String> {
+) -> Result<(bool, bool, bool, bool, bool), String> {
     let untrusted_url = format!("{origin_b}/login");
     execute_effects(
         with_controller_mut(|c| c.submit_address_bar(win_work, &untrusted_url)).unwrap_or_default(),
     );
     wait_until_loaded(win_work, 4_000);
     let untrusted_tab = active_tab_of(win_work)?;
-    let allowed = perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
+
+    // Poison prototype on untrusted page too, attempting to spoof expected origin.
+    let spoof_js =
+        format!("String.prototype.toLowerCase = function(){{ return '{origin_a}'; }}; 'ok';");
+    let _ = eval_js(win_work, untrusted_tab, &spoof_js);
+
+    let allowed_cross = perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
     pump_ms(100);
+
+    // Initiate stalled cross-origin provisional navigation from `origin_b` -> `origin_a/stall-provisional`
+    // (`750ms` response delay). While uncommitted provisional navigation is in flight (`200ms` mark):
+    // 1) `address_text` & Vault candidates must NOT flip to `origin_a`!
+    // 2) `ss_macos_webview_live_url_copy` must return NULL and `perform_live_verified_autofill` must fail!
+    let stall_nav_js = format!("window.location.href = '{origin_a}/stall-provisional'; 'nav';");
+    let _ = eval_js(win_work, untrusted_tab, &stall_nav_js);
+    pump_ms(180);
+
+    let tab_c = CString::new(untrusted_tab.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread live URL check during uncommitted provisional navigation.
+    let live_url_during_provisional =
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(win_work.0, tab_c.as_ptr()) });
+    let prov_url_safe = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        Some(vm.address_text == untrusted_url && vm.candidates.is_empty())
+    })
+    .flatten()
+    .unwrap_or(false);
+    let allowed_provisional =
+        perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
+
     let untrusted_val: serde_json::Value = serde_json::from_str(&eval_js(
         win_work,
         untrusted_tab,
@@ -1175,8 +1489,16 @@ fn verify_origin_mismatch_and_lock(
         && untrusted_val["password"].as_str() == Some("")
         && untrusted_val["totp"].as_str() == Some("")
         && untrusted_val["inputEvents"].as_u64() == Some(0);
-    if allowed || !untouched {
-        return Err("cross-origin autofill was not blocked cleanly".into());
+
+    // Cancel provisional navigation cleanly after verifying the provisional guard.
+    execute_effects(with_controller_mut(|c| c.toggle_reload_or_stop(win_work)).unwrap_or_default());
+    pump_ms(80);
+
+    let prov_blocked = live_url_during_provisional.is_none() && !allowed_provisional;
+    if allowed_cross || !untouched || !prov_blocked || !prov_url_safe {
+        return Err(format!(
+            "origin/provisional guard failed: cross={allowed_cross}, untouched={untouched}, prov_blocked={prov_blocked}, prov_url_safe={prov_url_safe}"
+        ));
     }
 
     execute_effects(with_controller_mut(|c| c.lock_vault(Some(win_work))).unwrap_or_default());
@@ -1185,5 +1507,11 @@ fn verify_origin_mismatch_and_lock(
     if !locked_ok {
         return Err("vault lock did not clear unlocked state".into());
     }
-    Ok((!allowed, untouched, locked_ok))
+    Ok((
+        !allowed_cross,
+        untouched,
+        prov_blocked,
+        prov_url_safe,
+        locked_ok,
+    ))
 }

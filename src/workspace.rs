@@ -235,10 +235,75 @@ impl WorkspaceRegistry {
         name: impl Into<String>,
         preferred_vault_folder: Option<String>,
     ) -> Result<Uuid, WorkspaceError> {
-        let ws = Workspace::new(name, preferred_vault_folder)?;
+        self.create_workspace_near(name, preferred_vault_folder, None)
+    }
+
+    pub fn create_workspace_near(
+        &mut self,
+        name: impl Into<String>,
+        preferred_vault_folder: Option<String>,
+        anchor_window: Option<WindowId>,
+    ) -> Result<Uuid, WorkspaceError> {
+        let mut ws = Workspace::new(name, preferred_vault_folder)?;
+        ws.window_rect = self.cascaded_rect_for_new_workspace(anchor_window);
         let id = ws.id();
         self.workspaces.push(ws);
         Ok(id)
+    }
+
+    pub fn cascaded_rect_for_new_workspace(&self, anchor_window: Option<WindowId>) -> WindowRect {
+        const CASCADE_STEP: f64 = 28.0;
+        const WRAP_SLOTS: u32 = 10;
+
+        if self.open_windows.is_empty() {
+            return WindowRect::default();
+        }
+        let open_rects: Vec<WindowRect> = self
+            .open_windows
+            .values()
+            .filter_map(|ws_id| self.workspace(*ws_id).map(Workspace::window_rect))
+            .collect();
+        let base = anchor_window
+            .and_then(|wid| self.workspace_for_window(wid))
+            .and_then(|ws_id| self.workspace(ws_id))
+            .map_or_else(
+                || open_rects.last().copied().unwrap_or_default(),
+                Workspace::window_rect,
+            );
+        let default_rect = WindowRect::default();
+
+        for step in 1..=(WRAP_SLOTS * 2) {
+            let slot = f64::from(((step - 1) % WRAP_SLOTS) + 1);
+            let raw_x = base.x + slot * CASCADE_STEP;
+            let raw_y = base.y + slot * CASCADE_STEP;
+            let cand_x = if raw_x > 520.0 {
+                default_rect.x + slot * 18.0
+            } else {
+                raw_x
+            };
+            let cand_y = if raw_y > 400.0 {
+                default_rect.y + slot * 18.0
+            } else {
+                raw_y
+            };
+            let collides = open_rects
+                .iter()
+                .any(|r| (r.x - cand_x).abs() < 12.0 && (r.y - cand_y).abs() < 12.0);
+            if !collides {
+                return WindowRect::new(
+                    cand_x,
+                    cand_y,
+                    DEFAULT_WINDOW_WIDTH,
+                    DEFAULT_WINDOW_HEIGHT,
+                );
+            }
+        }
+        WindowRect::new(
+            base.x + CASCADE_STEP,
+            base.y + CASCADE_STEP,
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        )
     }
 
     pub fn rename_workspace(

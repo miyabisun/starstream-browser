@@ -369,6 +369,37 @@ mod tests {
     }
 
     #[test]
+    fn candidate_popover_and_workspace_badges_meet_wcag_aa_contrast() {
+        for (name, variant) in [("Sumi", ThemeVariant::Sumi), ("Yuki", ThemeVariant::Yuki)] {
+            let p = variant.palette();
+            let rec_row_bg = p.primary_subtle.composite_over(p.surface_raised);
+            let rec_text_ratio = p.on_surface.contrast_ratio(rec_row_bg);
+            assert!(
+                rec_text_ratio >= 4.5,
+                "{name}: on_surface on recommended row contrast {rec_text_ratio:.2} must be >= 4.5"
+            );
+
+            let pref_badge_ratio = p.primary.contrast_ratio(p.surface_sunken);
+            assert!(
+                pref_badge_ratio >= 4.5,
+                "{name}: primary text on surface_sunken badge contrast {pref_badge_ratio:.2} must be >= 4.5"
+            );
+
+            let neutral_badge_ratio = p.muted.contrast_ratio(p.surface_sunken);
+            assert!(
+                neutral_badge_ratio >= 4.5,
+                "{name}: muted text on surface_sunken badge contrast {neutral_badge_ratio:.2} must be >= 4.5"
+            );
+
+            let ws_badge_ratio = p.primary.contrast_ratio(p.surface);
+            assert!(
+                ws_badge_ratio >= 4.5,
+                "{name}: current-window badge primary text on surface contrast {ws_badge_ratio:.2} must be >= 4.5"
+            );
+        }
+    }
+
+    #[test]
     fn primary_tokens_are_slate_blue_and_never_warning_amber() {
         for variant in [ThemeVariant::Sumi, ThemeVariant::Yuki] {
             let p = variant.palette();

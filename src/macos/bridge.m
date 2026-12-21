@@ -8,6 +8,9 @@
 #include <string.h>
 
 // --- Callbacks implemented in Rust (`src/macos/mod.rs`) ---
+extern void ss_rust_on_app_will_terminate(void);
+extern void ss_rust_on_flush_dirty_state(void);
+extern void ss_rust_on_vault_unlock_job_ready(uint64_t job_id);
 extern void ss_rust_on_window_closed(uint64_t win_id);
 extern void ss_rust_on_window_resized(uint64_t win_id, double x, double y, double w, double h);
 extern void ss_rust_on_system_appearance_changed(bool is_dark);
@@ -156,6 +159,60 @@ static SSPalette *ssParsePalette(NSDictionary *dict) {
     p.dangerSubtle = ssColorFromJsonArray(dict[@"danger_subtle"], p.surfaceRaised);
     p.onDanger = ssColorFromJsonArray(dict[@"on_danger"], [NSColor whiteColor]);
     return p;
+}
+
+static void *kSSAppearanceKVOContext = &kSSAppearanceKVOContext;
+static void *kSSWebViewKVOContext = &kSSWebViewKVOContext;
+
+static char *ssCopyUTF8StringOrNull(NSString *str) {
+    if (!str) {
+        return NULL;
+    }
+    const char *utf8 = str.UTF8String;
+    if (!utf8) {
+        return NULL;
+    }
+    return strdup(utf8);
+}
+
+static NSInteger ssEffectivePortForURL(NSURL *url) {
+    if (url.port) {
+        return url.port.integerValue;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"https"]) {
+        return 443;
+    }
+    if ([scheme isEqualToString:@"http"]) {
+        return 80;
+    }
+    return -1;
+}
+
+static BOOL ssUrlsShareHttpOrigin(NSURL *a, NSURL *b) {
+    if (!a || !b || !a.scheme || !b.scheme) {
+        return NO;
+    }
+    NSString *sa = a.scheme.lowercaseString;
+    NSString *sb = b.scheme.lowercaseString;
+    if (![sa isEqualToString:sb]) {
+        return NO;
+    }
+    if (![sa isEqualToString:@"http"] && ![sa isEqualToString:@"https"]) {
+        return NO;
+    }
+    NSString *ha = a.host.lowercaseString ?: @"";
+    NSString *hb = b.host.lowercaseString ?: @"";
+    if ([ha hasSuffix:@"."] && ![ha hasPrefix:@"["]) {
+        ha = [ha substringToIndex:ha.length - 1];
+    }
+    if ([hb hasSuffix:@"."] && ![hb hasPrefix:@"["]) {
+        hb = [hb substringToIndex:hb.length - 1];
+    }
+    if (ha.length == 0 || ![ha isEqualToString:hb]) {
+        return NO;
+    }
+    return ssEffectivePortForURL(a) == ssEffectivePortForURL(b);
 }
 
 static NSRect ssRectFromDict(NSDictionary *d) {
@@ -501,6 +558,17 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         [super keyDown:event];
         return;
     }
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL hasCmdOrCtrlOrAlt =
+        (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) != 0;
+    if (!hasCmdOrCtrlOrAlt && event.keyCode == 48) {
+        if ((flags & NSEventModifierFlagShift) != 0) {
+            [self.window selectPreviousKeyView:self];
+        } else {
+            [self.window selectNextKeyView:self];
+        }
+        return;
+    }
     NSString *chars = event.charactersIgnoringModifiers ?: @"";
     if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"] || [chars isEqualToString:@"\n"]) {
         if (self.onClick) {
@@ -652,13 +720,42 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 }
 @end
 
+static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
+    NSMutableArray<NSView *> *ring = [NSMutableArray arrayWithCapacity:candidates.count];
+    for (NSView *v in candidates) {
+        if (!v || v.isHidden) {
+            continue;
+        }
+        if ([v isKindOfClass:[NSTextField class]]) {
+            NSTextField *tf = (NSTextField *)v;
+            if (!tf.isEditable || !tf.isEnabled) {
+                continue;
+            }
+        } else if (![v canBecomeKeyView]) {
+            continue;
+        }
+        [ring addObject:v];
+    }
+    NSUInteger count = ring.count;
+    if (count == 0) {
+        return;
+    }
+    for (NSUInteger i = 0; i < count; i++) {
+        ring[i].nextKeyView = ring[(i + 1) % count];
+    }
+}
+
 // --- Single-line focus-border input container (`surface-sunken`, zero double focus ring) ---
 @interface SSInputBoxView : NSView <NSTextFieldDelegate>
 @property (nonatomic, strong, readonly) NSTextField *textField;
 @property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, copy) NSString *leadingLabelText;
 @property (nonatomic, copy) NSString *placeholderText;
 @property (nonatomic, copy) void (^onSubmit)(NSString *value);
 @property (nonatomic, copy) void (^onEscape)(void);
+@property (nonatomic, copy) void (^onBlurUnsubmitted)(void);
+@property (nonatomic) BOOL isSubmitting;
+- (void)setCommittedTextValue:(NSString *)text;
 @end
 
 @implementation SSInputBoxView
@@ -691,9 +788,20 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     return YES;
 }
 
+- (CGFloat)leadingPrefixInset {
+    return self.leadingLabelText.length > 0 ? 44.0 : 9.0;
+}
+
+- (void)setLeadingLabelText:(NSString *)leadingLabelText {
+    _leadingLabelText = [leadingLabelText copy];
+    _textField.frame = [self innerTextFrameForBounds:self.bounds];
+    [self setNeedsDisplay:YES];
+}
+
 - (NSRect)innerTextFrameForBounds:(NSRect)b {
     CGFloat textH = 18.0;
-    return NSMakeRect(9.0, floor((b.size.height - textH) * 0.5), MAX(20.0, b.size.width - 18.0), textH);
+    CGFloat leftX = [self leadingPrefixInset];
+    return NSMakeRect(leftX, floor((b.size.height - textH) * 0.5), MAX(20.0, b.size.width - leftX - 9.0), textH);
 }
 
 - (void)setFrame:(NSRect)frame {
@@ -713,6 +821,17 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         return YES;
     }
     return NO;
+}
+
+- (void)setCommittedTextValue:(NSString *)text {
+    NSString *clean = text ?: @"";
+    _textField.stringValue = clean;
+    if ([self isFieldFocused] && [_textField currentEditor]) {
+        NSText *editor = [_textField currentEditor];
+        editor.string = clean;
+        [editor setSelectedRange:NSMakeRange(0, clean.length)];
+    }
+    [self setNeedsDisplay:YES];
 }
 
 - (void)applyPalette:(SSPalette *)palette {
@@ -747,6 +866,9 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
 - (void)controlTextDidEndEditing:(NSNotification *)obj {
     (void)obj;
+    if (!self.isSubmitting && self.onBlurUnsubmitted) {
+        self.onBlurUnsubmitted();
+    }
     [self setNeedsDisplay:YES];
 }
 
@@ -755,7 +877,10 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     (void)textView;
     if (commandSelector == @selector(insertNewline:)) {
         if (self.onSubmit) {
-            self.onSubmit(_textField.stringValue ?: @"");
+            self.isSubmitting = YES;
+            NSString *val = _textField.stringValue ?: @"";
+            self.onSubmit(val);
+            self.isSubmitting = NO;
         }
         return YES;
     }
@@ -773,8 +898,10 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
 - (void)mouseDown:(NSEvent *)event {
     (void)event;
-    [self.window makeFirstResponder:_textField];
-    [self setNeedsDisplay:YES];
+    if (_textField.isEditable) {
+        [self.window makeFirstResponder:_textField];
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -789,6 +916,25 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     [p.surfaceSunken setFill];
     [fillPath fill];
 
+    if (self.leadingLabelText.length > 0) {
+        NSDictionary *lblAttrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: p.muted,
+        };
+        NSSize lblSz = [self.leadingLabelText sizeWithAttributes:lblAttrs];
+        NSRect lblRect = NSMakeRect(
+            8.0,
+            floor((self.bounds.size.height - lblSz.height) * 0.5),
+            28.0,
+            lblSz.height
+        );
+        [self.leadingLabelText drawInRect:lblRect withAttributes:lblAttrs];
+
+        [p.borderSubtle setFill];
+        NSRect sepRect = NSMakeRect(38.0, 7.0, 1.0, MAX(0.0, self.bounds.size.height - 14.0));
+        NSRectFillUsingOperation(sepRect, NSCompositingOperationSourceOver);
+    }
+
     if (focused) {
         // DESIGN.md: single gapless 2px primary border on input fields (no double outer ring).
         NSRect strokeRect = NSInsetRect(self.bounds, 1.0, 1.0);
@@ -801,6 +947,41 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         [p.borderControl setStroke];
         [fillPath stroke];
     }
+}
+@end
+
+@interface SSFlippedView : NSView
+@end
+
+@implementation SSFlippedView
+- (BOOL)isFlipped {
+    return YES;
+}
+@end
+
+@interface SSTabScrollView : NSScrollView
+@end
+
+@implementation SSTabScrollView
+- (void)scrollWheel:(NSEvent *)event {
+    NSView *doc = self.documentView;
+    if (!doc) {
+        return;
+    }
+    CGFloat maxOffset = MAX(0.0, doc.frame.size.width - self.contentView.bounds.size.width);
+    if (maxOffset <= 0.5) {
+        return;
+    }
+    CGFloat delta = fabs(event.scrollingDeltaX) >= fabs(event.scrollingDeltaY)
+        ? event.scrollingDeltaX
+        : event.scrollingDeltaY;
+    if (!event.hasPreciseScrollingDeltas) {
+        delta *= 18.0;
+    }
+    NSPoint cur = self.contentView.bounds.origin;
+    CGFloat nextX = MIN(maxOffset, MAX(0.0, cur.x - delta));
+    [self.contentView scrollToPoint:NSMakePoint(nextX, 0.0)];
+    [self reflectScrolledClipView:self.contentView];
 }
 @end
 
@@ -834,8 +1015,8 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 }
 
 - (NSRect)closeHitRect {
-    CGFloat sz = 20.0;
-    return NSMakeRect(self.bounds.size.width - sz - 4.0, (self.bounds.size.height - sz) * 0.5, sz, sz);
+    CGFloat sz = 24.0;
+    return NSMakeRect(self.bounds.size.width - sz - 2.0, (self.bounds.size.height - sz) * 0.5, sz, sz);
 }
 
 - (void)updateTrackingAreas {
@@ -953,7 +1134,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         [p.hover setFill];
         [closeBg fill];
     }
-    NSRect closeIconRect = NSInsetRect(closeBox, 4.5, 4.5);
+    NSRect closeIconRect = NSInsetRect(closeBox, 6.5, 6.5);
     ssDrawVectorIcon(SSIconClose, closeIconRect, self.isActiveTab ? p.onSurface : p.muted);
 
     CGFloat textRight = closeBox.origin.x - 4.0;
@@ -1170,6 +1351,21 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     return lbl;
 }
 
+static CGFloat ssMeasureBadgeWidth(NSString *text, CGFloat minWidth, CGFloat maxWidth) {
+    if (text.length == 0) {
+        return minWidth;
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
+    };
+    CGFloat w = ceil([text sizeWithAttributes:attrs].width) + 18.0;
+    return MIN(maxWidth, MAX(minWidth, w));
+}
+
+static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
+    return @[@"URL", @"title", @"canGoBack", @"canGoForward", @"loading"];
+}
+
 // --- Per-Tab Live WKWebView Wrapper ---
 @class SSBrowserWindowController;
 
@@ -1177,9 +1373,15 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 @property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
 @property (nonatomic, copy) NSString *tabId;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, copy) NSString *committedURL;
+@property (nonatomic) BOOL isProvisionalNavigation;
+@property (nonatomic) BOOL isObservingKVO;
+@property (nonatomic) BOOL kvoSyncScheduled;
 @property (nonatomic) BOOL hasPendingRestoreScroll;
 @property (nonatomic) double restoreScrollX;
 @property (nonatomic) double restoreScrollY;
+- (void)attachKVOToWebView:(WKWebView *)wv;
+- (void)detachKVOFromWebView:(WKWebView *)wv;
 @end
 
 // Weak trampoline preventing WKUserContentController -> SSTabWebViewEntry -> WKWebView retain cycles.
@@ -1196,6 +1398,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 // --- Custom Window routing Cmd-shortcuts cleanly to Rust ---
 @interface SSBrowserWindow : NSWindow
 @property (nonatomic) uint64_t starstreamWindowId;
+@property (nonatomic) BOOL hasActiveModalSheet;
 @end
 
 @implementation SSBrowserWindow
@@ -1207,14 +1410,17 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     BOOL ctrl = (flags & NSEventModifierFlagControl) != 0;
 
     if (!cmd && !shift && !alt && !ctrl && event.keyCode == 53) {
-        // Escape key dismisses any active sheet/popover or cancels destructive confirmation.
+        if (self.hasActiveModalSheet) {
+            ss_rust_on_overlay_dismiss(self.starstreamWindowId);
+            return YES;
+        }
         ss_rust_on_overlay_dismiss(self.starstreamWindowId);
     }
 
     if (cmd && !ctrl) {
         NSString *chars = event.charactersIgnoringModifiers ?: @"";
         NSString *lower = chars.lowercaseString;
-        // Let standard text editing commands pass straight through to Edit menu / responder chain.
+        // Let standard text editing and app lifecycle commands pass straight through.
         if (!shift && !alt &&
             ([lower isEqualToString:@"c"] || [lower isEqualToString:@"v"] ||
              [lower isEqualToString:@"x"] || [lower isEqualToString:@"a"] ||
@@ -1232,7 +1438,6 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
             if (alt) mask |= 0x04;
             const char *utf8 = chars.UTF8String;
             if (utf8) {
-                // Match only shortcuts handled by Starstream so unhandled equivalents fall back.
                 BOOL isBrowserShortcut =
                     (!shift && !alt && (
                         [lower isEqualToString:@"t"] || [lower isEqualToString:@"w"] ||
@@ -1247,6 +1452,10 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
                     )) ||
                     (alt && !shift && [lower isEqualToString:@"l"]);
                 if (isBrowserShortcut) {
+                    if (self.hasActiveModalSheet) {
+                        // Modal sheet blocks background browser shortcuts cleanly.
+                        return YES;
+                    }
                     ss_rust_on_shortcut_key(self.starstreamWindowId, utf8, mask);
                     return YES;
                 }
@@ -1282,6 +1491,8 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 @property (nonatomic, strong) SSRootContentView *rootView;
 @property (nonatomic, strong) SSSurfaceBandView *toolbarView;
 @property (nonatomic, strong) SSSurfaceBandView *tabStripView;
+@property (nonatomic, strong) SSTabScrollView *tabScrollView;
+@property (nonatomic, strong) SSFlippedView *tabDocumentView;
 @property (nonatomic, strong) NSView *webViewContainer;
 @property (nonatomic, strong) SSToastBannerView *toastView;
 @property (nonatomic, strong) SSOverlayBackdropView *overlayBackdrop;
@@ -1299,10 +1510,13 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 @property (nonatomic, strong) NSMutableArray<SSTabPillView *> *tabPillViews;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, SSTabWebViewEntry *> *liveWebViews;
 @property (nonatomic, copy) NSString *activeTabId;
+@property (nonatomic, copy) NSString *syncedActiveTabId;
+@property (nonatomic, copy) NSString *syncedAddressText;
 @property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, copy) NSString *renderedOverlayKind;
 @property (nonatomic, copy) NSString *renderedOverlaySignature;
 
-// Overlay input references preserved across minor refreshes while the same sheet remains open.
+// Overlay input references preserved across background refreshes while the same sheet remains open.
 @property (nonatomic, strong) SSInputBoxView *wsNameInput;
 @property (nonatomic, strong) SSInputBoxView *wsFolderInput;
 @property (nonatomic, strong) SSInputBoxView *vaultServerInput;
@@ -1315,17 +1529,98 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
                    workspaceUuid:(NSString *)wsUuid
                             rect:(NSRect)contentRect;
 - (void)syncWithViewModel:(NSDictionary *)vm;
+- (void)destroyWebViewForTabId:(NSString *)tabUuid;
 @end
+
+// Global map of live `WindowId -> SSBrowserWindowController`.
+static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
 @implementation SSTabWebViewEntry
 
-- (void)reportStateToRustWithWebView:(WKWebView *)wv {
-    SSBrowserWindowController *owner = self.ownerWindow;
-    if (!owner) {
+- (void)dealloc {
+    [self detachKVOFromWebView:_webView];
+}
+
+- (void)attachKVOToWebView:(WKWebView *)wv {
+    if (!wv || self.isObservingKVO) {
         return;
     }
-    const char *urlCStr = wv.URL.absoluteString.UTF8String;
-    const char *titleCStr = wv.title.UTF8String;
+    for (NSString *kp in ssWebViewObservedKeyPaths()) {
+        [wv addObserver:self
+             forKeyPath:kp
+                options:NSKeyValueObservingOptionNew
+                context:kSSWebViewKVOContext];
+    }
+    self.isObservingKVO = YES;
+}
+
+- (void)detachKVOFromWebView:(WKWebView *)wv {
+    if (!wv || !self.isObservingKVO) {
+        return;
+    }
+    for (NSString *kp in ssWebViewObservedKeyPaths()) {
+        @try {
+            [wv removeObserver:self forKeyPath:kp context:kSSWebViewKVOContext];
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+    }
+    self.isObservingKVO = NO;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context {
+    (void)keyPath;
+    (void)object;
+    (void)change;
+    if (context != kSSWebViewKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    if (self.kvoSyncScheduled) {
+        return;
+    }
+    self.kvoSyncScheduled = YES;
+    __weak SSTabWebViewEntry *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SSTabWebViewEntry *s = weakSelf;
+        if (!s) {
+            return;
+        }
+        s.kvoSyncScheduled = NO;
+        WKWebView *wv = s.webView;
+        if (!wv || !s.ownerWindow) {
+            return;
+        }
+        // When no provisional navigation is in flight, same-origin URL mutations come from
+        // committed SPA `history.pushState` / `replaceState` / fragment navigations.
+        if (!s.isProvisionalNavigation && s.committedURL.length > 0 && wv.URL != nil) {
+            NSURL *prevURL = [NSURL URLWithString:s.committedURL];
+            if (prevURL && ssUrlsShareHttpOrigin(wv.URL, prevURL)) {
+                NSString *liveStr = wv.URL.absoluteString;
+                if (liveStr.length > 0 && ![liveStr isEqualToString:s.committedURL]) {
+                    s.committedURL = liveStr;
+                }
+            }
+        }
+        [s reportStateToRustWithWebView:wv];
+    });
+}
+
+- (void)reportStateToRustWithWebView:(WKWebView *)wv {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    if (!owner || !wv) {
+        return;
+    }
+    // Never propagate uncommitted provisional `WKWebView.URL` or provisional title to Rust.
+    const char *urlCStr = (!self.isProvisionalNavigation && self.committedURL.length > 0)
+        ? self.committedURL.UTF8String
+        : NULL;
+    const char *titleCStr = (!self.isProvisionalNavigation)
+        ? wv.title.UTF8String
+        : NULL;
     ss_rust_on_webview_state(
         owner.windowId,
         self.tabId.UTF8String,
@@ -1378,27 +1673,38 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     (void)navigation;
+    self.isProvisionalNavigation = YES;
     [self reportStateToRustWithWebView:webView];
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     (void)navigation;
+    self.isProvisionalNavigation = NO;
+    NSString *live = webView.URL.absoluteString;
+    self.committedURL = (live.length > 0) ? live : @"about:blank";
     [self reportStateToRustWithWebView:webView];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
+    if (!self.isProvisionalNavigation) {
+        NSString *live = webView.URL.absoluteString;
+        if (live.length > 0) {
+            self.committedURL = live;
+        }
+    }
     [self reportStateToRustWithWebView:webView];
     __weak SSTabWebViewEntry *weakTitleSelf = self;
     [webView evaluateJavaScript:@"document.title || ''" completionHandler:^(id titleRes, NSError *err) {
         (void)err;
         SSTabWebViewEntry *s = weakTitleSelf;
         SSBrowserWindowController *owner = s.ownerWindow;
-        if (s && owner && [titleRes isKindOfClass:[NSString class]] && [(NSString *)titleRes length] > 0) {
+        if (s && owner && !s.isProvisionalNavigation && s.committedURL.length > 0 &&
+            [titleRes isKindOfClass:[NSString class]] && [(NSString *)titleRes length] > 0) {
             ss_rust_on_webview_state(
                 owner.windowId,
                 s.tabId.UTF8String,
-                webView.URL.absoluteString.UTF8String,
+                s.committedURL.UTF8String,
                 [(NSString *)titleRes UTF8String],
                 webView.isLoading,
                 webView.canGoBack,
@@ -1436,6 +1742,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)navigation;
     (void)error;
+    self.isProvisionalNavigation = NO;
     self.hasPendingRestoreScroll = NO;
     [self reportStateToRustWithWebView:webView];
 }
@@ -1443,6 +1750,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)navigation;
     (void)error;
+    self.isProvisionalNavigation = NO;
     self.hasPendingRestoreScroll = NO;
     [self reportStateToRustWithWebView:webView];
 }
@@ -1576,13 +1884,28 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     };
 
     _addressBox = [[SSInputBoxView alloc] initWithFrame:NSZeroRect secure:NO];
+    _addressBox.leadingLabelText = @"URL";
     _addressBox.placeholderText = @"URL または検索語を入力";
-    _addressBox.textField.accessibilityLabel = @"アドレスバー";
+    _addressBox.textField.accessibilityLabel = @"URL";
     _addressBox.onSubmit = ^(NSString *value) {
         SSBrowserWindowController *s = weakSelf;
         if (s) {
             [s.window makeFirstResponder:nil];
             ss_rust_on_address_submitted(s.windowId, value.UTF8String ?: "");
+        }
+    };
+    _addressBox.onEscape = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) {
+            [s.addressBox setCommittedTextValue:(s.syncedAddressText ?: @"")];
+            [s.window makeFirstResponder:nil];
+            [s.addressBox setNeedsDisplay:YES];
+        }
+    };
+    _addressBox.onBlurUnsubmitted = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) {
+            [s.addressBox setCommittedTextValue:(s.syncedAddressText ?: @"")];
         }
     };
 
@@ -1621,6 +1944,15 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     [_toolbarView addSubview:_vaultManageButton];
     [_toolbarView addSubview:_themeButton];
 
+    _tabScrollView = [[SSTabScrollView alloc] initWithFrame:NSZeroRect];
+    _tabScrollView.drawsBackground = NO;
+    _tabScrollView.borderType = NSNoBorder;
+    _tabScrollView.hasHorizontalScroller = NO;
+    _tabScrollView.hasVerticalScroller = NO;
+    _tabDocumentView = [[SSFlippedView alloc] initWithFrame:NSZeroRect];
+    _tabScrollView.documentView = _tabDocumentView;
+    [_tabStripView addSubview:_tabScrollView];
+
     _addTabButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _addTabButton.tier = SSButtonTierQuiet;
     _addTabButton.leadingIcon = SSIconPlus;
@@ -1634,10 +1966,12 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    self.window.delegate = nil;
     NSArray<NSString *> *tabKeys = [self.liveWebViews allKeys];
     for (NSString *tid in tabKeys) {
         [self destroyWebViewForTabId:tid];
     }
+    [gWindows removeObjectForKey:@(self.windowId)];
     if (!self.suppressCloseCallback) {
         ss_rust_on_window_closed(self.windowId);
     }
@@ -1656,6 +1990,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         return;
     }
     WKWebView *wv = entry.webView;
+    [entry detachKVOFromWebView:wv];
     [wv stopLoading];
     wv.navigationDelegate = nil;
     wv.UIDelegate = nil;
@@ -1670,15 +2005,17 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
                                   url:(NSString *)urlStr
                               scrollX:(double)scrollX
                               scrollY:(double)scrollY {
+    BOOL hasTargetUrl = (urlStr.length > 0 && ![urlStr isEqualToString:@"about:blank"]);
     SSTabWebViewEntry *existing = self.liveWebViews[tabUuid];
     if (existing && existing.webView) {
         existing.webView.frame = self.webViewContainer.bounds;
-        if (urlStr.length > 0 && ![urlStr isEqualToString:@"about:blank"]) {
+        if (hasTargetUrl) {
             NSURL *targetURL = [NSURL URLWithString:urlStr];
             if (targetURL) {
                 existing.hasPendingRestoreScroll = (scrollX > 0.5 || scrollY > 0.5);
                 existing.restoreScrollX = scrollX;
                 existing.restoreScrollY = scrollY;
+                existing.isProvisionalNavigation = YES;
                 [existing.webView loadRequest:[NSURLRequest requestWithURL:targetURL]];
             }
         }
@@ -1694,6 +2031,8 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     SSTabWebViewEntry *entry = [[SSTabWebViewEntry alloc] init];
     entry.ownerWindow = self;
     entry.tabId = tabUuid;
+    entry.committedURL = hasTargetUrl ? nil : @"about:blank";
+    entry.isProvisionalNavigation = hasTargetUrl;
     entry.hasPendingRestoreScroll = (scrollX > 0.5 || scrollY > 0.5);
     entry.restoreScrollX = scrollX;
     entry.restoreScrollY = scrollY;
@@ -1713,9 +2052,11 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
          "  }"
          "  let timer = null;"
          "  window.addEventListener('scroll', function(){"
-         "    postScroll();"
          "    if (timer) clearTimeout(timer);"
-         "    timer = setTimeout(postScroll, 40);"
+         "    timer = setTimeout(function(){"
+         "      timer = null;"
+         "      postScroll();"
+         "    }, 80);"
          "  }, {passive: true});"
          "})();";
     WKUserScript *userScript = [[WKUserScript alloc]
@@ -1733,13 +2074,17 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         wv.underPageBackgroundColor = self.palette.surface;
     }
     entry.webView = wv;
+    [entry attachKVOToWebView:wv];
     self.liveWebViews[tabUuid] = entry;
     [self.webViewContainer addSubview:wv];
 
-    if (urlStr.length > 0 && ![urlStr isEqualToString:@"about:blank"]) {
+    if (hasTargetUrl) {
         NSURL *nsurl = [NSURL URLWithString:urlStr];
         if (nsurl) {
             [wv loadRequest:[NSURLRequest requestWithURL:nsurl]];
+        } else {
+            entry.isProvisionalNavigation = NO;
+            entry.committedURL = @"about:blank";
         }
     }
 }
@@ -1813,10 +2158,22 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     self.workspaceButton.title = [vm[@"workspace_name"] isKindOfClass:[NSString class]] ? vm[@"workspace_name"] : @"Default";
     [self.workspaceButton setNeedsDisplay:YES];
 
+    NSString *overlayKind = [vm[@"active_overlay"] isKindOfClass:[NSString class]] ? vm[@"active_overlay"] : @"none";
+    self.window.hasActiveModalSheet =
+        [overlayKind isEqualToString:@"workspace_sheet"] ||
+        [overlayKind isEqualToString:@"vault_unlock_sheet"] ||
+        [overlayKind isEqualToString:@"vault_manage_sheet"];
+
+    NSString *newActiveTabId = [vm[@"active_tab_id"] isKindOfClass:[NSString class]] ? vm[@"active_tab_id"] : @"";
+    BOOL activeTabChanged =
+        (newActiveTabId.length > 0 && ![newActiveTabId isEqualToString:(self.syncedActiveTabId ?: @"")]);
+    self.syncedActiveTabId = newActiveTabId;
+
+    NSString *addrText = [vm[@"address_text"] isKindOfClass:[NSString class]] ? vm[@"address_text"] : @"";
+    self.syncedAddressText = addrText;
     self.addressBox.frame = ssRectFromDict(vm[@"address_rect"]);
-    if (![self.addressBox isFieldFocused]) {
-        NSString *addrText = [vm[@"address_text"] isKindOfClass:[NSString class]] ? vm[@"address_text"] : @"";
-        self.addressBox.textField.stringValue = addrText;
+    if (activeTabChanged || ![self.addressBox isFieldFocused]) {
+        [self.addressBox setCommittedTextValue:addrText];
     }
     [self.addressBox applyPalette:p];
 
@@ -1852,26 +2209,47 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     }
     [self.themeButton setNeedsDisplay:YES];
 
-    [self syncTabsFromArray:vm[@"tabs"] newTabRect:ssRectFromDict(vm[@"new_tab_rect"]) stripOffsetY:stripRect.origin.y];
+    NSRect tabsViewportGlobal = ssRectFromDict(vm[@"tabs_viewport_rect"]);
+    CGFloat tabsContentWidth = (CGFloat)[vm[@"tabs_content_width"] doubleValue];
+    [self syncTabsFromArray:vm[@"tabs"]
+               viewportRect:tabsViewportGlobal
+               contentWidth:tabsContentWidth
+                 newTabRect:ssRectFromDict(vm[@"new_tab_rect"])
+               stripOffsetY:stripRect.origin.y
+           activeTabChanged:activeTabChanged];
     [self syncToastFromDict:vm[@"status_notice"] webRect:webRect];
     [self syncOverlayFromViewModel:vm];
 }
 
 - (void)syncTabsFromArray:(NSArray<NSDictionary *> *)tabs
+             viewportRect:(NSRect)viewportGlobalRect
+             contentWidth:(CGFloat)contentWidth
                newTabRect:(NSRect)newTabGlobalRect
-             stripOffsetY:(CGFloat)stripOffsetY {
+             stripOffsetY:(CGFloat)stripOffsetY
+         activeTabChanged:(BOOL)activeTabChanged {
+    CGFloat prevScrollX = self.tabScrollView.contentView.bounds.origin.x;
+
     for (SSTabPillView *pill in self.tabPillViews) {
         [pill removeFromSuperview];
     }
     [self.tabPillViews removeAllObjects];
 
+    NSRect localViewport = NSMakeRect(
+        viewportGlobalRect.origin.x,
+        viewportGlobalRect.origin.y - stripOffsetY,
+        viewportGlobalRect.size.width,
+        viewportGlobalRect.size.height
+    );
+    self.tabScrollView.frame = localViewport;
+    CGFloat docW = MAX(localViewport.size.width, contentWidth);
+    self.tabDocumentView.frame = NSMakeRect(0.0, 0.0, docW, localViewport.size.height);
+
+    SSTabPillView *activePill = nil;
     __weak SSBrowserWindowController *weakSelf = self;
     if ([tabs isKindOfClass:[NSArray class]]) {
         for (NSDictionary *t in tabs) {
-            NSRect globalR = ssRectFromDict(t[@"rect"]);
-            NSRect localR = NSMakeRect(globalR.origin.x, globalR.origin.y - stripOffsetY,
-                                       globalR.size.width, globalR.size.height);
-            SSTabPillView *pill = [[SSTabPillView alloc] initWithFrame:localR];
+            NSRect docRect = ssRectFromDict(t[@"rect"]);
+            SSTabPillView *pill = [[SSTabPillView alloc] initWithFrame:docRect];
             pill.tabId = t[@"id"];
             pill.titleText = t[@"title"];
             pill.isActiveTab = [t[@"is_active"] boolValue];
@@ -1885,10 +2263,27 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
                 SSBrowserWindowController *s = weakSelf;
                 if (s) ss_rust_on_tab_closed(s.windowId, tid.UTF8String);
             };
-            [self.tabStripView addSubview:pill];
+            [self.tabDocumentView addSubview:pill];
             [self.tabPillViews addObject:pill];
+            if (pill.isActiveTab) {
+                activePill = pill;
+            }
         }
     }
+
+    CGFloat maxOffset = MAX(0.0, docW - localViewport.size.width);
+    CGFloat targetScrollX = MIN(maxOffset, MAX(0.0, prevScrollX));
+    if (activeTabChanged && activePill != nil && localViewport.size.width > 0.0) {
+        CGFloat pillLeft = activePill.frame.origin.x;
+        CGFloat pillRight = NSMaxX(activePill.frame);
+        if (pillLeft < targetScrollX) {
+            targetScrollX = pillLeft;
+        } else if (pillRight > targetScrollX + localViewport.size.width) {
+            targetScrollX = MIN(maxOffset, pillRight - localViewport.size.width);
+        }
+    }
+    [self.tabScrollView.contentView scrollToPoint:NSMakePoint(targetScrollX, 0.0)];
+    [self.tabScrollView reflectScrolledClipView:self.tabScrollView.contentView];
 
     self.addTabButton.frame = NSMakeRect(
         newTabGlobalRect.origin.x,
@@ -1929,10 +2324,77 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     [self.toastView setNeedsDisplay:YES];
 }
 
+- (NSString *)computeOverlaySignatureForViewModel:(NSDictionary *)vm overlayKind:(NSString *)overlay {
+    if ([overlay isEqualToString:@"none"]) {
+        return @"none";
+    }
+    NSSize rootSz = self.rootView.bounds.size;
+    BOOL isDark = self.palette.isDark;
+    NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : @"";
+    NSMutableDictionary *sigObj = [NSMutableDictionary dictionary];
+    sigObj[@"overlay"] = overlay;
+    sigObj[@"dark"] = @(isDark);
+    sigObj[@"w"] = @((NSInteger)round(rootSz.width));
+    sigObj[@"h"] = @((NSInteger)round(rootSz.height));
+    sigObj[@"err"] = errText;
+
+    if ([overlay isEqualToString:@"workspace_sheet"]) {
+        sigObj[@"pending_del"] = vm[@"pending_delete_workspace_id"] ?: [NSNull null];
+        sigObj[@"workspaces"] = vm[@"workspaces"] ?: @[];
+    } else if ([overlay isEqualToString:@"vault_unlock_sheet"]) {
+        NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+        sigObj[@"needs_2fa"] = vd[@"needs_two_factor"] ?: @NO;
+        sigObj[@"unlocking"] = vd[@"is_unlocking"] ?: @NO;
+    } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
+        NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+        sigObj[@"server"] = vd[@"server_url"] ?: @"";
+        sigObj[@"email"] = vd[@"email"] ?: @"";
+        sigObj[@"count"] = vd[@"item_count"] ?: @0;
+    } else if ([overlay isEqualToString:@"vault_candidate_popover"]) {
+        sigObj[@"vault_rect"] = vm[@"vault_rect"] ?: @{};
+        sigObj[@"candidates"] = vm[@"candidates"] ?: @[];
+    }
+
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:sigObj options:0 error:nil];
+    if (!jsonData) {
+        return overlay;
+    }
+    return [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] ?: overlay;
+}
+
+- (NSString *)focusedOverlayFieldKey {
+    if ([self.wsNameInput isFieldFocused]) return @"ws_name";
+    if ([self.wsFolderInput isFieldFocused]) return @"ws_folder";
+    if ([self.vaultServerInput isFieldFocused]) return @"vault_server";
+    if ([self.vaultEmailInput isFieldFocused]) return @"vault_email";
+    if ([self.vaultPasswordInput isFieldFocused]) return @"vault_pw";
+    if ([self.vaultTwoFactorInput isFieldFocused]) return @"vault_2fa";
+    return nil;
+}
+
+- (void)restoreOverlayFocusWithKey:(NSString *)focusKey isInitialOpen:(BOOL)isInitialOpen {
+    if ([focusKey isEqualToString:@"ws_name"] && self.wsNameInput) {
+        [self.window makeFirstResponder:self.wsNameInput.textField];
+    } else if ([focusKey isEqualToString:@"ws_folder"] && self.wsFolderInput) {
+        [self.window makeFirstResponder:self.wsFolderInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_server"] && self.vaultServerInput) {
+        [self.window makeFirstResponder:self.vaultServerInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_email"] && self.vaultEmailInput) {
+        [self.window makeFirstResponder:self.vaultEmailInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_pw"] && self.vaultPasswordInput) {
+        [self.window makeFirstResponder:self.vaultPasswordInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_2fa"] && self.vaultTwoFactorInput) {
+        [self.window makeFirstResponder:self.vaultTwoFactorInput.textField];
+    } else if (isInitialOpen && self.wsNameInput) {
+        [self.window makeFirstResponder:self.wsNameInput.textField];
+    }
+}
+
 - (void)syncOverlayFromViewModel:(NSDictionary *)vm {
     NSString *overlay = [vm[@"active_overlay"] isKindOfClass:[NSString class]] ? vm[@"active_overlay"] : @"none";
     if ([overlay isEqualToString:@"none"]) {
         self.overlayBackdrop.hidden = YES;
+        self.renderedOverlayKind = @"none";
         self.renderedOverlaySignature = @"none";
         for (NSView *sub in [self.overlayBackdrop.subviews copy]) {
             [sub removeFromSuperview];
@@ -1946,12 +2408,28 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         return;
     }
 
-    NSString *savedWsName = self.wsNameInput.textField.stringValue ?: @"";
-    NSString *savedWsFolder = self.wsFolderInput.textField.stringValue ?: @"";
-    NSString *savedVaultServer = self.vaultServerInput.textField.stringValue;
-    NSString *savedVaultEmail = self.vaultEmailInput.textField.stringValue;
-    NSString *savedVaultPw = self.vaultPasswordInput.textField.stringValue ?: @"";
-    NSString *savedVault2fa = self.vaultTwoFactorInput.textField.stringValue ?: @"";
+    NSString *newSignature = [self computeOverlaySignatureForViewModel:vm overlayKind:overlay];
+    if (!self.overlayBackdrop.isHidden && [newSignature isEqualToString:(self.renderedOverlaySignature ?: @"")]) {
+        // Background WebView updates did not change the active overlay: preserve active NSTextField & IME!
+        return;
+    }
+
+    BOOL sameOverlayKind = [overlay isEqualToString:(self.renderedOverlayKind ?: @"")];
+    NSString *priorFocusKey = sameOverlayKind ? [self focusedOverlayFieldKey] : nil;
+
+    NSString *savedWsName = sameOverlayKind && self.wsNameInput ? (self.wsNameInput.textField.stringValue ?: @"") : @"";
+    NSString *savedWsFolder = sameOverlayKind && self.wsFolderInput ? (self.wsFolderInput.textField.stringValue ?: @"") : @"";
+    NSString *savedVaultServer = sameOverlayKind && self.vaultServerInput ? self.vaultServerInput.textField.stringValue : nil;
+    NSString *savedVaultEmail = sameOverlayKind && self.vaultEmailInput ? self.vaultEmailInput.textField.stringValue : nil;
+    NSString *savedVaultPw = sameOverlayKind && self.vaultPasswordInput ? (self.vaultPasswordInput.textField.stringValue ?: @"") : @"";
+    NSString *savedVault2fa = sameOverlayKind && self.vaultTwoFactorInput ? (self.vaultTwoFactorInput.textField.stringValue ?: @"") : @"";
+
+    self.wsNameInput = nil;
+    self.wsFolderInput = nil;
+    self.vaultServerInput = nil;
+    self.vaultEmailInput = nil;
+    self.vaultPasswordInput = nil;
+    self.vaultTwoFactorInput = nil;
 
     self.overlayBackdrop.frame = self.rootView.bounds;
     self.overlayBackdrop.hidden = NO;
@@ -1962,14 +2440,23 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     BOOL isPopover = [overlay isEqualToString:@"vault_candidate_popover"];
     self.overlayBackdrop.scrimColor = isPopover ? [NSColor clearColor] : self.palette.scrim;
 
+    self.renderedOverlayKind = overlay;
+    self.renderedOverlaySignature = newSignature;
+
     if ([overlay isEqualToString:@"workspace_sheet"]) {
-        [self buildWorkspaceSheetInBackdropWithVm:vm savedName:savedWsName savedFolder:savedWsFolder];
+        [self buildWorkspaceSheetInBackdropWithVm:vm
+                                        savedName:savedWsName
+                                      savedFolder:savedWsFolder
+                                    priorFocusKey:priorFocusKey
+                                    isInitialOpen:!sameOverlayKind];
     } else if ([overlay isEqualToString:@"vault_unlock_sheet"]) {
         [self buildVaultUnlockSheetInBackdropWithVm:vm
                                         savedServer:savedVaultServer
                                          savedEmail:savedVaultEmail
                                       savedPassword:savedVaultPw
-                                     savedTwoFactor:savedVault2fa];
+                                     savedTwoFactor:savedVault2fa
+                                      priorFocusKey:priorFocusKey
+                                      isInitialOpen:!sameOverlayKind];
     } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
         [self buildVaultManageSheetInBackdropWithVm:vm];
     } else if (isPopover) {
@@ -1980,21 +2467,31 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 
 - (void)buildWorkspaceSheetInBackdropWithVm:(NSDictionary *)vm
                                   savedName:(NSString *)savedName
-                                savedFolder:(NSString *)savedFolder {
+                                savedFolder:(NSString *)savedFolder
+                              priorFocusKey:(NSString *)priorFocusKey
+                              isInitialOpen:(BOOL)isInitialOpen {
     SSPalette *p = self.palette;
     NSArray<NSDictionary *> *workspaces = [vm[@"workspaces"] isKindOfClass:[NSArray class]] ? vm[@"workspaces"] : @[];
     NSString *pendingDelId = [vm[@"pending_delete_workspace_id"] isKindOfClass:[NSString class]] ? vm[@"pending_delete_workspace_id"] : nil;
     NSString *pendingDelName = [vm[@"pending_delete_workspace_name"] isKindOfClass:[NSString class]] ? vm[@"pending_delete_workspace_name"] : @"";
     NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
 
-    CGFloat cardW = 484.0;
-    NSUInteger rowCount = MIN((NSUInteger)6, MAX((NSUInteger)1, workspaces.count));
-    CGFloat listH = (CGFloat)rowCount * 46.0;
-    CGFloat confirmH = (pendingDelId.length > 0) ? 74.0 : 0.0;
-    CGFloat errH = (errText.length > 0) ? 38.0 : 0.0;
-    CGFloat cardH = 68.0 + listH + confirmH + 24.0 + 168.0 + errH + 56.0;
-
     NSSize rootSz = self.rootView.bounds.size;
+    CGFloat cardW = MIN(492.0, rootSz.width - 32.0);
+    CGFloat rowH = 46.0;
+    NSUInteger totalRows = MAX((NSUInteger)1, workspaces.count);
+    CGFloat contentListH = (CGFloat)totalRows * rowH;
+
+    // Exact fixed vertical budget outside `listBox` so the entire sheet fits inside 800x560
+    // even when delete confirmation and validation error banners are both displayed.
+    CGFloat confirmSectionH = (pendingDelId.length > 0) ? 70.0 : 0.0;
+    CGFloat errSectionH = (errText.length > 0) ? 38.0 : 0.0;
+    CGFloat fixedH = 60.0 + confirmSectionH + 25.0 + 26.0 + 57.0 + 59.0 + errSectionH + 48.0;
+    CGFloat maxCardH = MAX(420.0, rootSz.height - 32.0);
+    CGFloat maxListH = MIN(253.0, MAX(rowH, maxCardH - fixedH));
+    CGFloat listH = MIN(contentListH, maxListH);
+    CGFloat cardH = fixedH + listH;
+
     NSRect cardRect = NSMakeRect(
         floor((rootSz.width - cardW) * 0.5),
         MAX(16.0, floor((rootSz.height - cardH) * 0.5)),
@@ -2012,14 +2509,14 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 
     CGFloat pad = 20.0;
     CGFloat innerW = cardW - pad * 2.0;
-    CGFloat y = 18.0;
+    CGFloat y = 16.0;
 
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 22.0), @"Workspace", 16.0, NSFontWeightSemibold, p.onSurface)];
-    y += 24.0;
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 18.0),
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 20.0), @"Workspace", 16.0, NSFontWeightSemibold, p.onSurface)];
+    y += 22.0;
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0),
                                  @"ウィンドウごとに Cookie・ストレージを完全分離します",
                                  12.0, NSFontWeightRegular, p.muted)];
-    y += 26.0;
+    y += 22.0;
 
     SSSurfaceBandView *listBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, listH)];
     listBox.fillColor = p.surfaceSunken;
@@ -2027,9 +2524,23 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     listBox.cornerRadius = 8.0;
     [card addSubview:listBox];
 
+    BOOL listScrolls = (contentListH > listH + 0.5);
+    NSScrollView *listScroll = [[NSScrollView alloc] initWithFrame:NSInsetRect(listBox.bounds, 1.0, 1.0)];
+    listScroll.drawsBackground = NO;
+    listScroll.borderType = NSNoBorder;
+    listScroll.hasVerticalScroller = listScrolls;
+    listScroll.hasHorizontalScroller = NO;
+    listScroll.autohidesScrollers = YES;
+    listScroll.scrollerStyle = NSScrollerStyleOverlay;
+
+    CGFloat rowW = listScroll.bounds.size.width - (listScrolls ? 10.0 : 0.0);
+    SSFlippedView *listDoc = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, listScroll.bounds.size.width, contentListH)];
+    listScroll.documentView = listDoc;
+    [listBox addSubview:listScroll];
+
+    NSMutableArray<NSView *> *keyLoopViews = [NSMutableArray array];
     __weak SSBrowserWindowController *weakSelf = self;
-    NSUInteger limit = MIN((NSUInteger)6, workspaces.count);
-    for (NSUInteger i = 0; i < limit; i++) {
+    for (NSUInteger i = 0; i < workspaces.count; i++) {
         NSDictionary *ws = workspaces[i];
         NSString *wsId = ws[@"id"] ?: @"";
         NSString *wsName = ws[@"name"] ?: @"Workspace";
@@ -2038,20 +2549,20 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         BOOL isCurrent = [ws[@"is_current_window"] boolValue];
         BOOL isElsewhere = [ws[@"is_open_elsewhere"] boolValue];
 
-        CGFloat rowY = (CGFloat)i * 46.0;
+        CGFloat rowY = (CGFloat)i * rowH;
         if (i > 0) {
-            SSSurfaceBandView *sep = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(10.0, rowY, innerW - 20.0, 1.0)];
+            SSSurfaceBandView *sep = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(10.0, rowY, rowW - 20.0, 1.0)];
             sep.fillColor = p.borderSubtle;
-            [listBox addSubview:sep];
+            [listDoc addSubview:sep];
         }
 
-        [listBox addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 6.0, 180.0, 18.0), wsName, 14.0, NSFontWeightMedium, p.onSurface)];
+        [listDoc addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 6.0, 185.0, 18.0), wsName, 14.0, NSFontWeightMedium, p.onSurface)];
         NSString *meta = folder.length > 0
             ? [NSString stringWithFormat:@"優先フォルダ: %@ · %ld タブ", folder, (long)tabCount]
             : [NSString stringWithFormat:@"%ld タブ", (long)tabCount];
-        [listBox addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 25.0, 210.0, 15.0), meta, 12.0, NSFontWeightRegular, p.muted)];
+        [listDoc addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 25.0, 215.0, 15.0), meta, 12.0, NSFontWeightRegular, p.muted)];
 
-        CGFloat rightX = innerW - 10.0;
+        CGFloat rightX = rowW - 10.0;
         SSButton *delBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rightX - 60.0, rowY + 9.0, 60.0, 28.0)];
         delBtn.tier = SSButtonTierDestructive;
         delBtn.title = @"削除";
@@ -2060,7 +2571,6 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
             SSBrowserWindowController *s = weakSelf;
             if (s) ss_rust_on_workspace_request_delete(s.windowId, wsId.UTF8String);
         };
-        [listBox addSubview:delBtn];
         rightX -= 68.0;
 
         if (!isCurrent) {
@@ -2072,31 +2582,35 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
                 SSBrowserWindowController *s = weakSelf;
                 if (s) ss_rust_on_workspace_select(s.windowId, wsId.UTF8String);
             };
-            [listBox addSubview:openBtn];
-            rightX -= 80.0;
+            [listDoc addSubview:openBtn];
+            [keyLoopViews addObject:openBtn];
         } else {
-            SSBadgeView *badge = [[SSBadgeView alloc] initWithFrame:NSMakeRect(rightX - 110.0, rowY + 12.0, 110.0, 22.0)];
+            CGFloat bw = ssMeasureBadgeWidth(@"このウィンドウ", 104.0, 124.0);
+            SSBadgeView *badge = [[SSBadgeView alloc] initWithFrame:NSMakeRect(rightX - bw, rowY + 12.0, bw, 22.0)];
             badge.text = @"このウィンドウ";
-            badge.fillColor = p.primarySubtle;
+            badge.fillColor = p.surface;
             badge.borderColor = p.primary;
             badge.textColor = p.primary;
-            [listBox addSubview:badge];
+            [listDoc addSubview:badge];
         }
+        [listDoc addSubview:delBtn];
+        [keyLoopViews addObject:delBtn];
     }
     y += listH;
 
+    SSButton *cancelDelBtn = nil;
     if (pendingDelId.length > 0) {
-        y += 10.0;
-        SSSurfaceBandView *confirmBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 64.0)];
+        y += 8.0;
+        SSSurfaceBandView *confirmBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 62.0)];
         confirmBox.fillColor = p.dangerSubtle;
         confirmBox.boxBorderColor = p.danger;
         confirmBox.cornerRadius = 8.0;
         [card addSubview:confirmBox];
 
         NSString *prompt = [NSString stringWithFormat:@"「%@」と Cookie・サイトデータを消去しますか？", pendingDelName];
-        [confirmBox addSubview:ssMakeLabel(NSMakeRect(12.0, 8.0, innerW - 24.0, 18.0), prompt, 13.0, NSFontWeightMedium, p.onSurface)];
+        [confirmBox addSubview:ssMakeLabel(NSMakeRect(12.0, 7.0, innerW - 24.0, 18.0), prompt, 13.0, NSFontWeightMedium, p.onSurface)];
 
-        SSButton *cancelDel = [[SSButton alloc] initWithFrame:NSMakeRect(innerW - 220.0, 30.0, 92.0, 26.0)];
+        SSButton *cancelDel = [[SSButton alloc] initWithFrame:NSMakeRect(innerW - 220.0, 29.0, 92.0, 26.0)];
         cancelDel.tier = SSButtonTierSecondary;
         cancelDel.title = @"キャンセル";
         cancelDel.palette = p;
@@ -2105,8 +2619,9 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
             if (s) ss_rust_on_workspace_cancel_delete(s.windowId);
         };
         [confirmBox addSubview:cancelDel];
+        cancelDelBtn = cancelDel;
 
-        SSButton *confirmDel = [[SSButton alloc] initWithFrame:NSMakeRect(innerW - 120.0, 30.0, 108.0, 26.0)];
+        SSButton *confirmDel = [[SSButton alloc] initWithFrame:NSMakeRect(innerW - 120.0, 29.0, 108.0, 26.0)];
         confirmDel.tier = SSButtonTierDestructive;
         confirmDel.title = @"データごと削除";
         confirmDel.palette = p;
@@ -2115,33 +2630,34 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
             if (s) ss_rust_on_workspace_confirm_delete(s.windowId, pendingDelId.UTF8String);
         };
         [confirmBox addSubview:confirmDel];
-        [self.window makeFirstResponder:cancelDel];
-        y += 64.0;
+        [keyLoopViews addObject:cancelDel];
+        [keyLoopViews addObject:confirmDel];
+        y += 62.0;
     }
 
-    y += 16.0;
+    y += 12.0;
     SSSurfaceBandView *div = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 1.0)];
     div.fillColor = p.borderSubtle;
     [card addSubview:div];
-    y += 14.0;
+    y += 13.0;
 
     [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 18.0), @"新規 Workspace を作成", 14.0, NSFontWeightSemibold, p.onSurface)];
-    y += 24.0;
+    y += 26.0;
 
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"Workspace 名", 12.0, NSFontWeightMedium, p.muted)];
-    y += 18.0;
-    SSInputBoxView *nameInput = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 32.0) secure:NO];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 15.0), @"Workspace 名", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *nameInput = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0) secure:NO];
     nameInput.placeholderText = @"例: Work / Personal / Shopping";
     nameInput.textField.accessibilityLabel = @"Workspace 名";
     nameInput.textField.stringValue = savedName;
     [nameInput applyPalette:p];
     [card addSubview:nameInput];
     self.wsNameInput = nameInput;
-    y += 42.0;
+    y += 40.0;
 
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"優先 Vault フォルダ（任意）", 12.0, NSFontWeightMedium, p.muted)];
-    y += 18.0;
-    SSInputBoxView *folderInput = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 32.0) secure:NO];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 15.0), @"優先 Vault フォルダ（任意）", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *folderInput = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0) secure:NO];
     folderInput.placeholderText = @"例: Work";
     folderInput.textField.accessibilityLabel = @"優先 Vault フォルダ";
     folderInput.textField.stringValue = savedFolder;
@@ -2166,16 +2682,16 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     folderInput.onEscape = nameInput.onEscape;
 
     if (errText.length > 0) {
-        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0)];
+        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 28.0)];
         errBox.fillColor = p.dangerSubtle;
         errBox.boxBorderColor = p.danger;
         errBox.cornerRadius = 6.0;
-        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 6.0, innerW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
+        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 5.0, innerW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
         [card addSubview:errBox];
         y += 38.0;
     }
 
-    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 148.0 - 12.0 - 88.0, y + 6.0, 88.0, 32.0)];
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 148.0 - 12.0 - 88.0, y, 88.0, 32.0)];
     closeBtn.tier = SSButtonTierSecondary;
     closeBtn.title = @"閉じる";
     closeBtn.palette = p;
@@ -2185,25 +2701,37 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     };
     [card addSubview:closeBtn];
 
-    SSButton *createBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 148.0, y + 6.0, 148.0, 32.0)];
+    SSButton *createBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 148.0, y, 148.0, 32.0)];
     createBtn.tier = SSButtonTierPrimary;
     createBtn.title = @"新規作成して開く";
     createBtn.palette = p;
     createBtn.onClick = submitCreate;
     [card addSubview:createBtn];
 
-    nameInput.textField.nextKeyView = folderInput.textField;
-    folderInput.textField.nextKeyView = closeBtn;
+    [keyLoopViews addObject:nameInput.textField];
+    [keyLoopViews addObject:folderInput.textField];
+    [keyLoopViews addObject:closeBtn];
+    [keyLoopViews addObject:createBtn];
+    ssWireClosedKeyViewLoop(keyLoopViews);
+
+    if (cancelDelBtn != nil) {
+        [self.window makeFirstResponder:cancelDelBtn];
+    } else {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:isInitialOpen];
+    }
 }
 
 - (void)buildVaultUnlockSheetInBackdropWithVm:(NSDictionary *)vm
                                   savedServer:(NSString *)savedServer
                                    savedEmail:(NSString *)savedEmail
                                 savedPassword:(NSString *)savedPassword
-                               savedTwoFactor:(NSString *)savedTwoFactor {
+                               savedTwoFactor:(NSString *)savedTwoFactor
+                                priorFocusKey:(NSString *)priorFocusKey
+                                isInitialOpen:(BOOL)isInitialOpen {
     SSPalette *p = self.palette;
     NSDictionary *vaultDict = vm[@"vault"];
     BOOL needs2fa = [vaultDict[@"needs_two_factor"] boolValue];
+    BOOL isUnlocking = [vaultDict[@"is_unlocking"] boolValue];
     NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
 
     CGFloat cardW = 440.0;
@@ -2247,6 +2775,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     srvBox.placeholderText = @"https://vault.sis.jp";
     srvBox.textField.accessibilityLabel = @"サーバー URL";
     srvBox.textField.stringValue = initialServer;
+    srvBox.textField.editable = !isUnlocking;
     [srvBox applyPalette:p];
     [card addSubview:srvBox];
     self.vaultServerInput = srvBox;
@@ -2258,6 +2787,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     emailBox.placeholderText = @"user@example.com";
     emailBox.textField.accessibilityLabel = @"メールアドレス";
     emailBox.textField.stringValue = initialEmail;
+    emailBox.textField.editable = !isUnlocking;
     [emailBox applyPalette:p];
     [card addSubview:emailBox];
     self.vaultEmailInput = emailBox;
@@ -2269,6 +2799,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     pwBox.placeholderText = @"マスターパスワードを入力";
     pwBox.textField.accessibilityLabel = @"マスターパスワード";
     pwBox.textField.stringValue = savedPassword;
+    pwBox.textField.editable = !isUnlocking;
     [pwBox applyPalette:p];
     [card addSubview:pwBox];
     self.vaultPasswordInput = pwBox;
@@ -2281,6 +2812,7 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         tfaBox.placeholderText = @"6 桁のワンタイムコード";
         tfaBox.textField.accessibilityLabel = @"二要素認証コード";
         tfaBox.textField.stringValue = savedTwoFactor;
+        tfaBox.textField.editable = !isUnlocking;
         [tfaBox applyPalette:p];
         [card addSubview:tfaBox];
         self.vaultTwoFactorInput = tfaBox;
@@ -2299,6 +2831,9 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
 
     __weak SSBrowserWindowController *weakSelf = self;
     void (^submitUnlock)(void) = ^{
+        if (isUnlocking) {
+            return;
+        }
         SSBrowserWindowController *s = weakSelf;
         if (!s) return;
         NSString *srv = s.vaultServerInput.textField.stringValue ?: @"";
@@ -2329,7 +2864,8 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         self.vaultTwoFactorInput.onEscape = srvBox.onEscape;
     }
 
-    SSButton *cancelBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 104.0 - 12.0 - 96.0, y + 6.0, 96.0, 32.0)];
+    CGFloat unlockBtnW = isUnlocking ? 116.0 : 104.0;
+    SSButton *cancelBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW - 12.0 - 96.0, y + 6.0, 96.0, 32.0)];
     cancelBtn.tier = SSButtonTierSecondary;
     cancelBtn.title = @"キャンセル";
     cancelBtn.palette = p;
@@ -2339,18 +2875,31 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     };
     [card addSubview:cancelBtn];
 
-    SSButton *unlockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 104.0, y + 6.0, 104.0, 32.0)];
+    SSButton *unlockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW, y + 6.0, unlockBtnW, 32.0)];
     unlockBtn.tier = SSButtonTierPrimary;
     unlockBtn.leadingIcon = SSIconKey;
-    unlockBtn.title = @"解錠";
+    unlockBtn.title = isUnlocking ? @"解錠中…" : @"解錠";
+    unlockBtn.enabled = !isUnlocking;
     unlockBtn.palette = p;
     unlockBtn.onClick = submitUnlock;
     [card addSubview:unlockBtn];
 
-    srvBox.textField.nextKeyView = emailBox.textField;
-    emailBox.textField.nextKeyView = pwBox.textField;
-    if (![self.renderedOverlaySignature isEqualToString:@"vault_unlock_sheet"]) {
-        self.renderedOverlaySignature = @"vault_unlock_sheet";
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray arrayWithObjects:
+        srvBox.textField, emailBox.textField, pwBox.textField, nil];
+    if (self.vaultTwoFactorInput) {
+        [loopViews addObject:self.vaultTwoFactorInput.textField];
+    }
+    [loopViews addObject:cancelBtn];
+    [loopViews addObject:unlockBtn];
+    ssWireClosedKeyViewLoop(loopViews);
+
+    if (isUnlocking) {
+        [self.window makeFirstResponder:cancelBtn];
+    } else if (priorFocusKey.length > 0) {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
+    } else if (needs2fa && self.vaultTwoFactorInput) {
+        [self.window makeFirstResponder:self.vaultTwoFactorInput.textField];
+    } else if (isInitialOpen || self.window.firstResponder == self.window) {
         if (initialEmail.length == 0) {
             [self.window makeFirstResponder:emailBox.textField];
         } else {
@@ -2423,20 +2972,28 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         if (s) ss_rust_on_vault_lock_clicked(s.windowId);
     };
     [card addSubview:lockBtn];
+
+    ssWireClosedKeyViewLoop(@[closeBtn, lockBtn]);
+    [self.window makeFirstResponder:closeBtn];
 }
 
 - (void)buildCandidatePopoverInBackdropWithVm:(NSDictionary *)vm {
     SSPalette *p = self.palette;
     NSArray<NSDictionary *> *candidates = [vm[@"candidates"] isKindOfClass:[NSArray class]] ? vm[@"candidates"] : @[];
     NSRect vaultRect = ssRectFromDict(vm[@"vault_rect"]);
+    NSSize rootSz = self.rootView.bounds.size;
 
-    NSUInteger count = MIN((NSUInteger)5, MAX((NSUInteger)1, candidates.count));
-    CGFloat cardW = 376.0;
-    CGFloat rowH = 62.0;
+    NSUInteger count = MAX((NSUInteger)1, candidates.count);
+    CGFloat cardW = 388.0;
+    CGFloat rowH = 74.0;
     CGFloat rowGap = 8.0;
-    CGFloat cardH = 50.0 + (CGFloat)count * rowH + (CGFloat)(count > 1 ? (count - 1) : 0) * rowGap + 16.0;
+    CGFloat contentH = (CGFloat)count * rowH + (CGFloat)(count > 1 ? (count - 1) : 0) * rowGap;
+    CGFloat maxCardH = MAX(180.0, rootSz.height - 64.0);
+    CGFloat maxScrollH = MIN(360.0, MAX(rowH, maxCardH - 60.0));
+    CGFloat scrollH = MIN(contentH, maxScrollH);
+    CGFloat cardH = 46.0 + scrollH + 14.0;
 
-    CGFloat cardX = MAX(12.0, MIN(self.rootView.bounds.size.width - cardW - 12.0,
+    CGFloat cardX = MAX(12.0, MIN(rootSz.width - cardW - 12.0,
                                   vaultRect.origin.x + vaultRect.size.width - cardW));
     NSRect cardRect = NSMakeRect(cardX, 48.0, cardW, cardH);
 
@@ -2462,8 +3019,23 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     };
     [card addSubview:closeBtn];
 
-    CGFloat y = 46.0;
-    for (NSUInteger i = 0; i < MIN((NSUInteger)5, candidates.count); i++) {
+    BOOL needsScroll = (contentH > scrollH + 0.5);
+    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(12.0, 46.0, cardW - 24.0, scrollH)];
+    scrollView.drawsBackground = NO;
+    scrollView.borderType = NSNoBorder;
+    scrollView.hasVerticalScroller = needsScroll;
+    scrollView.hasHorizontalScroller = NO;
+    scrollView.autohidesScrollers = YES;
+    scrollView.scrollerStyle = NSScrollerStyleOverlay;
+
+    CGFloat rowW = scrollView.bounds.size.width - (needsScroll ? 10.0 : 0.0);
+    SSFlippedView *docView = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, scrollView.bounds.size.width, contentH)];
+    scrollView.documentView = docView;
+    [card addSubview:scrollView];
+
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+    CGFloat y = 0.0;
+    for (NSUInteger i = 0; i < candidates.count; i++) {
         NSDictionary *c = candidates[i];
         NSString *cipherId = c[@"cipher_id"] ?: @"";
         NSString *name = c[@"name"] ?: @"Login";
@@ -2473,36 +3045,44 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
         BOOL hasTotp = [c[@"has_totp"] boolValue];
         BOOL isPrimaryRow = [c[@"is_recommended_primary"] boolValue];
 
-        SSSurfaceBandView *rowCard = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(12.0, y, cardW - 24.0, rowH)];
+        SSSurfaceBandView *rowCard = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, y, rowW, rowH)];
         rowCard.fillColor = isPrimaryRow ? p.primarySubtle : p.surface;
         rowCard.boxBorderColor = isPrimaryRow ? p.primary : p.borderSubtle;
         rowCard.cornerRadius = 8.0;
-        [card addSubview:rowCard];
+        [docView addSubview:rowCard];
 
-        [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 8.0, 210.0, 18.0), name, 14.0, NSFontWeightMedium, p.onSurface)];
-        [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 27.0, 170.0, 16.0), userHint, 12.0, NSFontWeightRegular, p.muted)];
+        CGFloat btnW = isPrimaryRow ? 88.0 : 72.0;
+        CGFloat textMaxW = MAX(120.0, rowW - btnW - 34.0);
+
+        [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 8.0, textMaxW, 18.0),
+                                        name, 14.0, NSFontWeightMedium, p.onSurface)];
+        // Use `onSurface` on `primarySubtle` recommended row so contrast stays >= 10:1 (>> 4.5:1).
+        NSColor *hintColor = isPrimaryRow ? p.onSurface : p.muted;
+        [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 30.0, textMaxW, 16.0),
+                                        userHint, 12.0, NSFontWeightRegular, hintColor)];
 
         CGFloat badgeX = 12.0;
         if (folder.length > 0) {
-            SSBadgeView *fb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 43.0, 68.0, 15.0)];
+            CGFloat fbW = ssMeasureBadgeWidth(folder, 48.0, MAX(68.0, textMaxW - 58.0));
+            SSBadgeView *fb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 51.0, fbW, 18.0)];
             fb.text = folder;
-            fb.fillColor = prefMatched ? p.primarySubtle : p.surfaceRaised;
+            fb.fillColor = p.surfaceSunken;
             fb.borderColor = prefMatched ? p.primary : p.borderSubtle;
             fb.textColor = prefMatched ? p.primary : p.muted;
             [rowCard addSubview:fb];
-            badgeX += 74.0;
+            badgeX += fbW + 6.0;
         }
         if (hasTotp) {
-            SSBadgeView *tb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 43.0, 50.0, 15.0)];
+            CGFloat tbW = ssMeasureBadgeWidth(@"TOTP", 48.0, 80.0);
+            SSBadgeView *tb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 51.0, tbW, 18.0)];
             tb.text = @"TOTP";
-            tb.fillColor = p.surfaceRaised;
+            tb.fillColor = p.surfaceSunken;
             tb.borderColor = p.borderSubtle;
             tb.textColor = p.muted;
             [rowCard addSubview:tb];
         }
 
-        CGFloat btnW = isPrimaryRow ? 88.0 : 72.0;
-        SSButton *fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect((cardW - 24.0) - btnW - 10.0, 17.0, btnW, 28.0)];
+        SSButton *fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - btnW - 12.0, 22.0, btnW, 30.0)];
         fillBtn.tier = isPrimaryRow ? SSButtonTierPrimary : SSButtonTierSecondary;
         fillBtn.title = isPrimaryRow ? @"自動入力" : @"選択";
         fillBtn.palette = p;
@@ -2511,15 +3091,24 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
             if (s) ss_rust_on_candidate_selected(s.windowId, cipherId.UTF8String);
         };
         [rowCard addSubview:fillBtn];
+        [loopViews addObject:fillBtn];
 
         y += rowH + rowGap;
+    }
+
+    [loopViews addObject:closeBtn];
+    ssWireClosedKeyViewLoop(loopViews);
+    if (loopViews.firstObject) {
+        [self.window makeFirstResponder:loopViews.firstObject];
     }
 }
 
 @end
 
-// --- Global macOS Application Delegate & Window Map ---
-static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
+// --- Global macOS Application Delegate, Timers & Lifecycle ---
+static BOOL gObservingAppearance = NO;
+static BOOL gAppLoopRunning = NO;
+static NSTimer *gStateFlushTimer = nil;
 
 static uint64_t ssCurrentTargetWindowId(void) {
     NSWindow *keyWin = [NSApp keyWindow] ?: [NSApp mainWindow];
@@ -2545,23 +3134,70 @@ static bool ssDetermineSystemDark(void) {
 @interface SSAppDelegate : NSObject <NSApplicationDelegate>
 @end
 
+static SSAppDelegate *gAppDelegate = nil;
+
+static void ssCancelStateFlushTimer(void) {
+    if (gStateFlushTimer) {
+        [gStateFlushTimer invalidate];
+        gStateFlushTimer = nil;
+    }
+}
+
+static void ssRemoveAppearanceObserverIfNeeded(void) {
+    if (gObservingAppearance && gAppDelegate) {
+        @try {
+            [NSApp removeObserver:gAppDelegate
+                       forKeyPath:@"effectiveAppearance"
+                          context:kSSAppearanceKVOContext];
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+        gObservingAppearance = NO;
+    }
+}
+
+static void ssTeardownAllWindowsAndObservers(void) {
+    ssCancelStateFlushTimer();
+    NSArray<NSNumber *> *winKeys = [gWindows allKeys];
+    for (NSNumber *key in winKeys) {
+        SSBrowserWindowController *ctrl = gWindows[key];
+        if (!ctrl) continue;
+        ctrl.suppressCloseCallback = YES;
+        ctrl.window.delegate = nil;
+        NSArray<NSString *> *tabKeys = [ctrl.liveWebViews allKeys];
+        for (NSString *tid in tabKeys) {
+            [ctrl destroyWebViewForTabId:tid];
+        }
+        [ctrl.window orderOut:nil];
+        [ctrl.window close];
+    }
+    [gWindows removeAllObjects];
+    ssRemoveAppearanceObserverIfNeeded();
+}
+
 @implementation SSAppDelegate
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
                         change:(NSDictionary *)change
                        context:(void *)context {
-    (void)object;
-    (void)change;
-    (void)context;
-    if ([keyPath isEqualToString:@"effectiveAppearance"]) {
+    if (context == kSSAppearanceKVOContext && [keyPath isEqualToString:@"effectiveAppearance"]) {
         ss_rust_on_system_appearance_changed(ssDetermineSystemDark());
+        return;
     }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    return YES;
+    return gAppLoopRunning ? YES : NO;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    gAppLoopRunning = NO;
+    ssTeardownAllWindowsAndObservers();
+    ss_rust_on_app_will_terminate();
 }
 
 - (void)menuNewTab:(id)sender {
@@ -2655,8 +3291,6 @@ static bool ssDetermineSystemDark(void) {
 }
 
 @end
-
-static SSAppDelegate *gAppDelegate;
 
 static void ssBuildMainMenu(SSAppDelegate *target) {
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
@@ -2781,6 +3415,8 @@ bool ss_macos_app_init(void) {
         if (![NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]) {
             return false;
         }
+        ssRemoveAppearanceObserverIfNeeded();
+        ssCancelStateFlushTimer();
         gWindows = [NSMutableDictionary dictionary];
         gAppDelegate = [[SSAppDelegate alloc] init];
         [NSApp setDelegate:gAppDelegate];
@@ -2788,8 +3424,11 @@ bool ss_macos_app_init(void) {
         [NSApp addObserver:gAppDelegate
                 forKeyPath:@"effectiveAppearance"
                    options:NSKeyValueObservingOptionNew
-                   context:NULL];
-        [NSApp finishLaunching];
+                   context:kSSAppearanceKVOContext];
+        gObservingAppearance = YES;
+        if (![NSApp isRunning]) {
+            [NSApp finishLaunching];
+        }
         [NSApp activateIgnoringOtherApps:YES];
         return true;
     }
@@ -2797,7 +3436,53 @@ bool ss_macos_app_init(void) {
 
 void ss_macos_app_run(void) {
     @autoreleasepool {
+        gAppLoopRunning = YES;
         [NSApp run];
+        gAppLoopRunning = NO;
+    }
+}
+
+void ss_macos_app_teardown(void) {
+    @autoreleasepool {
+        gAppLoopRunning = NO;
+        ssTeardownAllWindowsAndObservers();
+    }
+}
+
+void ss_macos_schedule_state_flush(uint32_t delay_ms) {
+    @autoreleasepool {
+        ssCancelStateFlushTimer();
+        NSTimeInterval secs = MAX(0.05, (NSTimeInterval)delay_ms / 1000.0);
+        gStateFlushTimer = [NSTimer scheduledTimerWithTimeInterval:secs
+                                                           repeats:NO
+                                                             block:^(NSTimer *timer) {
+            (void)timer;
+            gStateFlushTimer = nil;
+            ss_rust_on_flush_dirty_state();
+        }];
+    }
+}
+
+void ss_macos_dispatch_vault_unlock_ready(uint64_t job_id) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ss_rust_on_vault_unlock_job_ready(job_id);
+    });
+}
+
+void ss_macos_check_terminate_if_no_windows(void) {
+    if (!gAppLoopRunning || gWindows.count > 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gAppLoopRunning && gWindows.count == 0) {
+            [NSApp terminate:nil];
+        }
+    });
+}
+
+uint32_t ss_macos_open_window_count(void) {
+    @autoreleasepool {
+        return (uint32_t)gWindows.count;
     }
 }
 
@@ -2870,9 +3555,21 @@ void ss_macos_window_close(uint64_t win_id) {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
         if (ctrl) {
             ctrl.suppressCloseCallback = YES;
-            [ctrl.window orderOut:nil];
+            if (!gAppLoopRunning) {
+                [ctrl.window orderOut:nil];
+            }
             [ctrl.window close];
+            ctrl.window.delegate = nil;
             [gWindows removeObjectForKey:@(win_id)];
+        }
+    }
+}
+
+void ss_macos_window_perform_close(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (ctrl && ctrl.window) {
+            [ctrl.window performClose:nil];
         }
     }
 }
@@ -2977,11 +3674,13 @@ void ss_macos_webview_navigate(uint64_t win_id, const char *tab_uuid, const char
         if (!entry.webView) return;
         NSString *urlStr = [NSString stringWithUTF8String:url];
         if ([urlStr isEqualToString:@"about:blank"]) {
+            entry.isProvisionalNavigation = YES;
             [entry.webView loadHTMLString:@"" baseURL:nil];
             return;
         }
         NSURL *nsurl = [NSURL URLWithString:urlStr];
         if (nsurl) {
+            entry.isProvisionalNavigation = YES;
             [entry.webView loadRequest:[NSURLRequest requestWithURL:nsurl]];
         }
     }
@@ -3064,9 +3763,18 @@ char *ss_macos_webview_live_url_copy(uint64_t win_id, const char *tab_uuid) {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
         if (!ctrl || !tab_uuid) return NULL;
         SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
-        NSString *u = entry.webView.URL.absoluteString;
-        if (!u) return NULL;
-        return strdup(u.UTF8String);
+        if (!entry || !entry.webView || entry.isProvisionalNavigation) {
+            return NULL;
+        }
+        if (entry.committedURL.length == 0) {
+            return NULL;
+        }
+        NSURL *liveURL = entry.webView.URL;
+        NSURL *committedURL = [NSURL URLWithString:entry.committedURL];
+        if (!liveURL || !committedURL || !ssUrlsShareHttpOrigin(liveURL, committedURL)) {
+            return NULL;
+        }
+        return ssCopyUTF8StringOrNull(liveURL.absoluteString);
     }
 }
 
@@ -3101,7 +3809,7 @@ char *ss_macos_read_pasteboard_string(const char *custom_pasteboard_name) {
     @autoreleasepool {
         NSPasteboard *pb = ssResolvePasteboard(custom_pasteboard_name);
         NSString *val = [pb stringForType:NSPasteboardTypeString];
-        return val ? strdup(val.UTF8String) : NULL;
+        return ssCopyUTF8StringOrNull(val);
     }
 }
 
@@ -3138,10 +3846,13 @@ void ss_macos_webview_autofill_async(
         args[@"password"] = password_or_null ? [NSString stringWithUTF8String:password_or_null] : @"";
         args[@"totp"] = totp_or_null ? [NSString stringWithUTF8String:totp_or_null] : @"";
 
+        // Execute autofill inside isolated `defaultClientWorld` so page-side Prototype pollution
+        // (`String.prototype.toLowerCase`, `HTMLInputElement.prototype`, `JSON.stringify`, etc.)
+        // cannot tamper with origin re-verification or DOM input injection.
         [entry.webView callAsyncJavaScript:bodyStr
                                  arguments:args
                                    inFrame:nil
-                            inContentWorld:WKContentWorld.pageWorld
+                            inContentWorld:WKContentWorld.defaultClientWorld
                          completionHandler:^(id result, NSError *error) {
             if (error || ![result isKindOfClass:[NSString class]]) {
                 const char *fallback =
@@ -3192,7 +3903,7 @@ char *ss_macos_webview_eval_js_sync(uint64_t win_id, const char *tab_uuid, const
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         }
-        return strOut ? strdup(strOut.UTF8String) : NULL;
+        return ssCopyUTF8StringOrNull(strOut);
     }
 }
 

@@ -29,7 +29,7 @@ jobs:
         run: |
           toolchain=$(awk -F '"' '/^channel = / {print $2; exit}' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Check and test
         run: |

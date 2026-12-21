@@ -4,8 +4,11 @@ pub mod smoke;
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     ffi::{CStr, CString, c_char},
     path::PathBuf,
+    sync::Mutex,
+    thread,
 };
 
 use uuid::Uuid;
@@ -13,22 +16,30 @@ use zeroize::Zeroizing;
 
 use crate::{
     autofill::{autofill_function_body, parse_autofill_report_json},
-    controller::{AppController, PlatformEffect, WebViewStateUpdate},
+    controller::{AppController, PlatformEffect, StatusTone, WebViewStateUpdate},
     tabs::{ScrollPosition, TabId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
     url_input::sanitize_navigable_url,
-    vaultwarden::SecretString,
+    vaultwarden::{SecretString, VaultError, VaultwardenVault},
     workspace::{WindowId, WindowRect},
 };
 
+const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
+
 // SAFETY: These C symbols are compiled into `libstarstream_macos_bridge.a` from `src/macos/bridge.m`
-// by `build.rs` on `target_os = "macos"`, and all calls occur on the main AppKit thread.
+// by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
+// `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
     pub(crate) fn ss_macos_app_init() -> bool;
     pub(crate) fn ss_macos_app_run();
+    pub(crate) fn ss_macos_app_teardown();
     pub(crate) fn ss_macos_pump_runloop_ms(ms: u32);
     pub(crate) fn ss_macos_system_is_dark() -> bool;
+    pub(crate) fn ss_macos_schedule_state_flush(delay_ms: u32);
+    pub(crate) fn ss_macos_dispatch_vault_unlock_ready(job_id: u64);
+    pub(crate) fn ss_macos_check_terminate_if_no_windows();
+    pub(crate) fn ss_macos_open_window_count() -> u32;
 
     pub(crate) fn ss_macos_window_create(
         win_id: u64,
@@ -40,6 +51,7 @@ unsafe extern "C" {
     );
     pub(crate) fn ss_macos_window_focus(win_id: u64);
     pub(crate) fn ss_macos_window_close(win_id: u64);
+    pub(crate) fn ss_macos_window_perform_close(win_id: u64);
     pub(crate) fn ss_macos_window_set_content_size(win_id: u64, w: f64, h: f64);
     pub(crate) fn ss_macos_window_get_content_size(win_id: u64, out_w: *mut f64, out_h: *mut f64);
     pub(crate) fn ss_macos_window_focus_address_bar(win_id: u64);
@@ -105,6 +117,14 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_capture_window_png(win_id: u64, output_png_path: *const c_char) -> bool;
 }
 
+struct CompletedVaultUnlockJob {
+    email: String,
+    result: Result<(VaultwardenVault, String, usize), VaultError>,
+}
+
+static COMPLETED_VAULT_JOBS: Mutex<BTreeMap<u64, CompletedVaultUnlockJob>> =
+    Mutex::new(BTreeMap::new());
+
 struct MacosRuntime {
     controller: AppController,
     custom_pasteboard: Option<CString>,
@@ -120,6 +140,9 @@ pub(crate) fn install_runtime(
     custom_pasteboard: Option<CString>,
     sync_datastore_removal: bool,
 ) {
+    if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
+        jobs.clear();
+    }
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(MacosRuntime {
             controller,
@@ -130,9 +153,20 @@ pub(crate) fn install_runtime(
 }
 
 pub(crate) fn clear_runtime() {
+    if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
+        jobs.clear();
+    }
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
+}
+
+pub(crate) fn shutdown_runtime_now() {
+    let _ = with_controller_mut(|ctrl| {
+        let _ = ctrl.flush_dirty_state();
+        let _ = ctrl.lock_vault(None);
+    });
+    clear_runtime();
 }
 
 pub(crate) fn with_controller<R>(f: impl FnOnce(&AppController) -> R) -> Option<R> {
@@ -149,6 +183,15 @@ fn runtime_options() -> (Option<CString>, bool) {
             (rt.custom_pasteboard.clone(), rt.sync_datastore_removal)
         })
     })
+}
+
+fn schedule_state_flush_if_dirty() {
+    if with_controller(AppController::has_dirty_state) == Some(true) {
+        // SAFETY: Main thread scheduling of coalesced state persistence timer in `bridge.m`.
+        unsafe {
+            ss_macos_schedule_state_flush(STATE_FLUSH_DEBOUNCE_MS);
+        }
+    }
 }
 
 fn to_cstring_lossy(s: &str) -> CString {
@@ -211,19 +254,23 @@ pub fn run_native_app(state_path: PathBuf) -> Result<(), String> {
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
 
-    // SAFETY: Runs the main thread Cocoa event loop until the user quits.
+    // SAFETY: Runs the main thread Cocoa event loop. `[NSApp terminate:]` invokes
+    // `applicationWillTerminate:` -> `ss_rust_on_app_will_terminate()` (`shutdown_runtime_now()`).
     unsafe {
         ss_macos_app_run();
     }
 
-    let _ = with_controller_mut(|ctrl| ctrl.lock_vault(None));
-    clear_runtime();
+    shutdown_runtime_now();
     Ok(())
 }
 
 pub(crate) fn execute_effects(effects: Vec<PlatformEffect>) {
     for effect in effects {
         execute_single_effect(effect);
+    }
+    // SAFETY: Main thread check scheduling `[NSApp terminate:nil]` only when `ss_macos_app_run` is active and 0 windows remain.
+    unsafe {
+        ss_macos_check_terminate_if_no_windows();
     }
 }
 
@@ -407,10 +454,21 @@ pub(crate) fn perform_live_verified_autofill(
     cipher_id: &str,
 ) -> bool {
     let tab_c = to_cstring_lossy(&tab_id.to_string());
-    // SAFETY: Reads `[WKWebView.URL absoluteString]` directly from the live main-thread `WKWebView`.
-    let live_url =
+    // SAFETY: Reads committed live URL from main-thread `SSTabWebViewEntry`, returning NULL while
+    // any uncommitted provisional navigation is in flight.
+    let Some(live_url) =
         take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(window_id.0, tab_c.as_ptr()) })
-            .unwrap_or_default();
+    else {
+        let _ = with_controller_mut(|ctrl| {
+            ctrl.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "自動入力を拒否しました: 遷移未確定のページには入力できません".into(),
+            );
+        });
+        sync_window_ui_now(window_id);
+        return false;
+    };
 
     let verified = with_controller_mut(|ctrl| {
         ctrl.verify_autofill_against_live_url(window_id, cipher_id, &live_url, None)
@@ -452,7 +510,7 @@ pub(crate) fn perform_live_verified_autofill(
         .map(to_zeroizing_cbytes);
 
     // SAFETY: All NUL-terminated byte buffers remain alive for the synchronous `callAsyncJavaScript`
-    // invocation, which copies them into Objective-C `NSString` arguments for the main frame.
+    // invocation, which copies them into Objective-C `NSString` arguments for `defaultClientWorld`.
     unsafe {
         ss_macos_webview_autofill_async(
             window_id.0,
@@ -481,6 +539,16 @@ fn parse_uuid_cstr(ptr: *const c_char) -> Option<Uuid> {
 // --- FFI Callbacks invoked from `src/macos/bridge.m` ---
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_app_will_terminate() {
+    shutdown_runtime_now();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_flush_dirty_state() {
+    let _ = with_controller_mut(AppController::flush_dirty_state);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_window_closed(win_id: u64) {
     let effects =
         with_controller_mut(|ctrl| ctrl.handle_window_closed(WindowId(win_id))).unwrap_or_default();
@@ -494,6 +562,7 @@ pub extern "C" fn ss_rust_on_window_resized(win_id: u64, x: f64, y: f64, w: f64,
     })
     .unwrap_or_default();
     execute_effects(effects);
+    schedule_state_flush_if_dirty();
 }
 
 #[unsafe(no_mangle)]
@@ -659,13 +728,57 @@ pub extern "C" fn ss_rust_on_vault_unlock_submit(
     master_password: *const c_char,
     two_factor_code: *const c_char,
 ) {
-    let srv = cstr_to_str(server_url).unwrap_or("");
-    let em = cstr_to_str(email).unwrap_or("");
+    let srv = cstr_to_str(server_url).unwrap_or("").to_owned();
+    let em = cstr_to_str(email).unwrap_or("").to_owned();
     let pw = Zeroizing::new(cstr_to_str(master_password).unwrap_or("").to_owned());
-    let tfa = cstr_to_str(two_factor_code).filter(|s| !s.trim().is_empty());
+    let tfa = cstr_to_str(two_factor_code)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Zeroizing::new(s.to_owned()));
 
+    let Some(begin_res) = with_controller_mut(|ctrl| {
+        ctrl.begin_vault_unlock(WindowId(win_id), &srv, &em, pw.is_empty())
+    }) else {
+        return;
+    };
+
+    let (job_id, client, start_effects) = match begin_res {
+        Ok(started) => started,
+        Err(err_effects) => {
+            execute_effects(err_effects);
+            return;
+        }
+    };
+
+    execute_effects(start_effects);
+
+    thread::spawn(move || {
+        let result = AppController::execute_vault_unlock_work(
+            &client,
+            &em,
+            pw,
+            tfa.as_deref().map(String::as_str),
+        );
+        if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
+            jobs.insert(job_id, CompletedVaultUnlockJob { email: em, result });
+        }
+        // SAFETY: Thread-safe `dispatch_async(dispatch_get_main_queue(), ...)` wakeup.
+        unsafe {
+            ss_macos_dispatch_vault_unlock_ready(job_id);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_unlock_job_ready(job_id: u64) {
+    let completed = COMPLETED_VAULT_JOBS
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.remove(&job_id));
+    let Some(job) = completed else {
+        return;
+    };
     let effects =
-        with_controller_mut(|ctrl| ctrl.submit_vault_unlock(WindowId(win_id), srv, em, pw, tfa))
+        with_controller_mut(|ctrl| ctrl.complete_vault_unlock(job_id, &job.email, job.result))
             .unwrap_or_default();
     execute_effects(effects);
 }
@@ -737,6 +850,7 @@ pub extern "C" fn ss_rust_on_webview_scroll(win_id: u64, tab_uuid: *const c_char
     with_controller_mut(|ctrl| {
         ctrl.on_webview_scroll_updated(WindowId(win_id), TabId(tid), ScrollPosition::new(x, y));
     });
+    schedule_state_flush_if_dirty();
 }
 
 #[unsafe(no_mangle)]
