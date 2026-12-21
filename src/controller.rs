@@ -1,0 +1,1508 @@
+//! Platform-independent multi-window browser controller, view-model builder, and effect planner.
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    autofill::{
+        AutofillError, AutofillExecutionReport, AutofillPayload, format_autofill_status_badge,
+        prepare_autofill_for_webview,
+    },
+    storage::{PersistedBrowserState, load_state_or_recover, save_state_atomic},
+    tabs::{BLANK_TAB_URL, RestorePlan, ScrollPosition, TabId, TabResidency, TabTransition},
+    theme::{Rgba, SystemAppearance, ThemeMode, ThemePalette, ThemeVariant},
+    ui_state::{
+        ActiveOverlay, ButtonTier, ChromeLayout, RectF, ReloadStopSlot, ShortcutCommand,
+        resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
+    },
+    url_input::normalize_user_input,
+    vaultwarden::{MatchedVaultItem, VaultError, VaultwardenClient, VaultwardenVault},
+    workspace::{WindowId, WindowRect, WorkspaceWindowAction},
+};
+
+/// Imperative side effects executed by the native OS shell (`AppKit` + `WKWebView` on macOS).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlatformEffect {
+    CreateWindow {
+        window_id: WindowId,
+        workspace_id: Uuid,
+        rect: WindowRect,
+        initial_tab: Option<RestorePlan>,
+    },
+    FocusWindow {
+        window_id: WindowId,
+    },
+    CloseWindow {
+        window_id: WindowId,
+    },
+    SpawnOrRestoreWebView {
+        window_id: WindowId,
+        workspace_id: Uuid,
+        plan: RestorePlan,
+    },
+    ShowActiveWebView {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    DestroyWebViews {
+        window_id: WindowId,
+        tab_ids: Vec<TabId>,
+    },
+    WebViewNavigate {
+        window_id: WindowId,
+        tab_id: TabId,
+        url: String,
+    },
+    WebViewGoBack {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    WebViewGoForward {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    WebViewReload {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    WebViewStop {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    FocusAddressBar {
+        window_id: WindowId,
+    },
+    RemoveWebsiteDataStore {
+        workspace_id: Uuid,
+    },
+    RequestLiveUrlForAutofill {
+        window_id: WindowId,
+        tab_id: TabId,
+        cipher_id: String,
+    },
+    SyncWindowUi {
+        window_id: WindowId,
+    },
+}
+
+/// Snapshot reported by a live native `WebView` upon navigation, title, or history change.
+#[derive(Clone, Copy, Debug)]
+pub struct WebViewStateUpdate<'a> {
+    pub url: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Semantic tone for transient feedback banners/pills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusTone {
+    Success,
+    Danger,
+}
+
+/// Transient feedback banner displayed without adding permanent chrome rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusNotice {
+    pub tone: StatusTone,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WindowUiSession {
+    overlay: ActiveOverlay,
+    pending_delete_workspace_id: Option<Uuid>,
+    overlay_error: Option<String>,
+    vault_needs_two_factor: bool,
+    status_notice: Option<StatusNotice>,
+}
+
+/// Serializable RGBA color array `[r, g, b, a]` in `0.0..=1.0` sRGB floats for native drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColorF(pub [f64; 4]);
+
+impl From<Rgba> for ColorF {
+    fn from(c: Rgba) -> Self {
+        Self(c.to_f64_array())
+    }
+}
+
+/// Serializable 6-layer theme palette sent to native drawing views.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerializedPalette {
+    pub is_dark: bool,
+    pub surface: ColorF,
+    pub surface_subtle: ColorF,
+    pub surface_raised: ColorF,
+    pub surface_sunken: ColorF,
+    pub scrim: ColorF,
+    pub on_surface: ColorF,
+    pub muted: ColorF,
+    pub border_subtle: ColorF,
+    pub border_control: ColorF,
+    pub hover: ColorF,
+    pub active: ColorF,
+    pub primary: ColorF,
+    pub on_primary: ColorF,
+    pub primary_hover: ColorF,
+    pub primary_subtle: ColorF,
+    pub success: ColorF,
+    pub success_subtle: ColorF,
+    pub danger: ColorF,
+    pub danger_subtle: ColorF,
+    pub on_danger: ColorF,
+}
+
+impl SerializedPalette {
+    pub fn from_variant(variant: ThemeVariant) -> Self {
+        let p: &ThemePalette = variant.palette();
+        Self {
+            is_dark: variant == ThemeVariant::Sumi,
+            surface: p.surface.into(),
+            surface_subtle: p.surface_subtle.into(),
+            surface_raised: p.surface_raised.into(),
+            surface_sunken: p.surface_sunken.into(),
+            scrim: p.scrim.into(),
+            on_surface: p.on_surface.into(),
+            muted: p.muted.into(),
+            border_subtle: p.border_subtle.into(),
+            border_control: p.border_control.into(),
+            hover: p.hover.into(),
+            active: p.active.into(),
+            primary: p.primary.into(),
+            on_primary: p.on_primary.into(),
+            primary_hover: p.primary_hover.into(),
+            primary_subtle: p.primary_subtle.into(),
+            success: p.success.into(),
+            success_subtle: p.success_subtle.into(),
+            danger: p.danger.into(),
+            danger_subtle: p.danger_subtle.into(),
+            on_danger: p.on_danger.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerializedRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<RectF> for SerializedRect {
+    fn from(r: RectF) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavStateViewModel {
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub reload_shows_stop: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultStatusViewModel {
+    pub label: String,
+    pub tier: String,
+    pub is_unlocked: bool,
+    pub server_url: String,
+    pub email: String,
+    pub item_count: usize,
+    pub needs_two_factor: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabViewModel {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub is_active: bool,
+    pub is_suspended: bool,
+    pub is_loading: bool,
+    pub rect: SerializedRect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceItemViewModel {
+    pub id: String,
+    pub name: String,
+    pub preferred_folder: Option<String>,
+    pub tab_count: usize,
+    pub is_current_window: bool,
+    pub is_open_elsewhere: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultCandidateViewModel {
+    pub cipher_id: String,
+    pub name: String,
+    pub username_hint: String,
+    pub folder_name: Option<String>,
+    pub preferred_folder_matched: bool,
+    pub has_totp: bool,
+    pub is_recommended_primary: bool,
+}
+
+/// Complete per-window UI snapshot consumed by the native `AppKit` presenter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowViewModel {
+    pub window_id: u64,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub window_title: String,
+    pub theme_mode: String,
+    pub palette: SerializedPalette,
+    pub toolbar_rect: SerializedRect,
+    pub tab_strip_rect: SerializedRect,
+    pub webview_rect: SerializedRect,
+    pub back_rect: SerializedRect,
+    pub forward_rect: SerializedRect,
+    pub reload_stop_rect: SerializedRect,
+    pub workspace_rect: SerializedRect,
+    pub address_rect: SerializedRect,
+    pub vault_rect: SerializedRect,
+    pub vault_manage_rect: Option<SerializedRect>,
+    pub theme_rect: SerializedRect,
+    pub new_tab_rect: SerializedRect,
+    pub navigation: NavStateViewModel,
+    pub address_text: String,
+    pub vault: VaultStatusViewModel,
+    pub active_overlay: String,
+    pub pending_delete_workspace_id: Option<String>,
+    pub pending_delete_workspace_name: Option<String>,
+    pub overlay_error: Option<String>,
+    pub status_notice: Option<StatusNotice>,
+    pub tabs: Vec<TabViewModel>,
+    pub workspaces: Vec<WorkspaceItemViewModel>,
+    pub candidates: Vec<VaultCandidateViewModel>,
+}
+
+/// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Vaultwarden.
+pub struct AppController {
+    state_path: PathBuf,
+    persisted: PersistedBrowserState,
+    system_appearance: SystemAppearance,
+    vault: VaultwardenVault,
+    next_window_seq: u64,
+    sessions: BTreeMap<WindowId, WindowUiSession>,
+}
+
+impl AppController {
+    pub fn load_from_disk(state_path: PathBuf, system_appearance: SystemAppearance) -> Self {
+        let recovered = load_state_or_recover(&state_path);
+        let mut sessions = BTreeMap::new();
+        if let Some(err) = recovered.recovery_error {
+            sessions.insert(
+                WindowId(1),
+                WindowUiSession {
+                    status_notice: Some(StatusNotice {
+                        tone: StatusTone::Danger,
+                        message: format!("保存状態の復元に失敗したため初期化しました ({err})"),
+                    }),
+                    ..WindowUiSession::default()
+                },
+            );
+        }
+        Self {
+            state_path,
+            persisted: recovered.state,
+            system_appearance,
+            vault: VaultwardenVault::new(),
+            next_window_seq: 0,
+            sessions,
+        }
+    }
+
+    pub fn new_in_memory(state_path: PathBuf, system_appearance: SystemAppearance) -> Self {
+        Self {
+            state_path,
+            persisted: PersistedBrowserState::default(),
+            system_appearance,
+            vault: VaultwardenVault::new(),
+            next_window_seq: 0,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    pub const fn persisted(&self) -> &PersistedBrowserState {
+        &self.persisted
+    }
+
+    pub fn configure_workspace(
+        &mut self,
+        workspace_id: Uuid,
+        name: &str,
+        preferred_folder: Option<String>,
+    ) -> Result<Vec<PlatformEffect>, crate::workspace::WorkspaceError> {
+        self.persisted
+            .registry
+            .rename_workspace(workspace_id, name)?;
+        self.persisted
+            .registry
+            .set_preferred_vault_folder(workspace_id, preferred_folder)?;
+        self.persist();
+        Ok(self.sync_all_windows_effects())
+    }
+
+    pub const fn vault(&self) -> &VaultwardenVault {
+        &self.vault
+    }
+
+    pub fn vault_mut(&mut self) -> &mut VaultwardenVault {
+        &mut self.vault
+    }
+
+    pub fn resolved_theme(&self) -> ThemeVariant {
+        self.persisted.theme_mode.resolve(self.system_appearance)
+    }
+
+    pub fn persist(&self) {
+        let _ = save_state_atomic(&self.state_path, &self.persisted);
+    }
+
+    fn alloc_window_id(&mut self) -> WindowId {
+        self.next_window_seq = self.next_window_seq.saturating_add(1);
+        WindowId(self.next_window_seq)
+    }
+
+    pub fn open_window_ids(&self) -> Vec<WindowId> {
+        self.persisted
+            .registry
+            .workspaces()
+            .iter()
+            .filter_map(|ws| self.persisted.registry.window_for_workspace(ws.id()))
+            .collect()
+    }
+
+    fn sync_all_windows_effects(&self) -> Vec<PlatformEffect> {
+        self.open_window_ids()
+            .into_iter()
+            .map(|window_id| PlatformEffect::SyncWindowUi { window_id })
+            .collect()
+    }
+
+    /// Launches the initial Workspace window on application startup.
+    pub fn bootstrap_initial_window(&mut self) -> Vec<PlatformEffect> {
+        let first_ws_id = self.persisted.registry.workspaces()[0].id();
+        self.open_or_focus_workspace(first_ws_id)
+    }
+
+    /// Opens a new window for `workspace_id` or focuses its existing window (`1 Window = 1 Workspace`).
+    pub fn open_or_focus_workspace(&mut self, workspace_id: Uuid) -> Vec<PlatformEffect> {
+        let Ok(plan) = self
+            .persisted
+            .registry
+            .plan_window_for_workspace(workspace_id)
+        else {
+            return Vec::new();
+        };
+
+        match plan {
+            WorkspaceWindowAction::FocusExisting { window_id, .. } => {
+                vec![
+                    PlatformEffect::FocusWindow { window_id },
+                    PlatformEffect::SyncWindowUi { window_id },
+                ]
+            }
+            WorkspaceWindowAction::OpenNewWindow { workspace_id } => {
+                let win_id = self.alloc_window_id();
+                if self
+                    .persisted
+                    .registry
+                    .bind_window(win_id, workspace_id)
+                    .is_err()
+                {
+                    return Vec::new();
+                }
+                self.sessions.entry(win_id).or_default();
+
+                let (rect, cold_transition) = {
+                    let Some(ws) = self.persisted.registry.workspace_mut(workspace_id) else {
+                        return Vec::new();
+                    };
+                    (ws.window_rect(), ws.tabs_mut().prepare_cold_restore())
+                };
+
+                let mut effects = vec![PlatformEffect::CreateWindow {
+                    window_id: win_id,
+                    workspace_id,
+                    rect,
+                    initial_tab: cold_transition.spawn_or_restore,
+                }];
+                effects.extend(self.sync_all_windows_effects());
+                effects
+            }
+        }
+    }
+
+    pub fn handle_window_closed(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        self.sessions.remove(&window_id);
+        let _ = self.persisted.registry.unbind_window(window_id);
+        self.persist();
+        self.sync_all_windows_effects()
+    }
+
+    pub fn handle_window_resized(
+        &mut self,
+        window_id: WindowId,
+        rect: WindowRect,
+    ) -> Vec<PlatformEffect> {
+        if let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) {
+            let _ = self.persisted.registry.set_window_rect(ws_id, rect);
+            self.persist();
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) -> Vec<PlatformEffect> {
+        self.persisted.theme_mode = mode;
+        self.persist();
+        self.sync_all_windows_effects()
+    }
+
+    pub fn cycle_theme_mode(&mut self) -> Vec<PlatformEffect> {
+        let next = match self.persisted.theme_mode {
+            ThemeMode::Sumi => ThemeMode::Yuki,
+            ThemeMode::Yuki => ThemeMode::Auto,
+            ThemeMode::Auto => ThemeMode::Sumi,
+        };
+        self.set_theme_mode(next)
+    }
+
+    pub fn update_system_appearance(
+        &mut self,
+        appearance: SystemAppearance,
+    ) -> Vec<PlatformEffect> {
+        self.system_appearance = appearance;
+        self.sync_all_windows_effects()
+    }
+
+    fn apply_tab_transition(
+        window_id: WindowId,
+        workspace_id: Uuid,
+        transition: TabTransition,
+    ) -> Vec<PlatformEffect> {
+        let mut effects = Vec::new();
+        if !transition.destroy_webviews.is_empty() {
+            effects.push(PlatformEffect::DestroyWebViews {
+                window_id,
+                tab_ids: transition.destroy_webviews,
+            });
+        }
+        if let Some(plan) = transition.spawn_or_restore {
+            effects.push(PlatformEffect::SpawnOrRestoreWebView {
+                window_id,
+                workspace_id,
+                plan,
+            });
+        }
+        effects.push(PlatformEffect::ShowActiveWebView {
+            window_id,
+            tab_id: transition.active_tab_id,
+        });
+        effects.push(PlatformEffect::SyncWindowUi { window_id });
+        effects
+    }
+
+    pub fn open_new_tab(&mut self, window_id: WindowId, url: Option<&str>) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let transition_res = {
+            let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
+                return Vec::new();
+            };
+            match url {
+                Some(u) => ws.tabs_mut().open_tab(u),
+                None => Ok(ws.tabs_mut().open_blank_tab()),
+            }
+        };
+
+        match transition_res {
+            Ok(transition) => {
+                self.persist();
+                let mut effects = Self::apply_tab_transition(window_id, ws_id, transition);
+                if url.is_none() {
+                    effects.push(PlatformEffect::FocusAddressBar { window_id });
+                }
+                effects
+            }
+            Err(err) => {
+                self.set_window_notice(
+                    window_id,
+                    StatusTone::Danger,
+                    format!("タブを開けませんでした: {err}"),
+                );
+                vec![PlatformEffect::SyncWindowUi { window_id }]
+            }
+        }
+    }
+
+    pub fn select_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let Ok(transition) = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .ok_or(())
+            .and_then(|ws| ws.tabs_mut().select_tab(tab_id).map_err(|_| ()))
+        else {
+            return Vec::new();
+        };
+        self.persist();
+        Self::apply_tab_transition(window_id, ws_id, transition)
+    }
+
+    pub fn close_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let Ok(transition) = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .ok_or(())
+            .and_then(|ws| ws.tabs_mut().close_tab(tab_id).map_err(|_| ()))
+        else {
+            return Vec::new();
+        };
+        self.persist();
+        Self::apply_tab_transition(window_id, ws_id, transition)
+    }
+
+    pub fn close_active_tab(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let Some(active_id) = self
+            .persisted
+            .registry
+            .workspace(ws_id)
+            .map(crate::workspace::Workspace::active_tab_id)
+        else {
+            return Vec::new();
+        };
+        self.close_tab(window_id, active_id)
+    }
+
+    pub fn submit_address_bar(
+        &mut self,
+        window_id: WindowId,
+        raw_input: &str,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let target_url = match normalize_user_input(raw_input) {
+            Ok(target) => target.into_url(),
+            Err(err) => {
+                self.set_window_notice(
+                    window_id,
+                    StatusTone::Danger,
+                    format!("移動できない URL です: {err}"),
+                );
+                return vec![PlatformEffect::SyncWindowUi { window_id }];
+            }
+        };
+
+        let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
+            return Vec::new();
+        };
+        let active_id = ws.active_tab_id();
+        if let Err(err) = ws.tabs_mut().update_url(active_id, &target_url) {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                format!("移動できない URL です: {err}"),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        self.persist();
+        vec![
+            PlatformEffect::WebViewNavigate {
+                window_id,
+                tab_id: active_id,
+                url: target_url,
+            },
+            PlatformEffect::SyncWindowUi { window_id },
+        ]
+    }
+
+    pub fn navigate_back(&self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let Some((active_id, can_back, _, _)) = self.active_tab_full_flags(window_id) else {
+            return Vec::new();
+        };
+        if !can_back {
+            return Vec::new();
+        }
+        vec![PlatformEffect::WebViewGoBack {
+            window_id,
+            tab_id: active_id,
+        }]
+    }
+
+    pub fn navigate_forward(&self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let Some((active_id, _, can_fwd, _)) = self.active_tab_full_flags(window_id) else {
+            return Vec::new();
+        };
+        if !can_fwd {
+            return Vec::new();
+        }
+        vec![PlatformEffect::WebViewGoForward {
+            window_id,
+            tab_id: active_id,
+        }]
+    }
+
+    pub fn toggle_reload_or_stop(&self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let Some((active_id, _, _, is_loading)) = self.active_tab_full_flags(window_id) else {
+            return Vec::new();
+        };
+        match ReloadStopSlot::from_loading(is_loading) {
+            ReloadStopSlot::Reload => vec![PlatformEffect::WebViewReload {
+                window_id,
+                tab_id: active_id,
+            }],
+            ReloadStopSlot::Stop => vec![PlatformEffect::WebViewStop {
+                window_id,
+                tab_id: active_id,
+            }],
+        }
+    }
+
+    fn active_tab_full_flags(&self, window_id: WindowId) -> Option<(TabId, bool, bool, bool)> {
+        let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
+        let ws = self.persisted.registry.workspace(ws_id)?;
+        let tab = ws.tabs().active_tab();
+        Some((tab.id, tab.can_go_back, tab.can_go_forward, tab.is_loading))
+    }
+
+    pub fn on_webview_state_changed(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        update: WebViewStateUpdate<'_>,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let mut persist_needed = false;
+        if let Some(ws) = self.persisted.registry.workspace_mut(ws_id) {
+            if let Some(raw_url) = update.url.filter(|u| !u.is_empty())
+                && ws.tabs_mut().update_url(tab_id, raw_url).is_ok()
+            {
+                persist_needed = true;
+            }
+            if let Some(raw_title) = update.title
+                && ws.tabs_mut().update_title(tab_id, raw_title).is_ok()
+            {
+                persist_needed = true;
+            }
+            let _ = ws.tabs_mut().update_loading(tab_id, update.is_loading);
+            let _ = ws.tabs_mut().update_history_state(
+                tab_id,
+                update.can_go_back,
+                update.can_go_forward,
+            );
+        }
+        if persist_needed {
+            self.persist();
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn on_webview_scroll_updated(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        scroll: ScrollPosition,
+    ) {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return;
+        };
+        if let Some(ws) = self.persisted.registry.workspace_mut(ws_id)
+            && ws.tabs_mut().update_scroll(tab_id, scroll).is_ok()
+        {
+            self.persist();
+        }
+    }
+
+    pub fn open_overlay(
+        &mut self,
+        window_id: WindowId,
+        overlay: ActiveOverlay,
+    ) -> Vec<PlatformEffect> {
+        let session = self.sessions.entry(window_id).or_default();
+        session.overlay = overlay;
+        session.pending_delete_workspace_id = None;
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn dismiss_overlay(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            if session.pending_delete_workspace_id.is_some() {
+                session.pending_delete_workspace_id = None;
+            } else {
+                session.overlay = ActiveOverlay::None;
+                session.overlay_error = None;
+            }
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn create_and_open_workspace(
+        &mut self,
+        caller_window_id: WindowId,
+        name: &str,
+        preferred_folder: Option<String>,
+    ) -> Vec<PlatformEffect> {
+        let new_ws_id = match self
+            .persisted
+            .registry
+            .create_workspace(name, preferred_folder)
+        {
+            Ok(id) => id,
+            Err(err) => {
+                let session = self.sessions.entry(caller_window_id).or_default();
+                session.overlay_error = Some(format!("Workspace 名を入力してください ({err})"));
+                return vec![PlatformEffect::SyncWindowUi {
+                    window_id: caller_window_id,
+                }];
+            }
+        };
+
+        if let Some(session) = self.sessions.get_mut(&caller_window_id) {
+            session.overlay = ActiveOverlay::None;
+            session.overlay_error = None;
+            session.pending_delete_workspace_id = None;
+        }
+        self.persist();
+        self.open_or_focus_workspace(new_ws_id)
+    }
+
+    pub fn select_workspace_from_sheet(
+        &mut self,
+        caller_window_id: WindowId,
+        target_workspace_id: Uuid,
+    ) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&caller_window_id) {
+            session.overlay = ActiveOverlay::None;
+            session.overlay_error = None;
+            session.pending_delete_workspace_id = None;
+        }
+        let mut effects = vec![PlatformEffect::SyncWindowUi {
+            window_id: caller_window_id,
+        }];
+        effects.extend(self.open_or_focus_workspace(target_workspace_id));
+        effects
+    }
+
+    /// Enters cancel-default confirmation before deleting a Workspace and its `WKWebsiteDataStore`.
+    pub fn request_delete_workspace(
+        &mut self,
+        caller_window_id: WindowId,
+        workspace_id: Uuid,
+    ) -> Vec<PlatformEffect> {
+        if self.persisted.registry.workspace(workspace_id).is_none() {
+            return Vec::new();
+        }
+        let session = self.sessions.entry(caller_window_id).or_default();
+        session.pending_delete_workspace_id = Some(workspace_id);
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi {
+            window_id: caller_window_id,
+        }]
+    }
+
+    pub fn cancel_delete_workspace(&mut self, caller_window_id: WindowId) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&caller_window_id) {
+            session.pending_delete_workspace_id = None;
+        }
+        vec![PlatformEffect::SyncWindowUi {
+            window_id: caller_window_id,
+        }]
+    }
+
+    pub fn confirm_delete_workspace(
+        &mut self,
+        caller_window_id: WindowId,
+        workspace_id: Uuid,
+    ) -> Vec<PlatformEffect> {
+        let Ok(outcome) = self.persisted.registry.delete_workspace(workspace_id) else {
+            return Vec::new();
+        };
+
+        if let Some(session) = self.sessions.get_mut(&caller_window_id) {
+            session.pending_delete_workspace_id = None;
+            session.overlay_error = None;
+        }
+
+        let mut effects = vec![PlatformEffect::RemoveWebsiteDataStore {
+            workspace_id: outcome.deleted_workspace_id,
+        }];
+
+        if let Some(closed_win) = outcome.closed_window_id {
+            self.sessions.remove(&closed_win);
+            effects.push(PlatformEffect::CloseWindow {
+                window_id: closed_win,
+            });
+        }
+
+        self.persist();
+
+        if let Some(replacement_ws_id) = outcome.replacement_workspace_id {
+            effects.extend(self.open_or_focus_workspace(replacement_ws_id));
+        } else if self.open_window_ids().is_empty() {
+            let fallback_ws_id = self.persisted.registry.workspaces()[0].id();
+            effects.extend(self.open_or_focus_workspace(fallback_ws_id));
+        } else {
+            effects.extend(self.sync_all_windows_effects());
+        }
+        effects
+    }
+
+    pub fn trigger_vault_primary_action(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if !self.vault.is_unlocked() {
+            return self.open_overlay(window_id, ActiveOverlay::VaultUnlockSheet);
+        }
+
+        let candidates = self.matching_cipher_ids_for_window(window_id);
+        match candidates.as_slice() {
+            [] => self.open_overlay(window_id, ActiveOverlay::VaultManageSheet),
+            [only_cipher_id] => {
+                let Some((active_tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+                    return Vec::new();
+                };
+                vec![PlatformEffect::RequestLiveUrlForAutofill {
+                    window_id,
+                    tab_id: active_tab_id,
+                    cipher_id: only_cipher_id.clone(),
+                }]
+            }
+            _ => {
+                let current_overlay = self
+                    .sessions
+                    .get(&window_id)
+                    .map_or(ActiveOverlay::None, |s| s.overlay);
+                if current_overlay == ActiveOverlay::VaultCandidatePopover {
+                    self.dismiss_overlay(window_id)
+                } else {
+                    self.open_overlay(window_id, ActiveOverlay::VaultCandidatePopover)
+                }
+            }
+        }
+    }
+
+    pub fn open_vault_manage_or_unlock_sheet(
+        &mut self,
+        window_id: WindowId,
+    ) -> Vec<PlatformEffect> {
+        let target = if self.vault.is_unlocked() {
+            ActiveOverlay::VaultManageSheet
+        } else {
+            ActiveOverlay::VaultUnlockSheet
+        };
+        self.open_overlay(window_id, target)
+    }
+
+    pub fn submit_vault_unlock(
+        &mut self,
+        window_id: WindowId,
+        server_url: &str,
+        email: &str,
+        master_password: Zeroizing<String>,
+        two_factor_code: Option<&str>,
+    ) -> Vec<PlatformEffect> {
+        let client = match VaultwardenClient::new(server_url) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay = ActiveOverlay::VaultUnlockSheet;
+                session.overlay_error = Some(format!("サーバー URL を確認してください: {err}"));
+                return vec![PlatformEffect::SyncWindowUi { window_id }];
+            }
+        };
+
+        match self
+            .vault
+            .unlock(&client, email, master_password, two_factor_code)
+        {
+            Ok(count) => {
+                client
+                    .server_url()
+                    .clone_into(&mut self.persisted.vaultwarden_server_url);
+                self.persisted.vaultwarden_email = Some(email.trim().to_owned());
+                self.persist();
+
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay = ActiveOverlay::None;
+                session.overlay_error = None;
+                session.vault_needs_two_factor = false;
+                session.status_notice = Some(StatusNotice {
+                    tone: StatusTone::Success,
+                    message: format!("Vault を解錠しました ({count} 件のログイン項目)"),
+                });
+                self.sync_all_windows_effects()
+            }
+            Err(VaultError::TwoFactorRequired) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay = ActiveOverlay::VaultUnlockSheet;
+                session.vault_needs_two_factor = true;
+                session.overlay_error = Some("二要素認証コードを入力してください".into());
+                vec![PlatformEffect::SyncWindowUi { window_id }]
+            }
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay = ActiveOverlay::VaultUnlockSheet;
+                session.overlay_error = Some(format!("解錠できませんでした: {err}"));
+                vec![PlatformEffect::SyncWindowUi { window_id }]
+            }
+        }
+    }
+
+    pub fn lock_vault(&mut self, caller_window_id: Option<WindowId>) -> Vec<PlatformEffect> {
+        self.vault.lock();
+        for session in self.sessions.values_mut() {
+            if matches!(
+                session.overlay,
+                ActiveOverlay::VaultManageSheet | ActiveOverlay::VaultCandidatePopover
+            ) {
+                session.overlay = ActiveOverlay::None;
+                session.overlay_error = None;
+            }
+        }
+        if let Some(win_id) = caller_window_id {
+            self.set_window_notice(win_id, StatusTone::Success, "Vault を施錠しました".into());
+        }
+        self.sync_all_windows_effects()
+    }
+
+    pub fn select_autofill_candidate(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.overlay = ActiveOverlay::None;
+            session.overlay_error = None;
+        }
+        let Some((active_tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        };
+        vec![
+            PlatformEffect::SyncWindowUi { window_id },
+            PlatformEffect::RequestLiveUrlForAutofill {
+                window_id,
+                tab_id: active_tab_id,
+                cipher_id: cipher_id.to_owned(),
+            },
+        ]
+    }
+
+    pub fn verify_autofill_against_live_url(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+        live_webview_url: &str,
+        unix_timestamp_secs: Option<u64>,
+    ) -> Result<AutofillPayload, AutofillError> {
+        match prepare_autofill_for_webview(
+            &self.vault,
+            cipher_id,
+            live_webview_url,
+            unix_timestamp_secs,
+        ) {
+            Ok(payload) => Ok(payload),
+            Err(err) => {
+                self.set_window_notice(
+                    window_id,
+                    StatusTone::Danger,
+                    format!("自動入力を拒否しました: {err}"),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn record_autofill_report(
+        &mut self,
+        window_id: WindowId,
+        report: &AutofillExecutionReport,
+    ) -> Vec<PlatformEffect> {
+        let tone = if report.rejection_reason.is_some() || (!report.applied && !report.copied_totp)
+        {
+            StatusTone::Danger
+        } else {
+            StatusTone::Success
+        };
+        let badge = format_autofill_status_badge(report);
+        self.set_window_notice(window_id, tone, badge);
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn set_window_notice(&mut self, window_id: WindowId, tone: StatusTone, message: String) {
+        let session = self.sessions.entry(window_id).or_default();
+        session.status_notice = Some(StatusNotice { tone, message });
+    }
+
+    pub fn clear_window_notice(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn dispatch_shortcut(
+        &mut self,
+        window_id: WindowId,
+        cmd: ShortcutCommand,
+    ) -> Vec<PlatformEffect> {
+        match cmd {
+            ShortcutCommand::NewTab => self.open_new_tab(window_id, None),
+            ShortcutCommand::CloseTab => self.close_active_tab(window_id),
+            ShortcutCommand::CloseWindow => vec![PlatformEffect::CloseWindow { window_id }],
+            ShortcutCommand::FocusAddressBar => vec![PlatformEffect::FocusAddressBar { window_id }],
+            ShortcutCommand::ReloadTab => {
+                let Some((tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+                    return Vec::new();
+                };
+                vec![PlatformEffect::WebViewReload { window_id, tab_id }]
+            }
+            ShortcutCommand::StopLoading => {
+                let Some((tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+                    return Vec::new();
+                };
+                vec![PlatformEffect::WebViewStop { window_id, tab_id }]
+            }
+            ShortcutCommand::NavigateBack => self.navigate_back(window_id),
+            ShortcutCommand::NavigateForward => self.navigate_forward(window_id),
+            ShortcutCommand::SelectTabSlot(_) | ShortcutCommand::SelectLastTab => {
+                let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+                    return Vec::new();
+                };
+                let Some(target_tab_id) = self.persisted.registry.workspace(ws_id).and_then(|ws| {
+                    let idx = resolve_tab_index_for_shortcut(cmd, ws.virtual_tabs().len())?;
+                    ws.virtual_tabs().get(idx).map(|t| t.id)
+                }) else {
+                    return Vec::new();
+                };
+                self.select_tab(window_id, target_tab_id)
+            }
+            ShortcutCommand::OpenWorkspaceSheet => {
+                self.open_overlay(window_id, ActiveOverlay::WorkspaceSheet)
+            }
+            ShortcutCommand::VaultPrimaryAction => self.trigger_vault_primary_action(window_id),
+            ShortcutCommand::OpenVaultSheet => self.open_vault_manage_or_unlock_sheet(window_id),
+        }
+    }
+
+    fn matching_cipher_ids_for_window(&self, window_id: WindowId) -> Vec<String> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let Some(ws) = self.persisted.registry.workspace(ws_id) else {
+            return Vec::new();
+        };
+        let active_url = &ws.tabs().active_tab().url;
+        self.vault
+            .candidates_for_url(active_url, ws.preferred_vault_folder())
+            .map_or_default(|list| list.into_iter().map(|m| m.item.cipher_id.clone()).collect())
+    }
+
+    pub fn build_window_view_model(
+        &self,
+        window_id: WindowId,
+        content_width: f64,
+        content_height: f64,
+    ) -> Option<WindowViewModel> {
+        let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
+        let ws = self.persisted.registry.workspace(ws_id)?;
+        let session = self.sessions.get(&window_id).cloned().unwrap_or_default();
+
+        let active_tab = ws.tabs().active_tab();
+        let matched = self
+            .vault
+            .candidates_for_url(&active_tab.url, ws.preferred_vault_folder())
+            .unwrap_or_default();
+
+        let vault_ctrl =
+            resolve_vault_toolbar_control(self.vault.is_unlocked(), matched.len(), session.overlay);
+        let layout = ChromeLayout::compute(
+            content_width,
+            content_height,
+            ws.virtual_tabs().len(),
+            vault_ctrl.show_manage_quiet_button,
+        );
+
+        let vault_vm = self.build_vault_status_vm(
+            vault_ctrl.label,
+            vault_ctrl.tier,
+            session.vault_needs_two_factor,
+        );
+        let candidates = Self::build_candidate_view_models(&matched);
+        let tabs = Self::build_tab_view_models(ws, &layout);
+        let workspaces = self.build_workspace_item_view_models(ws_id);
+
+        let active_title = if !active_tab.title.trim().is_empty() {
+            active_tab.title.trim()
+        } else if active_tab.url == BLANK_TAB_URL {
+            "新規タブ"
+        } else {
+            active_tab.url.as_str()
+        };
+        let address_text = if active_tab.url == BLANK_TAB_URL {
+            String::new()
+        } else {
+            active_tab.url.clone()
+        };
+        let pending_delete_workspace_name = session
+            .pending_delete_workspace_id
+            .and_then(|id| self.persisted.registry.workspace(id))
+            .map(|w| w.name().to_owned());
+
+        Some(WindowViewModel {
+            window_id: window_id.0,
+            workspace_id: ws.id().to_string(),
+            workspace_name: ws.name().to_owned(),
+            window_title: format!("{} — {}", ws.name(), active_title),
+            theme_mode: Self::theme_mode_name(self.persisted.theme_mode).into(),
+            palette: SerializedPalette::from_variant(self.resolved_theme()),
+            toolbar_rect: layout.toolbar_rect.into(),
+            tab_strip_rect: layout.tab_strip_rect.into(),
+            webview_rect: layout.webview_rect.into(),
+            back_rect: layout.back_button.into(),
+            forward_rect: layout.forward_button.into(),
+            reload_stop_rect: layout.reload_stop_button.into(),
+            workspace_rect: layout.workspace_button.into(),
+            address_rect: layout.address_bar.into(),
+            vault_rect: layout.vault_button.into(),
+            vault_manage_rect: layout.vault_manage_button.map(Into::into),
+            theme_rect: layout.theme_button.into(),
+            new_tab_rect: layout.new_tab_button.into(),
+            navigation: NavStateViewModel {
+                can_go_back: active_tab.can_go_back,
+                can_go_forward: active_tab.can_go_forward,
+                reload_shows_stop: ReloadStopSlot::from_loading(active_tab.is_loading)
+                    == ReloadStopSlot::Stop,
+            },
+            address_text,
+            vault: vault_vm,
+            active_overlay: Self::overlay_name(session.overlay).into(),
+            pending_delete_workspace_id: session
+                .pending_delete_workspace_id
+                .map(|id| id.to_string()),
+            pending_delete_workspace_name,
+            overlay_error: session.overlay_error,
+            status_notice: session.status_notice,
+            tabs,
+            workspaces,
+            candidates,
+        })
+    }
+
+    const fn theme_mode_name(mode: ThemeMode) -> &'static str {
+        match mode {
+            ThemeMode::Sumi => "sumi",
+            ThemeMode::Yuki => "yuki",
+            ThemeMode::Auto => "auto",
+        }
+    }
+
+    const fn overlay_name(overlay: ActiveOverlay) -> &'static str {
+        match overlay {
+            ActiveOverlay::None => "none",
+            ActiveOverlay::WorkspaceSheet => "workspace_sheet",
+            ActiveOverlay::VaultUnlockSheet => "vault_unlock_sheet",
+            ActiveOverlay::VaultManageSheet => "vault_manage_sheet",
+            ActiveOverlay::VaultCandidatePopover => "vault_candidate_popover",
+        }
+    }
+
+    fn build_vault_status_vm(
+        &self,
+        label: String,
+        tier: ButtonTier,
+        needs_two_factor: bool,
+    ) -> VaultStatusViewModel {
+        let tier_str = match tier {
+            ButtonTier::Primary => "primary",
+            ButtonTier::Secondary => "secondary",
+            ButtonTier::Quiet => "quiet",
+            ButtonTier::Destructive => "destructive",
+        };
+        VaultStatusViewModel {
+            label,
+            tier: tier_str.into(),
+            is_unlocked: self.vault.is_unlocked(),
+            server_url: self
+                .vault
+                .unlocked_server_url()
+                .unwrap_or(&self.persisted.vaultwarden_server_url)
+                .to_owned(),
+            email: self
+                .vault
+                .unlocked_email()
+                .or(self.persisted.vaultwarden_email.as_deref())
+                .unwrap_or("")
+                .to_owned(),
+            item_count: self.vault.item_count(),
+            needs_two_factor,
+        }
+    }
+
+    fn build_candidate_view_models(
+        matched: &[MatchedVaultItem<'_>],
+    ) -> Vec<VaultCandidateViewModel> {
+        matched
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| VaultCandidateViewModel {
+                cipher_id: m.item.cipher_id.clone(),
+                name: m.item.name.clone(),
+                username_hint: m
+                    .item
+                    .username
+                    .as_ref()
+                    .map_or_default(|u| u.expose_secret().to_owned()),
+                folder_name: m.item.folder_name.clone(),
+                preferred_folder_matched: m.preferred_folder_matched,
+                has_totp: m.item.totp_seed.is_some(),
+                is_recommended_primary: idx == 0,
+            })
+            .collect()
+    }
+
+    fn build_tab_view_models(
+        ws: &crate::workspace::Workspace,
+        layout: &ChromeLayout,
+    ) -> Vec<TabViewModel> {
+        let active_id = ws.active_tab_id();
+        ws.virtual_tabs()
+            .iter()
+            .zip(layout.tab_rects.iter().copied())
+            .map(|(tab, rect)| {
+                let display_title = if !tab.title.trim().is_empty() {
+                    tab.title.trim().to_owned()
+                } else if tab.url == BLANK_TAB_URL {
+                    "新規タブ".to_owned()
+                } else {
+                    tab.url
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_owned()
+                };
+                TabViewModel {
+                    id: tab.id.to_string(),
+                    title: display_title,
+                    url: tab.url.clone(),
+                    is_active: tab.id == active_id,
+                    is_suspended: tab.residency == TabResidency::Suspended,
+                    is_loading: tab.is_loading,
+                    rect: rect.into(),
+                }
+            })
+            .collect()
+    }
+
+    fn build_workspace_item_view_models(
+        &self,
+        current_workspace_id: Uuid,
+    ) -> Vec<WorkspaceItemViewModel> {
+        self.persisted
+            .registry
+            .workspaces()
+            .iter()
+            .map(|w| {
+                let open_win = self.persisted.registry.window_for_workspace(w.id());
+                WorkspaceItemViewModel {
+                    id: w.id().to_string(),
+                    name: w.name().to_owned(),
+                    preferred_folder: w.preferred_vault_folder().map(str::to_owned),
+                    tab_count: w.virtual_tabs().len(),
+                    is_current_window: w.id() == current_workspace_id,
+                    is_open_elsewhere: open_win.is_some() && w.id() != current_workspace_id,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinates_workspace_windows_cancel_default_deletion_and_datastore_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_file, SystemAppearance::Dark);
+
+        let boot = ctrl.bootstrap_initial_window();
+        assert!(
+            matches!(
+                boot.first(),
+                Some(PlatformEffect::CreateWindow {
+                    window_id: WindowId(1),
+                    ..
+                })
+            ),
+            "bootstrap spawns WindowId(1)"
+        );
+        let ws_default = ctrl.persisted().registry.workspaces()[0].id();
+
+        let focus_fx = ctrl.open_or_focus_workspace(ws_default);
+        assert_eq!(
+            focus_fx[0],
+            PlatformEffect::FocusWindow {
+                window_id: WindowId(1)
+            },
+            "existing Workspace window is focused"
+        );
+
+        let create_fx = ctrl.create_and_open_workspace(WindowId(1), "Work", Some("Work".into()));
+        assert!(
+            create_fx.iter().any(|e| matches!(
+                e,
+                PlatformEffect::CreateWindow {
+                    window_id: WindowId(2),
+                    ..
+                }
+            )),
+            "creating new Workspace spawns a second window"
+        );
+        let ws_work = ctrl.persisted().registry.workspaces()[1].id();
+
+        let req_del = ctrl.request_delete_workspace(WindowId(1), ws_work);
+        assert!(
+            !req_del
+                .iter()
+                .any(|e| matches!(e, PlatformEffect::RemoveWebsiteDataStore { .. })),
+            "requesting delete must wait for explicit confirmation"
+        );
+        let vm = ctrl
+            .build_window_view_model(WindowId(1), 1280.0, 800.0)
+            .unwrap();
+        assert_eq!(
+            vm.pending_delete_workspace_id.as_deref(),
+            Some(ws_work.to_string().as_str()),
+            "view model exposes pending delete confirmation"
+        );
+
+        ctrl.cancel_delete_workspace(WindowId(1));
+        assert_eq!(
+            ctrl.persisted().registry.workspaces().len(),
+            2,
+            "cancel keeps Workspace intact"
+        );
+
+        ctrl.request_delete_workspace(WindowId(1), ws_work);
+        let confirm_fx = ctrl.confirm_delete_workspace(WindowId(1), ws_work);
+        assert!(
+            confirm_fx.contains(&PlatformEffect::RemoveWebsiteDataStore {
+                workspace_id: ws_work
+            }),
+            "confirmed delete emits RemoveWebsiteDataStore for deleted UUID"
+        );
+        assert!(
+            confirm_fx.contains(&PlatformEffect::CloseWindow {
+                window_id: WindowId(2)
+            }),
+            "confirmed delete closes bound window"
+        );
+    }
+
+    #[test]
+    fn enforces_two_live_webview_evictions_and_restores_scroll_across_five_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted().registry.workspaces()[0].id();
+        let tab1 = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .unwrap()
+            .active_tab_id();
+
+        ctrl.submit_address_bar(win, "https://one.example.com/article");
+        ctrl.on_webview_scroll_updated(win, tab1, ScrollPosition::new(0.0, 640.0));
+
+        for idx in 2..=5 {
+            let fx = ctrl.open_new_tab(win, Some(&format!("https://tab{idx}.example.com/")));
+            let live_count = ctrl
+                .persisted()
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .tabs()
+                .live_webview_count();
+            assert!(live_count <= 2, "live WebView count never exceeds 2");
+            if idx >= 3 {
+                assert!(
+                    fx.iter().any(|e| matches!(
+                        e,
+                        PlatformEffect::DestroyWebViews { tab_ids, .. } if !tab_ids.is_empty()
+                    )),
+                    "opening tab {idx} emits DestroyWebViews for evicted LRU tab"
+                );
+            }
+        }
+
+        let restore_fx = ctrl.select_tab(win, tab1);
+        assert!(
+            restore_fx.contains(&PlatformEffect::SpawnOrRestoreWebView {
+                window_id: win,
+                workspace_id: ws_id,
+                plan: RestorePlan {
+                    tab_id: tab1,
+                    url: "https://one.example.com/article".into(),
+                    scroll: ScrollPosition::new(0.0, 640.0),
+                },
+            }),
+            "reselecting evicted tab1 restores URL and saved scroll position (0, 640)"
+        );
+    }
+}

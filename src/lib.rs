@@ -1,9 +1,14 @@
 //! Shared browser core for Starstream across macOS, Windows, and Linux headless MCP.
 
+pub mod autofill;
+pub mod controller;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod storage;
 pub mod tabs;
 pub mod theme;
 pub mod totp;
+pub mod ui_state;
 pub mod url_input;
 pub mod vaultwarden;
 pub mod workspace;

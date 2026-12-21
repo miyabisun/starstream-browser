@@ -1,0 +1,834 @@
+//! Platform-independent UI chrome layout, 4-tier button hierarchy, shortcuts, CLI, and `.app` Info.plist.
+
+use std::path::{Path, PathBuf};
+
+use crate::theme::{
+    MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TAB_STRIP_HEIGHT_PX,
+    TOOLBAR_HEIGHT_PX,
+};
+
+/// 4-tier action button hierarchy defined in `DESIGN.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonTier {
+    Primary,
+    Secondary,
+    Quiet,
+    Destructive,
+}
+
+/// Single-slot reload / stop toggle derived from active tab loading state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadStopSlot {
+    Reload,
+    Stop,
+}
+
+impl ReloadStopSlot {
+    pub const fn from_loading(is_loading: bool) -> Self {
+        if is_loading { Self::Stop } else { Self::Reload }
+    }
+}
+
+/// Active modal sheet or floating popover currently displayed above the browser chrome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveOverlay {
+    #[default]
+    None,
+    WorkspaceSheet,
+    VaultUnlockSheet,
+    VaultManageSheet,
+    VaultCandidatePopover,
+}
+
+/// Resolved Vaultwarden main toolbar control state and button tier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultToolbarControl {
+    pub label: String,
+    pub tier: ButtonTier,
+    pub show_manage_quiet_button: bool,
+}
+
+/// Axis-aligned rectangle in top-left logical window coordinates (`isFlipped = true`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectF {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl RectF {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// Deterministic layout of the 44px toolbar, 36px tab strip, and remaining `WebView` viewport.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChromeLayout {
+    pub toolbar_rect: RectF,
+    pub tab_strip_rect: RectF,
+    pub webview_rect: RectF,
+    pub back_button: RectF,
+    pub forward_button: RectF,
+    pub reload_stop_button: RectF,
+    pub workspace_button: RectF,
+    pub address_bar: RectF,
+    pub vault_button: RectF,
+    pub vault_manage_button: Option<RectF>,
+    pub theme_button: RectF,
+    pub tab_rects: Vec<RectF>,
+    pub new_tab_button: RectF,
+}
+
+/// Bitmask of normalized keyboard modifier flags (`CMD` = Command on macOS).
+#[must_use]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyModifiers(u8);
+
+impl KeyModifiers {
+    pub const NONE: Self = Self(0);
+    pub const CMD: Self = Self(1 << 0);
+    pub const SHIFT: Self = Self(1 << 1);
+    pub const ALT: Self = Self(1 << 2);
+    pub const CTRL: Self = Self(1 << 3);
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0x0f)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+}
+
+/// High-level browser command resolved from keyboard shortcuts or menu items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutCommand {
+    NewTab,
+    CloseTab,
+    CloseWindow,
+    FocusAddressBar,
+    ReloadTab,
+    StopLoading,
+    NavigateBack,
+    NavigateForward,
+    SelectTabSlot(usize),
+    SelectLastTab,
+    OpenWorkspaceSheet,
+    VaultPrimaryAction,
+    OpenVaultSheet,
+}
+
+/// Parsed command-line action for `starstream-browser`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliAction {
+    Version,
+    Help,
+    PrintInfoPlist,
+    SmokeVerify {
+        out_dir: PathBuf,
+        state_path: Option<PathBuf>,
+    },
+    RunApp {
+        state_path: PathBuf,
+    },
+}
+
+/// Resolves the Vaultwarden toolbar action label and button tier.
+///
+/// Whenever any sheet or popover is open (`overlay != ActiveOverlay::None`), the toolbar button
+/// drops from `Primary` to `Secondary` so at most one `Primary` button exists across the window.
+pub fn resolve_vault_toolbar_control(
+    is_unlocked: bool,
+    candidate_count: usize,
+    overlay: ActiveOverlay,
+) -> VaultToolbarControl {
+    let allow_primary = overlay == ActiveOverlay::None;
+
+    if !is_unlocked {
+        return VaultToolbarControl {
+            label: "Vault 解錠".to_owned(),
+            tier: if allow_primary {
+                ButtonTier::Primary
+            } else {
+                ButtonTier::Secondary
+            },
+            show_manage_quiet_button: false,
+        };
+    }
+
+    if candidate_count == 0 {
+        return VaultToolbarControl {
+            label: "Vault".to_owned(),
+            tier: ButtonTier::Secondary,
+            show_manage_quiet_button: false,
+        };
+    }
+
+    let label = if candidate_count == 1 {
+        "自動入力".to_owned()
+    } else {
+        format!("自動入力 ({candidate_count})")
+    };
+
+    VaultToolbarControl {
+        label,
+        tier: if allow_primary {
+            ButtonTier::Primary
+        } else {
+            ButtonTier::Secondary
+        },
+        show_manage_quiet_button: true,
+    }
+}
+
+impl ChromeLayout {
+    pub fn compute(
+        window_width: f64,
+        window_height: f64,
+        tab_count: usize,
+        show_vault_manage_button: bool,
+    ) -> Self {
+        let w = window_width.max(MIN_WINDOW_WIDTH);
+        let h = window_height.max(MIN_WINDOW_HEIGHT);
+        let toolbar_h = f64::from(TOOLBAR_HEIGHT_PX);
+        let strip_h = f64::from(TAB_STRIP_HEIGHT_PX);
+        let chrome_h = f64::from(MAX_CHROME_HEIGHT_PX);
+
+        let toolbar_rect = RectF::new(0.0, 0.0, w, toolbar_h);
+        let tab_strip_rect = RectF::new(0.0, toolbar_h, w, strip_h);
+        let webview_rect = RectF::new(0.0, chrome_h, w, (h - chrome_h).max(0.0));
+
+        let pad_x = 8.0;
+        let nav_size = 30.0;
+        let nav_gap = 4.0;
+        let group_gap = 8.0;
+        let ctrl_y = (toolbar_h - nav_size) * 0.5;
+
+        let back_button = RectF::new(pad_x, ctrl_y, nav_size, nav_size);
+        let forward_button = RectF::new(back_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
+        let reload_stop_button =
+            RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
+
+        let ws_width = if w >= 1040.0 { 132.0 } else { 108.0 };
+        let workspace_button = RectF::new(
+            reload_stop_button.right() + group_gap,
+            ctrl_y,
+            ws_width,
+            nav_size,
+        );
+
+        let theme_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
+        let (vault_manage_button, right_anchor_x) = if show_vault_manage_button {
+            let mgr = RectF::new(
+                theme_button.x - nav_gap - nav_size,
+                ctrl_y,
+                nav_size,
+                nav_size,
+            );
+            (Some(mgr), mgr.x)
+        } else {
+            (None, theme_button.x)
+        };
+
+        let vault_width = if w >= 1040.0 { 126.0 } else { 116.0 };
+        let vault_button = RectF::new(
+            right_anchor_x - group_gap - vault_width,
+            ctrl_y,
+            vault_width,
+            nav_size,
+        );
+
+        let addr_x = workspace_button.right() + group_gap;
+        let addr_w = (vault_button.x - group_gap - addr_x).max(160.0);
+        let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
+
+        let (tab_rects, new_tab_button) = Self::compute_tab_strip(w, toolbar_h, strip_h, tab_count);
+
+        Self {
+            toolbar_rect,
+            tab_strip_rect,
+            webview_rect,
+            back_button,
+            forward_button,
+            reload_stop_button,
+            workspace_button,
+            address_bar,
+            vault_button,
+            vault_manage_button,
+            theme_button,
+            tab_rects,
+            new_tab_button,
+        }
+    }
+
+    fn compute_tab_strip(
+        window_width: f64,
+        toolbar_h: f64,
+        strip_h: f64,
+        tab_count: usize,
+    ) -> (Vec<RectF>, RectF) {
+        let pad_x = 8.0;
+        let tab_h = 28.0;
+        let tab_y = toolbar_h + (strip_h - tab_h) * 0.5;
+        let plus_size = 28.0;
+        let tab_gap = 4.0;
+
+        let mut tab_rects = Vec::with_capacity(tab_count);
+        if tab_count == 0 {
+            return (tab_rects, RectF::new(pad_x, tab_y, plus_size, plus_size));
+        }
+
+        let count_f = u32::try_from(tab_count).map_or(f64::from(u32::MAX), f64::from);
+        let available_for_tabs =
+            (window_width - pad_x * 2.0 - plus_size - tab_gap * count_f).max(count_f * 48.0);
+        let each_tab_w = (available_for_tabs / count_f).clamp(48.0, 200.0);
+
+        let mut cursor_x = pad_x;
+        for _ in 0..tab_count {
+            let rect = RectF::new(cursor_x, tab_y, each_tab_w, tab_h);
+            cursor_x = rect.right() + tab_gap;
+            tab_rects.push(rect);
+        }
+        let plus_x = cursor_x.min(window_width - pad_x - plus_size);
+        (tab_rects, RectF::new(plus_x, tab_y, plus_size, plus_size))
+    }
+}
+
+pub fn resolve_shortcut(key: &str, mods: KeyModifiers) -> Option<ShortcutCommand> {
+    if !mods.contains(KeyModifiers::CMD) || mods.contains(KeyModifiers::CTRL) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    let has_shift = mods.contains(KeyModifiers::SHIFT);
+    let has_alt = mods.contains(KeyModifiers::ALT);
+
+    if has_shift && !has_alt {
+        return match lower.as_str() {
+            "n" => Some(ShortcutCommand::OpenWorkspaceSheet),
+            "l" => Some(ShortcutCommand::VaultPrimaryAction),
+            "w" => Some(ShortcutCommand::CloseWindow),
+            _ => None,
+        };
+    }
+
+    if has_alt && !has_shift {
+        return match lower.as_str() {
+            "l" => Some(ShortcutCommand::OpenVaultSheet),
+            _ => None,
+        };
+    }
+
+    if has_shift || has_alt {
+        return None;
+    }
+
+    match lower.as_str() {
+        "t" => Some(ShortcutCommand::NewTab),
+        "w" => Some(ShortcutCommand::CloseTab),
+        "l" => Some(ShortcutCommand::FocusAddressBar),
+        "r" => Some(ShortcutCommand::ReloadTab),
+        "." => Some(ShortcutCommand::StopLoading),
+        "[" => Some(ShortcutCommand::NavigateBack),
+        "]" => Some(ShortcutCommand::NavigateForward),
+        "1" => Some(ShortcutCommand::SelectTabSlot(0)),
+        "2" => Some(ShortcutCommand::SelectTabSlot(1)),
+        "3" => Some(ShortcutCommand::SelectTabSlot(2)),
+        "4" => Some(ShortcutCommand::SelectTabSlot(3)),
+        "5" => Some(ShortcutCommand::SelectTabSlot(4)),
+        "6" => Some(ShortcutCommand::SelectTabSlot(5)),
+        "7" => Some(ShortcutCommand::SelectTabSlot(6)),
+        "8" => Some(ShortcutCommand::SelectTabSlot(7)),
+        "9" => Some(ShortcutCommand::SelectLastTab),
+        _ => None,
+    }
+}
+
+pub const fn resolve_tab_index_for_shortcut(
+    cmd: ShortcutCommand,
+    tab_count: usize,
+) -> Option<usize> {
+    if tab_count == 0 {
+        return None;
+    }
+    match cmd {
+        ShortcutCommand::SelectTabSlot(idx) if idx < tab_count => Some(idx),
+        ShortcutCommand::SelectLastTab => Some(tab_count - 1),
+        _ => None,
+    }
+}
+
+pub fn default_state_path_from_env(
+    target_os: &str,
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    match target_os {
+        "macos" => {
+            let base = home.unwrap_or_else(|| Path::new("."));
+            base.join("Library")
+                .join("Application Support")
+                .join("starstream-browser")
+                .join("state.json")
+        }
+        "windows" => {
+            if let Some(roaming) = appdata {
+                roaming.join("starstream-browser").join("state.json")
+            } else {
+                let base = home.unwrap_or_else(|| Path::new("."));
+                base.join("AppData")
+                    .join("Roaming")
+                    .join("starstream-browser")
+                    .join("state.json")
+            }
+        }
+        _ => {
+            let base = home.unwrap_or_else(|| Path::new("."));
+            base.join(".local")
+                .join("share")
+                .join("starstream-browser")
+                .join("state.json")
+        }
+    }
+}
+
+pub fn default_state_path() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    default_state_path_from_env(std::env::consts::OS, home.as_deref(), appdata.as_deref())
+}
+
+pub fn cli_usage_text() -> &'static str {
+    "Usage: starstream-browser [OPTIONS]\n\n\
+     Options:\n  \
+       --state <PATH>         Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
+       --smoke-verify <DIR>   Run automated macOS UI & isolation verification into <DIR>\n  \
+       --print-info-plist     Print macOS Starstream.app Info.plist XML to stdout\n  \
+       -V, --version          Print version and exit\n  \
+       -h, --help             Print this help message and exit"
+}
+
+pub fn parse_cli_args<I, S>(
+    args: I,
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let _program = iter.next();
+
+    let mut explicit_state: Option<PathBuf> = None;
+    let mut smoke_out_dir: Option<PathBuf> = None;
+
+    while let Some(raw_arg) = iter.next() {
+        let arg = raw_arg.as_ref();
+        match arg {
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--print-info-plist" => return Ok(CliAction::PrintInfoPlist),
+            "--state" => {
+                let Some(val) = iter.next() else {
+                    return Err("--state requires a file path argument".into());
+                };
+                let trimmed = val.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--state path cannot be empty".into());
+                }
+                explicit_state = Some(PathBuf::from(trimmed));
+            }
+            "--smoke-verify" => {
+                let Some(val) = iter.next() else {
+                    return Err("--smoke-verify requires an output directory argument".into());
+                };
+                let trimmed = val.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--smoke-verify directory cannot be empty".into());
+                }
+                smoke_out_dir = Some(PathBuf::from(trimmed));
+            }
+            // macOS LaunchServices may pass `-psn_<id>` when launching a `.app` bundle.
+            other if other.starts_with("-psn_") => {}
+            other => {
+                return Err(format!("unrecognized option: {other}"));
+            }
+        }
+    }
+
+    if let Some(out_dir) = smoke_out_dir {
+        return Ok(CliAction::SmokeVerify {
+            out_dir,
+            state_path: explicit_state,
+        });
+    }
+
+    let state_path = explicit_state
+        .or_else(|| env_state_path.filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or(default_state_path);
+    Ok(CliAction::RunApp { state_path })
+}
+
+fn escape_plist_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn macos_info_plist_xml(version: &str) -> String {
+    let clean_ver = escape_plist_xml(version.trim());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ja</string>
+    <key>CFBundleDisplayName</key>
+    <string>Starstream</string>
+    <key>CFBundleExecutable</key>
+    <string>starstream-browser</string>
+    <key>CFBundleIdentifier</key>
+    <string>jp.sis.starstream-browser</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Starstream</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{clean_ver}</string>
+    <key>CFBundleVersion</key>
+    <string>{clean_ver}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+
+    #[test]
+    fn enforces_single_primary_and_max_two_bordered_buttons_in_toolbar() {
+        let locked = resolve_vault_toolbar_control(false, 0, ActiveOverlay::None);
+        assert_eq!(
+            locked.tier,
+            ButtonTier::Primary,
+            "locked vault button is Primary"
+        );
+        assert_eq!(locked.label, "Vault 解錠", "locked vault label");
+        assert!(
+            !locked.show_manage_quiet_button,
+            "locked state does not need separate manage button"
+        );
+
+        let unlocked_zero = resolve_vault_toolbar_control(true, 0, ActiveOverlay::None);
+        assert_eq!(
+            unlocked_zero.tier,
+            ButtonTier::Secondary,
+            "unlocked with 0 matches downgrades to Secondary"
+        );
+        assert_eq!(unlocked_zero.label, "Vault", "unlocked zero-match label");
+
+        let unlocked_one = resolve_vault_toolbar_control(true, 1, ActiveOverlay::None);
+        assert_eq!(unlocked_one.tier, ButtonTier::Primary, "1 match is Primary");
+        assert_eq!(unlocked_one.label, "自動入力", "1 match concise label");
+        assert!(
+            unlocked_one.show_manage_quiet_button,
+            "separate Quiet manage/lock icon shown alongside autofill"
+        );
+
+        let unlocked_multi = resolve_vault_toolbar_control(true, 2, ActiveOverlay::None);
+        assert_eq!(
+            unlocked_multi.tier,
+            ButtonTier::Primary,
+            "multiple matches is Primary"
+        );
+        assert_eq!(
+            unlocked_multi.label, "自動入力 (2)",
+            "candidate count displayed in label"
+        );
+
+        for overlay in [
+            ActiveOverlay::WorkspaceSheet,
+            ActiveOverlay::VaultUnlockSheet,
+            ActiveOverlay::VaultManageSheet,
+            ActiveOverlay::VaultCandidatePopover,
+        ] {
+            let bg_locked = resolve_vault_toolbar_control(false, 0, overlay);
+            assert_eq!(
+                bg_locked.tier,
+                ButtonTier::Secondary,
+                "toolbar drops Primary while {overlay:?} is open"
+            );
+            let bg_matched = resolve_vault_toolbar_control(true, 3, overlay);
+            assert_eq!(
+                bg_matched.tier,
+                ButtonTier::Secondary,
+                "toolbar drops autofill Primary while {overlay:?} is open"
+            );
+        }
+    }
+
+    #[test]
+    fn computes_chrome_layout_within_80px_budget_without_overlap_at_default_and_min_sizes() {
+        for (w, h, tabs, manage) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 5, true),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 1, false),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 8, true),
+        ] {
+            let layout = ChromeLayout::compute(w, h, tabs, manage);
+            assert_eq!(
+                layout.toolbar_rect,
+                RectF::new(0.0, 0.0, w, f64::from(TOOLBAR_HEIGHT_PX)),
+                "toolbar is exact 44px top row"
+            );
+            assert_eq!(
+                layout.tab_strip_rect,
+                RectF::new(
+                    0.0,
+                    f64::from(TOOLBAR_HEIGHT_PX),
+                    w,
+                    f64::from(TAB_STRIP_HEIGHT_PX)
+                ),
+                "tab strip is exact 36px second row"
+            );
+            assert_eq!(
+                layout.webview_rect,
+                RectF::new(
+                    0.0,
+                    f64::from(MAX_CHROME_HEIGHT_PX),
+                    w,
+                    h - f64::from(MAX_CHROME_HEIGHT_PX)
+                ),
+                "WebView occupies full remaining area below 80px chrome"
+            );
+
+            assert!(
+                layout.back_button.right() <= layout.forward_button.x
+                    && layout.forward_button.right() <= layout.reload_stop_button.x
+                    && layout.reload_stop_button.right() < layout.workspace_button.x
+                    && layout.workspace_button.right() < layout.address_bar.x,
+                "left toolbar controls ordered cleanly without overlap"
+            );
+            assert!(
+                layout.address_bar.width >= 300.0,
+                "address bar retains >= 300px width even at {w}x{h} (got {})",
+                layout.address_bar.width
+            );
+            assert!(
+                layout.address_bar.right() < layout.vault_button.x,
+                "address bar before vault button"
+            );
+            if let Some(mgr_rect) = layout.vault_manage_button {
+                assert!(
+                    layout.vault_button.right() < mgr_rect.x
+                        && mgr_rect.right() < layout.theme_button.x,
+                    "vault -> manage -> theme ordered cleanly"
+                );
+            } else {
+                assert!(
+                    layout.vault_button.right() < layout.theme_button.x,
+                    "vault -> theme ordered cleanly"
+                );
+            }
+            assert!(
+                layout.theme_button.right() <= w - 8.0 + 0.01,
+                "theme button stays inside right margin"
+            );
+
+            assert_eq!(
+                layout.tab_rects.len(),
+                tabs,
+                "computed rect per virtual tab"
+            );
+            for pair in layout.tab_rects.windows(2) {
+                assert!(
+                    pair[0].right() <= pair[1].x,
+                    "adjacent virtual tabs must not overlap"
+                );
+            }
+            if let Some(last_tab) = layout.tab_rects.last() {
+                assert!(
+                    last_tab.right() <= layout.new_tab_button.x,
+                    "last tab before + button"
+                );
+            }
+            assert!(
+                layout.new_tab_button.right() <= w - 8.0 + 0.01,
+                "new tab + button never overflows tab strip width at {w}px"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_macos_keyboard_shortcuts_and_tab_indices() {
+        let cmd = KeyModifiers::CMD;
+        let cmd_shift = KeyModifiers::CMD.union(KeyModifiers::SHIFT);
+        let cmd_alt = KeyModifiers::CMD.union(KeyModifiers::ALT);
+
+        let expected = [
+            ("t", cmd, ShortcutCommand::NewTab),
+            ("w", cmd, ShortcutCommand::CloseTab),
+            ("W", cmd_shift, ShortcutCommand::CloseWindow),
+            ("l", cmd, ShortcutCommand::FocusAddressBar),
+            ("r", cmd, ShortcutCommand::ReloadTab),
+            (".", cmd, ShortcutCommand::StopLoading),
+            ("[", cmd, ShortcutCommand::NavigateBack),
+            ("]", cmd, ShortcutCommand::NavigateForward),
+            ("N", cmd_shift, ShortcutCommand::OpenWorkspaceSheet),
+            ("L", cmd_shift, ShortcutCommand::VaultPrimaryAction),
+            ("l", cmd_alt, ShortcutCommand::OpenVaultSheet),
+            ("1", cmd, ShortcutCommand::SelectTabSlot(0)),
+            ("8", cmd, ShortcutCommand::SelectTabSlot(7)),
+            ("9", cmd, ShortcutCommand::SelectLastTab),
+        ];
+        for (key, mods, exp) in expected {
+            assert_eq!(
+                resolve_shortcut(key, mods),
+                Some(exp),
+                "shortcut mismatch for key={key} mods={mods:?}"
+            );
+        }
+        assert_eq!(
+            resolve_shortcut("t", KeyModifiers::NONE),
+            None,
+            "unmodified key must not trigger shortcut"
+        );
+
+        assert_eq!(
+            resolve_tab_index_for_shortcut(ShortcutCommand::SelectTabSlot(2), 5),
+            Some(2),
+            "Cmd+3 selects index 2 when 5 tabs open"
+        );
+        assert_eq!(
+            resolve_tab_index_for_shortcut(ShortcutCommand::SelectTabSlot(7), 5),
+            None,
+            "Cmd+8 is out-of-range no-op when only 5 tabs open"
+        );
+        assert_eq!(
+            resolve_tab_index_for_shortcut(ShortcutCommand::SelectLastTab, 5),
+            Some(4),
+            "Cmd+9 selects last tab (index 4)"
+        );
+    }
+
+    #[test]
+    fn parses_cli_flags_state_paths_and_generates_macos_14_info_plist() {
+        let mac_path = default_state_path_from_env("macos", Some(Path::new("/Users/alice")), None);
+        assert_eq!(
+            mac_path,
+            PathBuf::from("/Users/alice/Library/Application Support/starstream-browser/state.json"),
+            "macOS default state path uses Application Support"
+        );
+
+        let linux_path = default_state_path_from_env("linux", Some(Path::new("/home/alice")), None);
+        assert_eq!(
+            linux_path,
+            PathBuf::from("/home/alice/.local/share/starstream-browser/state.json"),
+            "Linux default state path uses .local/share"
+        );
+
+        assert_eq!(
+            parse_cli_args(["starstream-browser", "--version"], None, mac_path.clone()).unwrap(),
+            CliAction::Version,
+            "--version parsed"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "--print-info-plist"],
+                None,
+                mac_path.clone()
+            )
+            .unwrap(),
+            CliAction::PrintInfoPlist,
+            "--print-info-plist parsed"
+        );
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "--smoke-verify",
+                    "/tmp/out",
+                    "--state",
+                    "/tmp/custom.json"
+                ],
+                None,
+                mac_path.clone()
+            )
+            .unwrap(),
+            CliAction::SmokeVerify {
+                out_dir: PathBuf::from("/tmp/out"),
+                state_path: Some(PathBuf::from("/tmp/custom.json")),
+            },
+            "--smoke-verify with --state parsed"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "-psn_0_12345"],
+                None,
+                mac_path.clone()
+            )
+            .unwrap(),
+            CliAction::RunApp {
+                state_path: mac_path.clone()
+            },
+            "macOS LaunchServices -psn_ argument ignored cleanly"
+        );
+        assert!(
+            parse_cli_args(["starstream-browser", "--unknown-flag"], None, mac_path).is_err(),
+            "unknown CLI flag must return Err"
+        );
+
+        let plist = macos_info_plist_xml("0.1.0");
+        assert!(
+            plist.contains("<key>CFBundleExecutable</key>")
+                && plist.contains("<string>starstream-browser</string>")
+                && plist.contains("<key>LSMinimumSystemVersion</key>")
+                && plist.contains("<string>14.0</string>")
+                && plist.contains("<string>0.1.0</string>"),
+            "generated Info.plist must target macOS 14.0+ and match package version: {plist}"
+        );
+    }
+}

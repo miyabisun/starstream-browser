@@ -1,0 +1,758 @@
+//! macOS `AppKit` + `WKWebView` native shell and FFI bridge (`MACOSX_DEPLOYMENT_TARGET=14.0`).
+
+pub mod smoke;
+
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString, c_char},
+    path::PathBuf,
+};
+
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    autofill::{autofill_function_body, parse_autofill_report_json},
+    controller::{AppController, PlatformEffect, WebViewStateUpdate},
+    tabs::{ScrollPosition, TabId},
+    theme::{SystemAppearance, ThemeMode},
+    ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
+    url_input::sanitize_navigable_url,
+    vaultwarden::SecretString,
+    workspace::{WindowId, WindowRect},
+};
+
+// SAFETY: These C symbols are compiled into `libstarstream_macos_bridge.a` from `src/macos/bridge.m`
+// by `build.rs` on `target_os = "macos"`, and all calls occur on the main AppKit thread.
+unsafe extern "C" {
+    pub(crate) fn ss_macos_app_init() -> bool;
+    pub(crate) fn ss_macos_app_run();
+    pub(crate) fn ss_macos_pump_runloop_ms(ms: u32);
+    pub(crate) fn ss_macos_system_is_dark() -> bool;
+
+    pub(crate) fn ss_macos_window_create(
+        win_id: u64,
+        workspace_uuid: *const c_char,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    );
+    pub(crate) fn ss_macos_window_focus(win_id: u64);
+    pub(crate) fn ss_macos_window_close(win_id: u64);
+    pub(crate) fn ss_macos_window_set_content_size(win_id: u64, w: f64, h: f64);
+    pub(crate) fn ss_macos_window_get_content_size(win_id: u64, out_w: *mut f64, out_h: *mut f64);
+    pub(crate) fn ss_macos_window_focus_address_bar(win_id: u64);
+    pub(crate) fn ss_macos_window_sync_ui(win_id: u64, view_model_json: *const c_char);
+
+    pub(crate) fn ss_macos_webview_spawn_or_restore(
+        win_id: u64,
+        workspace_uuid: *const c_char,
+        tab_uuid: *const c_char,
+        url: *const c_char,
+        scroll_x: f64,
+        scroll_y: f64,
+    );
+    pub(crate) fn ss_macos_webview_show_active(win_id: u64, tab_uuid: *const c_char);
+    pub(crate) fn ss_macos_webview_destroy(win_id: u64, tab_uuid: *const c_char);
+    pub(crate) fn ss_macos_window_live_webview_count(win_id: u64) -> u32;
+    pub(crate) fn ss_macos_webview_navigate(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        url: *const c_char,
+    );
+    pub(crate) fn ss_macos_webview_go_back(win_id: u64, tab_uuid: *const c_char);
+    pub(crate) fn ss_macos_webview_go_forward(win_id: u64, tab_uuid: *const c_char);
+    pub(crate) fn ss_macos_webview_reload(win_id: u64, tab_uuid: *const c_char);
+    pub(crate) fn ss_macos_webview_stop(win_id: u64, tab_uuid: *const c_char);
+
+    pub(crate) fn ss_macos_remove_datastore_async(workspace_uuid: *const c_char);
+    pub(crate) fn ss_macos_remove_datastore_sync(workspace_uuid: *const c_char) -> bool;
+
+    pub(crate) fn ss_macos_webview_live_url_copy(
+        win_id: u64,
+        tab_uuid: *const c_char,
+    ) -> *mut c_char;
+    pub(crate) fn ss_macos_free_cstring(ptr: *mut c_char);
+
+    pub(crate) fn ss_macos_copy_concealed_totp(
+        totp_utf8: *const c_char,
+        custom_pasteboard_name: *const c_char,
+    );
+    pub(crate) fn ss_macos_read_pasteboard_string(
+        custom_pasteboard_name: *const c_char,
+    ) -> *mut c_char;
+    pub(crate) fn ss_macos_release_custom_pasteboard(custom_pasteboard_name: *const c_char);
+
+    pub(crate) fn ss_macos_webview_autofill_async(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        js_body: *const c_char,
+        expected_origin: *const c_char,
+        username_or_null: *const c_char,
+        password_or_null: *const c_char,
+        totp_or_null: *const c_char,
+        totp_remaining_secs: u32,
+        copied_totp: bool,
+    );
+
+    pub(crate) fn ss_macos_window_active_webview_is_loading(win_id: u64) -> bool;
+    pub(crate) fn ss_macos_webview_eval_js_sync(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        js_expr: *const c_char,
+    ) -> *mut c_char;
+    pub(crate) fn ss_macos_capture_window_png(win_id: u64, output_png_path: *const c_char) -> bool;
+}
+
+struct MacosRuntime {
+    controller: AppController,
+    custom_pasteboard: Option<CString>,
+    sync_datastore_removal: bool,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<MacosRuntime>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn install_runtime(
+    controller: AppController,
+    custom_pasteboard: Option<CString>,
+    sync_datastore_removal: bool,
+) {
+    RUNTIME.with(|cell| {
+        *cell.borrow_mut() = Some(MacosRuntime {
+            controller,
+            custom_pasteboard,
+            sync_datastore_removal,
+        });
+    });
+}
+
+pub(crate) fn clear_runtime() {
+    RUNTIME.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn with_controller<R>(f: impl FnOnce(&AppController) -> R) -> Option<R> {
+    RUNTIME.with(|cell| cell.borrow().as_ref().map(|rt| f(&rt.controller)))
+}
+
+pub(crate) fn with_controller_mut<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> {
+    RUNTIME.with(|cell| cell.borrow_mut().as_mut().map(|rt| f(&mut rt.controller)))
+}
+
+fn runtime_options() -> (Option<CString>, bool) {
+    RUNTIME.with(|cell| {
+        cell.borrow().as_ref().map_or((None, false), |rt| {
+            (rt.custom_pasteboard.clone(), rt.sync_datastore_removal)
+        })
+    })
+}
+
+fn to_cstring_lossy(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap_or_default())
+}
+
+fn to_zeroizing_cbytes(s: &str) -> Zeroizing<Vec<u8>> {
+    let mut buf = Vec::with_capacity(s.len() + 1);
+    for &b in s.as_bytes() {
+        if b != 0 {
+            buf.push(b);
+        }
+    }
+    buf.push(0);
+    Zeroizing::new(buf)
+}
+
+fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null pointers passed from `bridge.m` point to valid NUL-terminated UTF-8 strings
+    // whose lifetime spans the synchronous callback call.
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+pub(crate) fn take_owned_cstring(ptr: *mut c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` was allocated with `strdup` in `bridge.m` and ownership transferred to Rust.
+    let text = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: Freeing `strdup`-allocated buffer exactly once via `free` in `bridge.m`.
+    unsafe {
+        ss_macos_free_cstring(ptr);
+    }
+    Some(text)
+}
+
+pub fn run_native_app(state_path: PathBuf) -> Result<(), String> {
+    // SAFETY: Main thread initialization of `NSApplication` and menus before entering the run loop.
+    let initialized = unsafe { ss_macos_app_init() };
+    if !initialized {
+        return Err("failed to initialize macOS NSApplication (WindowServer unavailable)".into());
+    }
+
+    // SAFETY: `NSApp` is initialized above on the main thread.
+    let sys_app = if unsafe { ss_macos_system_is_dark() } {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
+    };
+
+    let controller = AppController::load_from_disk(state_path, sys_app);
+    install_runtime(controller, None, false);
+
+    let boot_effects =
+        with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
+    execute_effects(boot_effects);
+
+    // SAFETY: Runs the main thread Cocoa event loop until the user quits.
+    unsafe {
+        ss_macos_app_run();
+    }
+
+    let _ = with_controller_mut(|ctrl| ctrl.lock_vault(None));
+    clear_runtime();
+    Ok(())
+}
+
+pub(crate) fn execute_effects(effects: Vec<PlatformEffect>) {
+    for effect in effects {
+        execute_single_effect(effect);
+    }
+}
+
+fn execute_single_effect(effect: PlatformEffect) {
+    match effect {
+        PlatformEffect::CreateWindow {
+            window_id,
+            workspace_id,
+            rect,
+            initial_tab,
+        } => execute_create_window(window_id, workspace_id, rect, initial_tab),
+        PlatformEffect::FocusWindow { window_id } => {
+            // SAFETY: Main thread AppKit window activation.
+            unsafe { ss_macos_window_focus(window_id.0) };
+        }
+        PlatformEffect::CloseWindow { window_id } => {
+            // SAFETY: Main thread AppKit window teardown.
+            unsafe { ss_macos_window_close(window_id.0) };
+        }
+        PlatformEffect::FocusAddressBar { window_id } => {
+            // SAFETY: Main thread first-responder focus on URL input field.
+            unsafe { ss_macos_window_focus_address_bar(window_id.0) };
+        }
+        PlatformEffect::RemoveWebsiteDataStore { workspace_id } => {
+            execute_remove_datastore(workspace_id);
+        }
+        PlatformEffect::RequestLiveUrlForAutofill {
+            window_id,
+            tab_id,
+            cipher_id,
+        } => {
+            perform_live_verified_autofill(window_id, tab_id, &cipher_id);
+        }
+        PlatformEffect::SyncWindowUi { window_id } => sync_window_ui_now(window_id),
+        other => execute_webview_effect(other),
+    }
+}
+
+fn execute_create_window(
+    window_id: WindowId,
+    workspace_id: Uuid,
+    rect: WindowRect,
+    initial_tab: Option<crate::tabs::RestorePlan>,
+) {
+    let ws_c = to_cstring_lossy(&workspace_id.to_string());
+    // SAFETY: Main thread call creating an `SSBrowserWindowController` for `window_id`.
+    unsafe {
+        ss_macos_window_create(
+            window_id.0,
+            ws_c.as_ptr(),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        );
+    }
+    if let Some(plan) = initial_tab {
+        let tab_c = to_cstring_lossy(&plan.tab_id.to_string());
+        let url_c = to_cstring_lossy(&plan.url);
+        // SAFETY: `window_id` was created immediately above on the main thread.
+        unsafe {
+            ss_macos_webview_spawn_or_restore(
+                window_id.0,
+                ws_c.as_ptr(),
+                tab_c.as_ptr(),
+                url_c.as_ptr(),
+                plan.scroll.x,
+                plan.scroll.y,
+            );
+            ss_macos_webview_show_active(window_id.0, tab_c.as_ptr());
+        }
+    }
+    sync_window_ui_now(window_id);
+}
+
+fn execute_remove_datastore(workspace_id: Uuid) {
+    let ws_c = to_cstring_lossy(&workspace_id.to_string());
+    let (_, sync_remove) = runtime_options();
+    if sync_remove {
+        // SAFETY: Main thread synchronous `WKWebsiteDataStore` removal during smoke test.
+        let _ = unsafe { ss_macos_remove_datastore_sync(ws_c.as_ptr()) };
+    } else {
+        // SAFETY: Main thread asynchronous `WKWebsiteDataStore` removal.
+        unsafe { ss_macos_remove_datastore_async(ws_c.as_ptr()) };
+    }
+}
+
+fn execute_webview_effect(effect: PlatformEffect) {
+    match effect {
+        PlatformEffect::SpawnOrRestoreWebView {
+            window_id,
+            workspace_id,
+            plan,
+        } => {
+            let ws_c = to_cstring_lossy(&workspace_id.to_string());
+            let tab_c = to_cstring_lossy(&plan.tab_id.to_string());
+            let url_c = to_cstring_lossy(&plan.url);
+            // SAFETY: Main thread `WKWebView` instantiation bound to `workspace_id` datastore.
+            unsafe {
+                ss_macos_webview_spawn_or_restore(
+                    window_id.0,
+                    ws_c.as_ptr(),
+                    tab_c.as_ptr(),
+                    url_c.as_ptr(),
+                    plan.scroll.x,
+                    plan.scroll.y,
+                );
+            }
+        }
+        PlatformEffect::ShowActiveWebView { window_id, tab_id } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main thread `WKWebView` visibility toggle.
+            unsafe { ss_macos_webview_show_active(window_id.0, tab_c.as_ptr()) };
+        }
+        PlatformEffect::DestroyWebViews { window_id, tab_ids } => {
+            for tid in tab_ids {
+                let tab_c = to_cstring_lossy(&tid.to_string());
+                // SAFETY: Main thread teardown of evicted `WKWebView` to enforce `<= 2` live limit.
+                unsafe { ss_macos_webview_destroy(window_id.0, tab_c.as_ptr()) };
+            }
+        }
+        PlatformEffect::WebViewNavigate {
+            window_id,
+            tab_id,
+            url,
+        } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            let url_c = to_cstring_lossy(&url);
+            // SAFETY: Main thread `WKWebView` navigation request.
+            unsafe { ss_macos_webview_navigate(window_id.0, tab_c.as_ptr(), url_c.as_ptr()) };
+        }
+        PlatformEffect::WebViewGoBack { window_id, tab_id } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main thread `WKWebView` history back navigation.
+            unsafe { ss_macos_webview_go_back(window_id.0, tab_c.as_ptr()) };
+        }
+        PlatformEffect::WebViewGoForward { window_id, tab_id } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main thread `WKWebView` history forward navigation.
+            unsafe { ss_macos_webview_go_forward(window_id.0, tab_c.as_ptr()) };
+        }
+        PlatformEffect::WebViewReload { window_id, tab_id } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main thread `WKWebView` reload.
+            unsafe { ss_macos_webview_reload(window_id.0, tab_c.as_ptr()) };
+        }
+        PlatformEffect::WebViewStop { window_id, tab_id } => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main thread `WKWebView` stopLoading.
+            unsafe { ss_macos_webview_stop(window_id.0, tab_c.as_ptr()) };
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn sync_window_ui_now(window_id: WindowId) {
+    let mut w = 1280.0_f64;
+    let mut h = 800.0_f64;
+    // SAFETY: Passing valid stack pointers to read window content dimensions on main thread.
+    unsafe {
+        ss_macos_window_get_content_size(window_id.0, &raw mut w, &raw mut h);
+    }
+    let json = with_controller(|ctrl| {
+        ctrl.build_window_view_model(window_id, w, h)
+            .and_then(|vm| serde_json::to_string(&vm).ok())
+    })
+    .flatten();
+
+    if let Some(json_str) = json {
+        let c_json = to_cstring_lossy(&json_str);
+        // SAFETY: Valid NUL-terminated JSON string passed synchronously to `bridge.m`.
+        unsafe {
+            ss_macos_window_sync_ui(window_id.0, c_json.as_ptr());
+        }
+    }
+}
+
+pub(crate) fn perform_live_verified_autofill(
+    window_id: WindowId,
+    tab_id: TabId,
+    cipher_id: &str,
+) -> bool {
+    let tab_c = to_cstring_lossy(&tab_id.to_string());
+    // SAFETY: Reads `[WKWebView.URL absoluteString]` directly from the live main-thread `WKWebView`.
+    let live_url =
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(window_id.0, tab_c.as_ptr()) })
+            .unwrap_or_default();
+
+    let verified = with_controller_mut(|ctrl| {
+        ctrl.verify_autofill_against_live_url(window_id, cipher_id, &live_url, None)
+    });
+
+    let Some(Ok(payload)) = verified else {
+        sync_window_ui_now(window_id);
+        return false;
+    };
+
+    let (custom_pb, _) = runtime_options();
+    let pb_ptr = custom_pb.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+
+    let mut copied_totp = false;
+    let mut totp_rem = 0_u32;
+    let totp_c = payload.totp.as_ref().map(|t| {
+        copied_totp = true;
+        totp_rem = t.remaining_seconds;
+        to_zeroizing_cbytes(&t.code)
+    });
+    if let Some(code_c) = &totp_c {
+        // SAFETY: Copies generated NUL-terminated TOTP code to `NSPasteboard` with concealed markers.
+        unsafe {
+            ss_macos_copy_concealed_totp(code_c.as_ptr().cast::<c_char>(), pb_ptr);
+        }
+    }
+
+    let js_c = to_cstring_lossy(autofill_function_body());
+    let origin_c = to_cstring_lossy(&payload.expected_origin.to_string());
+    let user_c = payload
+        .username
+        .as_ref()
+        .map(SecretString::expose_secret)
+        .map(to_zeroizing_cbytes);
+    let pw_c = payload
+        .password
+        .as_ref()
+        .map(SecretString::expose_secret)
+        .map(to_zeroizing_cbytes);
+
+    // SAFETY: All NUL-terminated byte buffers remain alive for the synchronous `callAsyncJavaScript`
+    // invocation, which copies them into Objective-C `NSString` arguments for the main frame.
+    unsafe {
+        ss_macos_webview_autofill_async(
+            window_id.0,
+            tab_c.as_ptr(),
+            js_c.as_ptr(),
+            origin_c.as_ptr(),
+            user_c
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+            pw_c.as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+            totp_c
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+            totp_rem,
+            copied_totp,
+        );
+    }
+    true
+}
+
+fn parse_uuid_cstr(ptr: *const c_char) -> Option<Uuid> {
+    cstr_to_str(ptr).and_then(|s| Uuid::parse_str(s).ok())
+}
+
+// --- FFI Callbacks invoked from `src/macos/bridge.m` ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_window_closed(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.handle_window_closed(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_window_resized(win_id: u64, x: f64, y: f64, w: f64, h: f64) {
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.handle_window_resized(WindowId(win_id), WindowRect::new(x, y, w, h))
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_system_appearance_changed(is_dark: bool) {
+    let app = if is_dark {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.update_system_appearance(app)).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
+    let wid = WindowId(win_id);
+    let effects = with_controller_mut(|ctrl| match action_code {
+        1 => ctrl.navigate_back(wid),
+        2 => ctrl.navigate_forward(wid),
+        3 => ctrl.toggle_reload_or_stop(wid),
+        4 => ctrl.open_overlay(wid, ActiveOverlay::WorkspaceSheet),
+        5 => ctrl.trigger_vault_primary_action(wid),
+        6 => ctrl.open_vault_manage_or_unlock_sheet(wid),
+        7 => ctrl.cycle_theme_mode(),
+        8 => ctrl.open_new_tab(wid, None),
+        9 => ctrl.clear_window_notice(wid),
+        _ => Vec::new(),
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_address_submitted(win_id: u64, raw_text: *const c_char) {
+    let Some(text) = cstr_to_str(raw_text) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.submit_address_bar(WindowId(win_id), text))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_selected(win_id: u64, tab_uuid: *const c_char) {
+    let Some(uuid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.select_tab(WindowId(win_id), TabId(uuid)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_closed(win_id: u64, tab_uuid: *const c_char) {
+    let Some(uuid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.close_tab(WindowId(win_id), TabId(uuid)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_shortcut_key(win_id: u64, key_utf8: *const c_char, modifiers: u8) {
+    let Some(key) = cstr_to_str(key_utf8) else {
+        return;
+    };
+    let Some(cmd) = resolve_shortcut(key, KeyModifiers::from_bits(modifiers)) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.dispatch_shortcut(WindowId(win_id), cmd))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_menu_theme(theme_code: u32) {
+    let mode = match theme_code {
+        1 => ThemeMode::Yuki,
+        2 => ThemeMode::Auto,
+        _ => ThemeMode::Sumi,
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.set_theme_mode(mode)).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_menu_lock_vault() {
+    let effects = with_controller_mut(|ctrl| ctrl.lock_vault(None)).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_overlay_dismiss(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.dismiss_overlay(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_workspace_create(
+    win_id: u64,
+    name_utf8: *const c_char,
+    folder_utf8: *const c_char,
+) {
+    let name = cstr_to_str(name_utf8).unwrap_or("");
+    let folder = cstr_to_str(folder_utf8)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let effects =
+        with_controller_mut(|ctrl| ctrl.create_and_open_workspace(WindowId(win_id), name, folder))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_workspace_select(win_id: u64, workspace_uuid: *const c_char) {
+    let Some(ws_id) = parse_uuid_cstr(workspace_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.select_workspace_from_sheet(WindowId(win_id), ws_id))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_workspace_request_delete(win_id: u64, workspace_uuid: *const c_char) {
+    let Some(ws_id) = parse_uuid_cstr(workspace_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.request_delete_workspace(WindowId(win_id), ws_id))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_workspace_cancel_delete(win_id: u64) {
+    let effects = with_controller_mut(|ctrl| ctrl.cancel_delete_workspace(WindowId(win_id)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_workspace_confirm_delete(win_id: u64, workspace_uuid: *const c_char) {
+    let Some(ws_id) = parse_uuid_cstr(workspace_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.confirm_delete_workspace(WindowId(win_id), ws_id))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_unlock_submit(
+    win_id: u64,
+    server_url: *const c_char,
+    email: *const c_char,
+    master_password: *const c_char,
+    two_factor_code: *const c_char,
+) {
+    let srv = cstr_to_str(server_url).unwrap_or("");
+    let em = cstr_to_str(email).unwrap_or("");
+    let pw = Zeroizing::new(cstr_to_str(master_password).unwrap_or("").to_owned());
+    let tfa = cstr_to_str(two_factor_code).filter(|s| !s.trim().is_empty());
+
+    let effects =
+        with_controller_mut(|ctrl| ctrl.submit_vault_unlock(WindowId(win_id), srv, em, pw, tfa))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_lock_clicked(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.lock_vault(Some(WindowId(win_id)))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_candidate_selected(win_id: u64, cipher_id: *const c_char) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.select_autofill_candidate(WindowId(win_id), cid))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_is_navigable_url_allowed(url_utf8: *const c_char) -> bool {
+    cstr_to_str(url_utf8).is_some_and(|u| sanitize_navigable_url(u).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_open_new_tab_url(win_id: u64, url_utf8: *const c_char) {
+    let Some(url) = cstr_to_str(url_utf8) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.open_new_tab(WindowId(win_id), Some(url)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_webview_state(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    url_or_null: *const c_char,
+    title_or_null: *const c_char,
+    is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let update = WebViewStateUpdate {
+        url: cstr_to_str(url_or_null),
+        title: cstr_to_str(title_or_null),
+        is_loading,
+        can_go_back,
+        can_go_forward,
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.on_webview_state_changed(WindowId(win_id), TabId(tid), update)
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_webview_scroll(win_id: u64, tab_uuid: *const c_char, x: f64, y: f64) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    with_controller_mut(|ctrl| {
+        ctrl.on_webview_scroll_updated(WindowId(win_id), TabId(tid), ScrollPosition::new(x, y));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_autofill_finished(
+    win_id: u64,
+    report_json: *const c_char,
+    copied_totp: bool,
+    totp_remaining_secs: u32,
+) {
+    let raw = cstr_to_str(report_json).unwrap_or("{}");
+    let rem = (totp_remaining_secs > 0).then_some(totp_remaining_secs);
+    let Ok(report) = parse_autofill_report_json(raw, copied_totp, rem) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.record_autofill_report(WindowId(win_id), &report))
+            .unwrap_or_default();
+    execute_effects(effects);
+}

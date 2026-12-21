@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      APP_ARCHIVE: Starstream-universal-apple-darwin.app.zip
+      BIN_ASSET: starstream-browser-universal-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify release tag
+        if: github.event_name == 'push'
+        run: |
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::タグ $GITHUB_REF_NAME と Cargo.toml のバージョン $version が一致しません"
+            exit 1
+          fi
+      - name: Install Rust
+        run: |
+          toolchain=$(awk -F '"' '/^channel = / {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check and test
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Build and sign universal binary and Starstream.app
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          rm -rf dist
+          mkdir -p dist/Starstream.app/Contents/MacOS
+          lipo -create \
+            target/aarch64-apple-darwin/release/starstream-browser \
+            target/x86_64-apple-darwin/release/starstream-browser \
+            -output "dist/$BIN_ASSET"
+          chmod 755 "dist/$BIN_ASSET"
+          cp "dist/$BIN_ASSET" dist/Starstream.app/Contents/MacOS/starstream-browser
+          "./dist/$BIN_ASSET" --print-info-plist > dist/Starstream.app/Contents/Info.plist
+          plutil -lint dist/Starstream.app/Contents/Info.plist
+          codesign --force --sign - "dist/$BIN_ASSET"
+          codesign --verify --verbose "dist/$BIN_ASSET"
+          codesign --force --deep --sign - dist/Starstream.app
+          codesign --verify --deep --strict --verbose=2 dist/Starstream.app
+          lipo -info "dist/$BIN_ASSET" dist/Starstream.app/Contents/MacOS/starstream-browser
+          "./dist/$BIN_ASSET" --version
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent Starstream.app "$APP_ARCHIVE"
+          shasum -a 256 "$APP_ARCHIVE" > "$APP_ARCHIVE.sha256"
+          shasum -a 256 "$BIN_ASSET" > "$BIN_ASSET.sha256"
+      - name: Upload workflow_dispatch artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: starstream-browser-universal-apple-darwin
+          path: |
+            dist/${{ env.APP_ARCHIVE }}
+            dist/${{ env.APP_ARCHIVE }}.sha256
+            dist/${{ env.BIN_ASSET }}
+            dist/${{ env.BIN_ASSET }}.sha256
+          retention-days: 7
+      - name: Publish GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/$APP_ARCHIVE" \
+            "dist/$APP_ARCHIVE.sha256" \
+            "dist/$BIN_ASSET" \
+            "dist/$BIN_ASSET.sha256" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

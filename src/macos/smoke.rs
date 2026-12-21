@@ -1,0 +1,1189 @@
+//! Automated macOS real-window (`NSWindow` + `WKWebView`) UI, isolation, LRU, and autofill harness.
+
+use std::{
+    ffi::CString,
+    fmt::Write as _,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::Serialize;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    controller::AppController,
+    macos::{
+        clear_runtime, execute_effects, install_runtime, perform_live_verified_autofill,
+        ss_macos_app_init, ss_macos_capture_window_png, ss_macos_pump_runloop_ms,
+        ss_macos_read_pasteboard_string, ss_macos_release_custom_pasteboard,
+        ss_macos_remove_datastore_sync, ss_macos_webview_eval_js_sync,
+        ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_focus,
+        ss_macos_window_live_webview_count, ss_macos_window_set_content_size, sync_window_ui_now,
+        take_owned_cstring, with_controller, with_controller_mut,
+    },
+    tabs::TabId,
+    theme::{
+        DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
+        MIN_WINDOW_WIDTH, SystemAppearance, ThemeMode,
+    },
+    ui_state::ActiveOverlay,
+    vaultwarden::{
+        KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
+        SyncUri, derive_master_key, derive_master_password_hash, encrypt_type2, stretch_master_key,
+    },
+    workspace::WindowId,
+};
+
+const SMOKE_PASTEBOARD_NAME: &str = "jp.sis.starstream-browser.smoke-verify";
+
+#[derive(Debug, Serialize)]
+pub struct TabLruStepMetric {
+    pub step_label: String,
+    pub virtual_tab_count: usize,
+    pub rust_live_webview_count: usize,
+    pub native_live_webview_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IsolationMetrics {
+    pub workspace_a_cookie: String,
+    pub workspace_b_cookie_before_set: String,
+    pub workspace_b_cookie_after_set: String,
+    pub workspace_a_cookie_recheck: String,
+    pub deleted_workspace_datastore_removed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TabRestoreMetrics {
+    pub restored_url: String,
+    pub target_scroll_y: f64,
+    pub restored_scroll_y: f64,
+    pub scroll_restored_accurately: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ControlledAutofillMetrics {
+    pub preferred_folder_ranked_first: bool,
+    pub single_candidate_autofill_applied: bool,
+    pub clipboard_totp_matched: bool,
+    pub totp_digits: usize,
+    pub input_events_count: u64,
+    pub change_events_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SecurityGuardMetrics {
+    pub controlled_credentials_matched: bool,
+    pub cross_origin_dom_untouched: bool,
+    pub vault_locked_cleanly: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SmokeMetrics {
+    pub chrome_height_px: u32,
+    pub default_window_chrome_ratio: f64,
+    pub min_window_chrome_ratio: f64,
+    pub cookie_isolated: bool,
+    pub live_webview_count: u32,
+    pub max_live_webviews_observed: u32,
+    pub autofill_applied: bool,
+    pub origin_mismatch_blocked: bool,
+    pub vault_unlocked_item_count: usize,
+    pub isolation: IsolationMetrics,
+    pub tab_lru_steps: Vec<TabLruStepMetric>,
+    pub tab_restore: TabRestoreMetrics,
+    pub autofill: ControlledAutofillMetrics,
+    pub security: SecurityGuardMetrics,
+    pub screenshots: Vec<String>,
+}
+
+struct LoopbackServerHandle {
+    base_url: String,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl Drop for LoopbackServerHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(addr) = self.base_url.strip_prefix("http://") {
+            let _ = std::net::TcpStream::connect(addr);
+        }
+    }
+}
+
+struct SmokeEnv {
+    out_dir: PathBuf,
+    origin_a: String,
+    origin_b: String,
+    vault_url: String,
+    vault_email: String,
+    vault_pw: String,
+    pb_cstr: CString,
+    created_workspaces: Vec<Uuid>,
+    screenshots: Vec<String>,
+}
+
+const LOGIN_PAGE_CSS: &str = r"
+  :root { color-scheme: light dark; --bg: #131517; --card: #22262a; --side: #1a1d20; --border: #2d3238; --ctrl: #6d757f; --sunken: #0e1012; --fg: #eceff2; --muted: #97a0aa; --ok-bg: #152d20; --ok-fg: #4ac47c; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f6f7f8; --card: #ffffff; --side: #edeff2; --border: #dcdfe4; --ctrl: #818891; --sunken: #f0f2f4; --fg: #1c2024; --muted: #586069; --ok-bg: #e7f5ec; --ok-fg: #176d3b; }
+  }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--fg); padding: 28px 32px; }
+  .layout { display: flex; gap: 24px; align-items: flex-start; max-width: 920px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; width: 390px; }
+  .side { background: var(--side); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 300px; }
+  h1 { margin: 0 0 6px 0; font-size: 20px; font-weight: 600; }
+  p.sub { margin: 0 0 18px 0; font-size: 13px; color: var(--muted); }
+  label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin: 0 0 6px 0; }
+  input { box-sizing: border-box; width: 100%; padding: 9px 10px; margin: 0 0 14px 0; border-radius: 6px; border: 1px solid var(--ctrl); background: var(--sunken); color: var(--fg); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .state-row { font-size: 13px; margin: 8px 0; color: var(--fg); font-variant-numeric: tabular-nums; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 9999px; font-size: 12px; background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-fg); }
+";
+
+const LOGIN_PAGE_SCRIPT: &str = r#"
+  window.__controlled = { username: "", password: "", totp: "", inputEvents: 0, changeEvents: 0 };
+  function bindControlled(id, key) {
+    const el = document.getElementById(id);
+    el.addEventListener("input", function(e) {
+      window.__controlled[key] = e.target.value;
+      window.__controlled.inputEvents += 1;
+      renderState();
+    });
+    el.addEventListener("change", function(e) {
+      window.__controlled[key] = e.target.value;
+      window.__controlled.changeEvents += 1;
+      renderState();
+    });
+  }
+  function renderState() {
+    const s = window.__controlled;
+    document.getElementById("state-user").textContent = "User: " + (s.username || "(未入力)");
+    document.getElementById("state-pass").textContent = "Password: " + s.password.length + " 文字";
+    document.getElementById("state-totp").textContent = "TOTP: " + (s.totp || "(未入力)");
+    document.getElementById("state-events").textContent = "Events: input=" + s.inputEvents + " / change=" + s.changeEvents;
+    if (s.username && s.password && s.totp) {
+      document.getElementById("sync-status").textContent = "Controlled State 同期完了";
+    }
+  }
+  bindControlled("login-user", "username");
+  bindControlled("login-pass", "password");
+  bindControlled("login-totp", "totp");
+"#;
+
+fn login_page_html(portal_label: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>{portal_label}</title><style>{LOGIN_PAGE_CSS}</style></head>
+<body>
+  <div class="layout">
+    <form class="card" id="portal-form" onsubmit="return false;">
+      <h1>{portal_label}</h1>
+      <p class="sub">Workspace 分離セッション認証フォーム</p>
+      <label for="login-user">メールアドレス</label>
+      <input id="login-user" name="username" type="email" autocomplete="username" placeholder="name@work.example">
+      <label for="login-pass">パスワード</label>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="パスワード">
+      <label for="login-totp">ワンタイムコード (TOTP)</label>
+      <input id="login-totp" name="totp" type="text" autocomplete="one-time-code" placeholder="6 桁コード">
+    </form>
+    <div class="side">
+      <div id="sync-status" class="badge">Controlled Input 待機中</div>
+      <div class="state-row" id="state-user">User: (未入力)</div>
+      <div class="state-row" id="state-pass">Password: 0 文字</div>
+      <div class="state-row" id="state-totp">TOTP: (未入力)</div>
+      <div class="state-row" id="state-events">Events: input=0 / change=0</div>
+    </div>
+  </div>
+  <script>{LOGIN_PAGE_SCRIPT}</script>
+</body>
+</html>"#
+    )
+}
+
+fn article_page_html(index: usize) -> String {
+    let mut sections = String::new();
+    for sec in 1..=14 {
+        let top_px = (sec - 1) * 240;
+        let _ = write!(
+            sections,
+            r#"<section style="height:220px;margin-bottom:20px;padding:18px;border-radius:8px;background:#22262a;border:1px solid #2d3238;">
+                <h2 style="margin:0 0 8px 0;font-size:16px;">Document {index} — Section {sec} (offset {top_px}px)</h2>
+                <p style="margin:0;color:#97a0aa;font-size:14px;">Virtual Tab LRU とスクロール位置復元の実機検証セクションです。</p>
+               </section>"#
+        );
+    }
+    format!(
+        r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Spec Note #{index}</title></head>
+<body style="margin:0;padding:24px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;">
+  <h1 style="margin:0 0 16px 0;font-size:20px;">Starstream Spec Note #{index}</h1>
+  {sections}
+</body>
+</html>"#
+    )
+}
+
+fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHandle, String> {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock web failed: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&stop_flag);
+
+    thread::spawn(move || {
+        while !flag_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if flag_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let mut cookie_hdr = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("cookie")
+                {
+                    v.trim().clone_into(&mut cookie_hdr);
+                }
+            }
+
+            let (extra_headers, body) =
+                build_mock_web_response(raw_target, &cookie_hdr, server_title);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    Ok(LoopbackServerHandle {
+        base_url: format!("http://{addr}"),
+        stop_flag,
+    })
+}
+
+fn build_mock_web_response(
+    raw_target: &str,
+    cookie_hdr: &str,
+    server_title: &str,
+) -> (String, String) {
+    if let Some(val) = raw_target.strip_prefix("/cookie-set?value=") {
+        let hdr = format!("Set-Cookie: starstream_ws={val}; Path=/; SameSite=Lax\r\n");
+        let body = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Session Cookie</title></head>\
+             <body style=\"margin:0;padding:28px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;\">\
+             <div style=\"padding:20px;border-radius:12px;background:#22262a;border:1px solid #2d3238;max-width:460px;\">\
+             <h2 style=\"margin:0 0 8px 0;font-size:16px;\">Workspace Cookie 設定完了</h2>\
+             <code id=\"cookie-val\" style=\"color:#7aa5d8;\">{val}</code></div></body></html>"
+        );
+        (hdr, body)
+    } else if raw_target.starts_with("/cookie-read") {
+        let body = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Session Inspector</title></head>\
+             <body style=\"margin:0;padding:28px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;\">\
+             <div style=\"padding:20px;border-radius:12px;background:#22262a;border:1px solid #2d3238;max-width:460px;\">\
+             <h2 style=\"margin:0 0 8px 0;font-size:16px;\">Workspace 分離 Cookie 確認</h2>\
+             <code id=\"http-cookie\" style=\"color:#7aa5d8;\">{cookie_hdr}</code></div></body></html>"
+        );
+        (String::new(), body)
+    } else if let Some(num_str) = raw_target.strip_prefix("/article/") {
+        let idx = num_str.parse::<usize>().unwrap_or(1);
+        (String::new(), article_page_html(idx))
+    } else if raw_target.starts_with("/single-login") {
+        (String::new(), login_page_html("Single Account Console"))
+    } else {
+        (String::new(), login_page_html(server_title))
+    }
+}
+
+struct MockVaultResponses {
+    expected_email: String,
+    expected_hash: String,
+    prelogin_json: String,
+    token_json: String,
+    sync_json: String,
+}
+
+fn build_mock_vault_responses(
+    portal_origin: &str,
+    email: &str,
+    master_password: &str,
+) -> Result<MockVaultResponses, String> {
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let master_key =
+        derive_master_key(master_password, email, kdf).map_err(|e| format!("kdf: {e}"))?;
+    let expected_hash = (*derive_master_password_hash(&master_key, master_password)).clone();
+    let stretched = stretch_master_key(&master_key);
+
+    let user_key = SymmetricKey {
+        enc: [0x31; 32],
+        mac: Some([0x42; 32]),
+    };
+    let mut raw_key = Vec::with_capacity(64);
+    raw_key.extend_from_slice(&user_key.enc);
+    raw_key.extend_from_slice(user_key.mac.as_ref().ok_or("missing mac")?);
+    let enc_user_key =
+        encrypt_type2(&raw_key, &[0x01; 16], &stretched).map_err(|e| e.to_string())?;
+
+    let folders = vec![
+        SyncFolder {
+            id: "f-work".into(),
+            name: Some(encrypt_type2(b"Work", &[0x02; 16], &user_key).map_err(|e| e.to_string())?),
+        },
+        SyncFolder {
+            id: "f-personal".into(),
+            name: Some(
+                encrypt_type2(b"Personal", &[0x03; 16], &user_key).map_err(|e| e.to_string())?,
+            ),
+        },
+    ];
+
+    let login_uri = format!("{portal_origin}/login");
+    let single_uri = format!("{portal_origin}/single-login");
+    let ciphers = build_smoke_ciphers(&user_key, &login_uri, &single_uri)?;
+
+    let prelogin_json = serde_json::json!({ "kdf": 0, "kdfIterations": 2000 }).to_string();
+    let token_json = serde_json::json!({
+        "access_token": "smoke-vault-token",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "Key": enc_user_key,
+        "Kdf": 0,
+        "KdfIterations": 2000
+    })
+    .to_string();
+    let sync_json = serde_json::to_string(&SyncPayload {
+        profile: SyncProfile {
+            id: Some("u-smoke".into()),
+            email: email.to_owned(),
+            key: Some(enc_user_key),
+            private_key: None,
+            organizations: Vec::new(),
+            kdf: Some(0),
+            kdf_iterations: Some(2_000),
+            kdf_memory: None,
+            kdf_parallelism: None,
+        },
+        folders,
+        ciphers,
+    })
+    .map_err(|e| e.to_string())?;
+
+    Ok(MockVaultResponses {
+        expected_email: email.to_lowercase(),
+        expected_hash,
+        prelogin_json,
+        token_json,
+        sync_json,
+    })
+}
+
+fn spawn_smoke_vaultwarden_server(
+    portal_origin: &str,
+    email: &str,
+    master_password: &str,
+) -> Result<LoopbackServerHandle, String> {
+    let data = Arc::new(build_mock_vault_responses(
+        portal_origin,
+        email,
+        master_password,
+    )?);
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock vault failed: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&stop_flag);
+
+    thread::spawn(move || {
+        while !flag_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if flag_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            handle_single_vault_http_conn(&mut stream, &data);
+        }
+    });
+
+    Ok(LoopbackServerHandle {
+        base_url: format!("http://{addr}"),
+        stop_flag,
+    })
+}
+
+fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVaultResponses) {
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_owned();
+    let path = parts[1].to_owned();
+    let mut content_len = 0_usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0_u8; content_len];
+    if content_len > 0 {
+        let _ = reader.read_exact(&mut body);
+    }
+    let body_str = String::from_utf8_lossy(&body);
+
+    let (status, payload) = match (method.as_str(), path.as_str()) {
+        ("POST", "/identity/accounts/prelogin") => ("200 OK", data.prelogin_json.clone()),
+        ("POST", "/identity/connect/token") => {
+            let form: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(body_str.as_bytes())
+                    .into_owned()
+                    .collect();
+            if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
+                && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
+            {
+                ("200 OK", data.token_json.clone())
+            } else {
+                ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+            }
+        }
+        ("GET", "/api/sync") => ("200 OK", data.sync_json.clone()),
+        _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn build_smoke_ciphers(
+    user_key: &SymmetricKey,
+    login_uri: &str,
+    single_uri: &str,
+) -> Result<Vec<SyncCipher>, String> {
+    let enc = |plain: &[u8], iv_byte: u8| -> Result<String, String> {
+        encrypt_type2(plain, &[iv_byte; 16], user_key).map_err(|e| e.to_string())
+    };
+
+    Ok(vec![
+        SyncCipher {
+            id: "cipher-personal".into(),
+            cipher_type: 1,
+            folder_id: Some("f-personal".into()),
+            name: Some(enc(b"Portal Personal", 0x10)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc(b"miyabi@personal.example", 0x11)?),
+                password: Some(enc(b"Personal-Pass-88!", 0x12)?),
+                totp: Some(enc(
+                    b"otpauth://totp/Portal:personal?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+                    0x13,
+                )?),
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(login_uri.as_bytes(), 0x14)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+        SyncCipher {
+            id: "cipher-work".into(),
+            cipher_type: 1,
+            folder_id: Some("f-work".into()),
+            name: Some(enc(b"Portal Work Admin", 0x20)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc(b"miyabi-admin@work.example", 0x21)?),
+                password: Some(enc(b"Work-S3cret-2026!", 0x22)?),
+                totp: Some(enc(
+                    b"otpauth://totp/Portal:work?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30",
+                    0x23,
+                )?),
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(login_uri.as_bytes(), 0x24)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+        SyncCipher {
+            id: "cipher-single".into(),
+            cipher_type: 1,
+            folder_id: Some("f-work".into()),
+            name: Some(enc(b"Single Console Account", 0x30)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc(b"ops@work.example", 0x31)?),
+                password: Some(enc(b"Single-Ops-Pass-42!", 0x32)?),
+                totp: None,
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(single_uri.as_bytes(), 0x34)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+    ])
+}
+
+fn pump_ms(ms: u32) {
+    // SAFETY: Main thread RunLoop pump slice.
+    unsafe {
+        ss_macos_pump_runloop_ms(ms);
+    }
+}
+
+fn wait_until_loaded(win_id: WindowId, timeout_ms: u64) {
+    pump_ms(80);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(timeout_ms) {
+        // SAFETY: Main thread query of active `WKWebView.isLoading`.
+        let loading = unsafe { ss_macos_window_active_webview_is_loading(win_id.0) };
+        if !loading {
+            pump_ms(90);
+            return;
+        }
+        pump_ms(30);
+    }
+}
+
+fn eval_js(win_id: WindowId, tab_id: TabId, expr: &str) -> String {
+    let tab_c = CString::new(tab_id.to_string()).unwrap_or_default();
+    let expr_c = CString::new(expr).unwrap_or_default();
+    // SAFETY: Main thread synchronous JS evaluation on `tab_id` inside `win_id`.
+    take_owned_cstring(unsafe {
+        ss_macos_webview_eval_js_sync(win_id.0, tab_c.as_ptr(), expr_c.as_ptr())
+    })
+    .unwrap_or_default()
+}
+
+fn active_tab_of(win_id: WindowId) -> Result<TabId, String> {
+    with_controller(|ctrl| {
+        let ws_id = ctrl.persisted().registry.workspace_for_window(win_id)?;
+        ctrl.persisted()
+            .registry
+            .workspace(ws_id)
+            .map(crate::workspace::Workspace::active_tab_id)
+    })
+    .flatten()
+    .ok_or_else(|| format!("missing active tab for {win_id}"))
+}
+
+fn capture_png(win_id: WindowId, env: &mut SmokeEnv, filename: &str) -> Result<(), String> {
+    sync_window_ui_now(win_id);
+    pump_ms(80);
+    let full_path = env.out_dir.join(filename);
+    let c_path = CString::new(full_path.to_string_lossy().as_bytes())
+        .map_err(|e| format!("invalid screenshot path: {e}"))?;
+    // SAFETY: Main thread composite AppKit + WKWebView screenshot capture.
+    let ok = unsafe { ss_macos_capture_window_png(win_id.0, c_path.as_ptr()) };
+    if !ok || !full_path.is_file() {
+        return Err(format!(
+            "failed to capture screenshot {}",
+            full_path.display()
+        ));
+    }
+    env.screenshots.push(filename.to_owned());
+    Ok(())
+}
+
+struct TempSmokeDir(PathBuf);
+
+impl TempSmokeDir {
+    fn create() -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("starstream-smoke-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).map_err(|e| format!("create temp dir failed: {e}"))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempSmokeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("failed to create out_dir: {e}"))?;
+
+    // SAFETY: Initializes `NSApplication` and menus on the main thread.
+    if !unsafe { ss_macos_app_init() } {
+        return Err("failed to initialize NSApplication (WindowServer required)".into());
+    }
+
+    let temp_dir = TempSmokeDir::create()?;
+    let state_path = custom_state_path.unwrap_or_else(|| temp_dir.path().join("smoke-state.json"));
+
+    let web_a = spawn_mock_web_server("Starstream Cloud Portal")?;
+    let web_b = spawn_mock_web_server("Untrusted External Site")?;
+    let vault_email = "miyabi@work.example";
+    let vault_pw = "smoke-master-horse-2026";
+    let mock_vw = spawn_smoke_vaultwarden_server(&web_a.base_url, vault_email, vault_pw)?;
+
+    let pb_cstr = CString::new(SMOKE_PASTEBOARD_NAME).map_err(|e| e.to_string())?;
+    let mut ctrl = AppController::new_in_memory(state_path, SystemAppearance::Dark);
+    let work_ws_id = ctrl.persisted().registry.workspaces()[0].id();
+    ctrl.configure_workspace(work_ws_id, "Work", Some("Work".into()))
+        .map_err(|e| e.to_string())?;
+
+    install_runtime(ctrl, Some(pb_cstr.clone()), true);
+    let mut env = SmokeEnv {
+        out_dir: out_dir.to_path_buf(),
+        origin_a: web_a.base_url.clone(),
+        origin_b: web_b.base_url.clone(),
+        vault_url: mock_vw.base_url.clone(),
+        vault_email: vault_email.to_owned(),
+        vault_pw: vault_pw.to_owned(),
+        pb_cstr: pb_cstr.clone(),
+        created_workspaces: vec![work_ws_id],
+        screenshots: Vec::new(),
+    };
+
+    let result = execute_smoke_phases(&mut env);
+
+    let open_wins = with_controller(AppController::open_window_ids).unwrap_or_default();
+    for wid in open_wins {
+        // SAFETY: Main thread window close.
+        unsafe {
+            ss_macos_window_close(wid.0);
+        }
+    }
+    pump_ms(80);
+    for ws_id in &env.created_workspaces {
+        if let Ok(ws_c) = CString::new(ws_id.to_string()) {
+            // SAFETY: Removes test Workspace `WKWebsiteDataStore` so zero test data remains on host.
+            let _ = unsafe { ss_macos_remove_datastore_sync(ws_c.as_ptr()) };
+        }
+    }
+    // SAFETY: Releases dedicated smoke-test `NSPasteboard`.
+    unsafe {
+        ss_macos_release_custom_pasteboard(pb_cstr.as_ptr());
+    }
+    let _ = with_controller_mut(|c| c.lock_vault(None));
+    clear_runtime();
+
+    result
+}
+
+fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
+    let boot_fx = with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
+    execute_effects(boot_fx);
+    let win_work = WindowId(1);
+    // SAFETY: Set exact 1280x800 logical content dimensions.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+
+    let unlocked_count = phase_unlock_vault(win_work, env)?;
+    let (cookie_isolated, isolation) = phase_verify_workspace_isolation(win_work, env)?;
+    let (max_live, tab5_id, lru_steps, tab_restore) =
+        phase_verify_tab_lru_and_scroll(win_work, env)?;
+    phase_capture_theme_and_size_matrix(win_work, tab5_id, env)?;
+    let (autofill_applied, origin_blocked, autofill, security) =
+        phase_verify_autofill_and_origin_guard(win_work, env)?;
+
+    // SAFETY: Read final live WebView count on Work window.
+    let final_live = unsafe { ss_macos_window_live_webview_count(win_work.0) };
+
+    let metrics = SmokeMetrics {
+        chrome_height_px: MAX_CHROME_HEIGHT_PX,
+        default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
+        min_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / MIN_WINDOW_HEIGHT,
+        cookie_isolated,
+        live_webview_count: final_live,
+        max_live_webviews_observed: max_live,
+        autofill_applied,
+        origin_mismatch_blocked: origin_blocked,
+        vault_unlocked_item_count: unlocked_count,
+        isolation,
+        tab_lru_steps: lru_steps,
+        tab_restore,
+        autofill,
+        security,
+        screenshots: env.screenshots.clone(),
+    };
+
+    let metrics_json =
+        serde_json::to_vec_pretty(&metrics).map_err(|e| format!("metrics serialize: {e}"))?;
+    fs::write(env.out_dir.join("smoke-metrics.json"), metrics_json)
+        .map_err(|e| format!("write smoke-metrics.json failed: {e}"))?;
+    Ok(())
+}
+
+fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
+    let login_url = format!("{}/login", env.origin_a);
+    let fx =
+        with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default();
+    execute_effects(fx);
+    wait_until_loaded(win_work, 4_000);
+
+    let fx = with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultUnlockSheet))
+        .unwrap_or_default();
+    execute_effects(fx);
+    capture_png(win_work, env, "sumi-vault-unlock-sheet.png")?;
+
+    let fx = with_controller_mut(|c| {
+        c.submit_vault_unlock(
+            win_work,
+            &env.vault_url,
+            &env.vault_email,
+            Zeroizing::new(env.vault_pw.clone()),
+            None,
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(fx);
+
+    let unlocked_count = with_controller(|c| c.vault().item_count()).unwrap_or(0);
+    if unlocked_count != 3 {
+        return Err(format!(
+            "expected 3 unlocked vault items, got {unlocked_count}"
+        ));
+    }
+    let clear_fx = with_controller_mut(|c| c.clear_window_notice(win_work)).unwrap_or_default();
+    execute_effects(clear_fx);
+    Ok(unlocked_count)
+}
+
+fn phase_verify_workspace_isolation(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<(bool, IsolationMetrics), String> {
+    let fx = with_controller_mut(|c| {
+        c.create_and_open_workspace(win_work, "Personal", Some("Personal".into()))
+    })
+    .unwrap_or_default();
+    execute_effects(fx);
+    let win_personal = WindowId(2);
+    if let Some(pid) =
+        with_controller(|c| c.persisted().registry.workspace_for_window(win_personal)).flatten()
+    {
+        env.created_workspaces.push(pid);
+    }
+
+    let set_a = format!("{}/cookie-set?value=work-alpha", env.origin_a);
+    let read_url = format!("{}/cookie-read", env.origin_a);
+    let set_b = format!("{}/cookie-set?value=personal-beta", env.origin_a);
+
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &set_a)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let work_tab = active_tab_of(win_work)?;
+    let ws_a_cookie = eval_js(win_work, work_tab, "document.cookie");
+
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_personal, &read_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_personal, 4_000);
+    let personal_tab = active_tab_of(win_personal)?;
+    let ws_b_before = eval_js(win_personal, personal_tab, "document.cookie");
+
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_personal, &set_b)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_personal, 4_000);
+    let ws_b_after = eval_js(win_personal, personal_tab, "document.cookie");
+
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &read_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let ws_a_recheck = eval_js(win_work, work_tab, "document.cookie");
+
+    let cookie_isolated = ws_a_cookie.contains("starstream_ws=work-alpha")
+        && ws_b_before.trim().is_empty()
+        && ws_b_after.contains("starstream_ws=personal-beta")
+        && ws_a_recheck.contains("starstream_ws=work-alpha")
+        && !ws_a_recheck.contains("personal-beta");
+    if !cookie_isolated {
+        return Err(format!(
+            "Workspace cookie isolation failed: A={ws_a_cookie:?}, B_before={ws_b_before:?}, B_after={ws_b_after:?}, A_recheck={ws_a_recheck:?}"
+        ));
+    }
+
+    // Create & delete a disposable Workspace "Sandbox" to verify datastore removal.
+    execute_effects(
+        with_controller_mut(|c| c.create_and_open_workspace(win_work, "Sandbox", None))
+            .unwrap_or_default(),
+    );
+    let sandbox_id = with_controller(|c| {
+        c.persisted()
+            .registry
+            .workspaces()
+            .iter()
+            .find(|w| w.name() == "Sandbox")
+            .map(crate::workspace::Workspace::id)
+    })
+    .flatten()
+    .ok_or("missing Sandbox workspace")?;
+    env.created_workspaces.push(sandbox_id);
+    execute_effects(
+        with_controller_mut(|c| c.confirm_delete_workspace(win_work, sandbox_id))
+            .unwrap_or_default(),
+    );
+    let sandbox_c = CString::new(sandbox_id.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: Verifies `removeDataStoreForIdentifier:` succeeds on main thread.
+    let datastore_removed = unsafe { ss_macos_remove_datastore_sync(sandbox_c.as_ptr()) };
+
+    // Test `open_or_focus_workspace` focusing already-open Work window via `makeKeyAndOrderFront:`.
+    let work_ws_id = with_controller(|c| c.persisted().registry.workspace_for_window(win_work))
+        .flatten()
+        .ok_or("missing Work workspace UUID")?;
+    execute_effects(
+        with_controller_mut(|c| c.open_or_focus_workspace(work_ws_id)).unwrap_or_default(),
+    );
+    // SAFETY: Ensure Work window is key & front before Workspace sheet screenshot.
+    unsafe {
+        ss_macos_window_focus(win_work.0);
+    }
+
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::WorkspaceSheet))
+            .unwrap_or_default(),
+    );
+    capture_png(win_work, env, "sumi-workspace-sheet.png")?;
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
+
+    Ok((
+        cookie_isolated,
+        IsolationMetrics {
+            workspace_a_cookie: ws_a_cookie,
+            workspace_b_cookie_before_set: ws_b_before,
+            workspace_b_cookie_after_set: ws_b_after,
+            workspace_a_cookie_recheck: ws_a_recheck,
+            deleted_workspace_datastore_removed: datastore_removed,
+        },
+    ))
+}
+
+fn record_lru_step(
+    win_id: WindowId,
+    label: &str,
+    steps: &mut Vec<TabLruStepMetric>,
+    max_obs: &mut u32,
+) -> Result<(), String> {
+    let (v_count, r_live) = with_controller(|c| {
+        let ws_id = c.persisted().registry.workspace_for_window(win_id)?;
+        let ws = c.persisted().registry.workspace(ws_id)?;
+        Some((ws.virtual_tabs().len(), ws.tabs().live_webview_count()))
+    })
+    .flatten()
+    .ok_or("missing Work workspace for LRU metric")?;
+    // SAFETY: Reads live Objective-C `liveWebViews.count` on main thread.
+    let n_live = unsafe { ss_macos_window_live_webview_count(win_id.0) };
+    *max_obs = (*max_obs).max(n_live);
+    if r_live > 2 || n_live > 2 {
+        return Err(format!(
+            "live WebView budget exceeded at {label}: rust={r_live}, native={n_live}"
+        ));
+    }
+    steps.push(TabLruStepMetric {
+        step_label: label.to_owned(),
+        virtual_tab_count: v_count,
+        rust_live_webview_count: r_live,
+        native_live_webview_count: n_live,
+    });
+    Ok(())
+}
+
+fn phase_verify_tab_lru_and_scroll(
+    win_work: WindowId,
+    env: &SmokeEnv,
+) -> Result<(u32, TabId, Vec<TabLruStepMetric>, TabRestoreMetrics), String> {
+    let tab1_id = active_tab_of(win_work)?;
+    let tab1_url = format!("{}/article/1", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &tab1_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+
+    let target_scroll_y = 640.0_f64;
+    let _ = eval_js(
+        win_work,
+        tab1_id,
+        "window.scrollTo(0, 640); String(window.scrollY);",
+    );
+    pump_ms(120);
+
+    let mut lru_steps = Vec::new();
+    let mut max_live = 0_u32;
+    record_lru_step(win_work, "tab_1_loaded", &mut lru_steps, &mut max_live)?;
+
+    for idx in 2..=4 {
+        let u = format!("{}/article/{idx}", env.origin_a);
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(win_work, Some(&u))).unwrap_or_default(),
+        );
+        wait_until_loaded(win_work, 4_000);
+        record_lru_step(
+            win_work,
+            &format!("tab_{idx}_opened"),
+            &mut lru_steps,
+            &mut max_live,
+        )?;
+    }
+
+    let login_url = format!("{}/login", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win_work, Some(&login_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let tab5_id = active_tab_of(win_work)?;
+    record_lru_step(win_work, "tab_5_opened", &mut lru_steps, &mut max_live)?;
+
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab1_id)).unwrap_or_default());
+    wait_until_loaded(win_work, 4_000);
+    pump_ms(140);
+    record_lru_step(win_work, "tab_1_restored", &mut lru_steps, &mut max_live)?;
+
+    let restored_url = eval_js(win_work, tab1_id, "window.location.href");
+    let restored_scroll_y = eval_js(win_work, tab1_id, "String(window.scrollY)")
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0);
+    let scroll_ok = restored_url == tab1_url && (restored_scroll_y - target_scroll_y).abs() <= 4.0;
+    if !scroll_ok {
+        return Err(format!(
+            "evicted tab restore mismatch: url={restored_url:?}, scrollY={restored_scroll_y}"
+        ));
+    }
+
+    Ok((
+        max_live,
+        tab5_id,
+        lru_steps,
+        TabRestoreMetrics {
+            restored_url,
+            target_scroll_y,
+            restored_scroll_y,
+            scroll_restored_accurately: scroll_ok,
+        },
+    ))
+}
+
+fn phase_capture_theme_and_size_matrix(
+    win_work: WindowId,
+    tab5_id: TabId,
+    env: &mut SmokeEnv,
+) -> Result<(), String> {
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab5_id)).unwrap_or_default());
+    wait_until_loaded(win_work, 4_000);
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    // SAFETY: Set 1280x800 content size.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    capture_png(win_work, env, "sumi-default-1280x800.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Yuki)).unwrap_or_default());
+    capture_png(win_work, env, "yuki-default-1280x800.png")?;
+
+    // SAFETY: Resize to minimum 800x560 content size.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    }
+    capture_png(win_work, env, "yuki-min-800x560.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    capture_png(win_work, env, "sumi-min-800x560.png")?;
+
+    // SAFETY: Restore 1280x800 content size.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    Ok(())
+}
+
+fn phase_verify_autofill_and_origin_guard(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<(bool, bool, ControlledAutofillMetrics, SecurityGuardMetrics), String> {
+    execute_effects(
+        with_controller_mut(|c| c.trigger_vault_primary_action(win_work)).unwrap_or_default(),
+    );
+    let preferred_ranked_first = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        vm.candidates
+            .first()
+            .map(|first| first.cipher_id == "cipher-work" && first.preferred_folder_matched)
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !preferred_ranked_first {
+        return Err("preferred Workspace folder candidate was not ranked first".into());
+    }
+    capture_png(win_work, env, "sumi-vault-candidates.png")?;
+
+    execute_effects(
+        with_controller_mut(|c| c.select_autofill_candidate(win_work, "cipher-work"))
+            .unwrap_or_default(),
+    );
+    pump_ms(220);
+
+    let login_tab = active_tab_of(win_work)?;
+    let dom_val: serde_json::Value = serde_json::from_str(&eval_js(
+        win_work,
+        login_tab,
+        "JSON.stringify(window.__controlled)",
+    ))
+    .map_err(|e| format!("bad controlled json: {e}"))?;
+
+    let creds_matched = dom_val["username"].as_str() == Some("miyabi-admin@work.example")
+        && dom_val["password"].as_str() == Some("Work-S3cret-2026!");
+    let filled_totp = dom_val["totp"].as_str().unwrap_or("");
+    let totp_digits = filled_totp.chars().filter(char::is_ascii_digit).count();
+    let input_events = dom_val["inputEvents"].as_u64().unwrap_or(0);
+    let change_events = dom_val["changeEvents"].as_u64().unwrap_or(0);
+
+    // SAFETY: Read TOTP copied to isolated smoke `NSPasteboard`.
+    let pasted_totp =
+        take_owned_cstring(unsafe { ss_macos_read_pasteboard_string(env.pb_cstr.as_ptr()) })
+            .unwrap_or_default();
+    let clipboard_matched = !filled_totp.is_empty() && pasted_totp == filled_totp;
+
+    let autofill_applied = creds_matched
+        && totp_digits == 6
+        && input_events >= 3
+        && change_events >= 3
+        && clipboard_matched;
+    if !autofill_applied {
+        return Err("controlled multi-candidate autofill check failed".into());
+    }
+    capture_png(win_work, env, "sumi-vault-candidates-autofill.png")?;
+
+    let single_ok = verify_single_candidate_autofill(win_work, &env.origin_a)?;
+    let (origin_blocked, cross_untouched, locked_ok) =
+        verify_origin_mismatch_and_lock(win_work, &env.origin_b)?;
+
+    Ok((
+        autofill_applied,
+        origin_blocked,
+        ControlledAutofillMetrics {
+            preferred_folder_ranked_first: preferred_ranked_first,
+            single_candidate_autofill_applied: single_ok,
+            clipboard_totp_matched: clipboard_matched,
+            totp_digits,
+            input_events_count: input_events,
+            change_events_count: change_events,
+        },
+        SecurityGuardMetrics {
+            controlled_credentials_matched: creds_matched,
+            cross_origin_dom_untouched: cross_untouched,
+            vault_locked_cleanly: locked_ok,
+        },
+    ))
+}
+
+fn verify_single_candidate_autofill(win_work: WindowId, origin_a: &str) -> Result<bool, String> {
+    let single_url = format!("{origin_a}/single-login");
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &single_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    execute_effects(
+        with_controller_mut(|c| c.trigger_vault_primary_action(win_work)).unwrap_or_default(),
+    );
+    pump_ms(180);
+    let single_tab = active_tab_of(win_work)?;
+    let single_val: serde_json::Value = serde_json::from_str(&eval_js(
+        win_work,
+        single_tab,
+        "JSON.stringify(window.__controlled)",
+    ))
+    .map_err(|e| format!("bad single json: {e}"))?;
+    let ok = single_val["username"].as_str() == Some("ops@work.example")
+        && single_val["password"].as_str() == Some("Single-Ops-Pass-42!");
+    if !ok {
+        return Err("single-candidate direct autofill failed".into());
+    }
+    Ok(ok)
+}
+
+fn verify_origin_mismatch_and_lock(
+    win_work: WindowId,
+    origin_b: &str,
+) -> Result<(bool, bool, bool), String> {
+    let untrusted_url = format!("{origin_b}/login");
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &untrusted_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let untrusted_tab = active_tab_of(win_work)?;
+    let allowed = perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
+    pump_ms(100);
+    let untrusted_val: serde_json::Value = serde_json::from_str(&eval_js(
+        win_work,
+        untrusted_tab,
+        "JSON.stringify(window.__controlled)",
+    ))
+    .map_err(|e| format!("bad untrusted json: {e}"))?;
+    let untouched = untrusted_val["username"].as_str() == Some("")
+        && untrusted_val["password"].as_str() == Some("")
+        && untrusted_val["totp"].as_str() == Some("")
+        && untrusted_val["inputEvents"].as_u64() == Some(0);
+    if allowed || !untouched {
+        return Err("cross-origin autofill was not blocked cleanly".into());
+    }
+
+    execute_effects(with_controller_mut(|c| c.lock_vault(Some(win_work))).unwrap_or_default());
+    let locked_ok = with_controller(|c| !c.vault().is_unlocked() && c.vault().item_count() == 0)
+        .unwrap_or(false);
+    if !locked_ok {
+        return Err("vault lock did not clear unlocked state".into());
+    }
+    Ok((!allowed, untouched, locked_ok))
+}

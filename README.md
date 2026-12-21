@@ -1,0 +1,105 @@
+# starstream-browser
+
+starstream-browser（Starstream）は、ウィンドウごとに Cookie とサイトデータを分離する Workspace 機能と、Vaultwarden 連携の自動ログインを備えた macOS 向け軽量ブラウザです。
+
+各ウィンドウで同時に生成・保持する `WKWebView` を最大 2 枚までに制限し、非アクティブなタブは URL とスクロール位置を記録したままメモリを解放します。多数のタブを開いたままでもメモリ消費を抑え、タブを選び直したときに元の位置へ復帰します。
+
+## 動作要件
+
+macOS 14（Sonoma）以降の Mac（Apple シリコンまたは Intel）で動作します。自動ログイン機能を使う場合は、HTTPS で到達できる Vaultwarden または Bitwarden 互換サーバーが必要です（ローカル開発用の loopback 接続のみ HTTP を使えます）。
+
+## インストール
+
+[GitHub Releases](https://github.com/miyabisun/starstream-browser/releases) から `Starstream-universal-apple-darwin.app.zip` と同名の `.sha256` ファイルをダウンロードします。保存先のディレクトリでチェックサムを照合してから展開し、`/Applications` へ配置します。
+
+```sh
+archive=Starstream-universal-apple-darwin.app.zip
+shasum -a 256 -c "$archive.sha256" &&
+  ditto -x -k "$archive" . &&
+  cp -R Starstream.app /Applications/
+```
+
+配布物にはアドホック署名を付けています。初回起動時に macOS の Gatekeeper でブロックされた場合は、`xattr -dr com.apple.quarantine /Applications/Starstream.app` を実行するか、システム設定の「プライバシーとセキュリティ」から起動を許可してください。
+
+コマンドラインから単体実行ファイルを使う場合は、`starstream-browser-universal-apple-darwin` と同名の `.sha256` を照合して配置します。
+
+```sh
+asset=starstream-browser-universal-apple-darwin
+shasum -a 256 -c "$asset.sha256" &&
+  sudo install -d /usr/local/bin &&
+  sudo install -m 755 "$asset" /usr/local/bin/starstream-browser
+/usr/local/bin/starstream-browser --version
+```
+
+### ソースからのビルド
+
+Xcode Command Line Tools と Rust を用意し、リポジトリのルートで次を実行します。
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --locked
+```
+
+`Starstream.app` バンドルを手元で組み立てる場合は、生成されたバイナリと `--print-info-plist` を使います。
+
+```sh
+mkdir -p dist/Starstream.app/Contents/MacOS
+cp target/release/starstream-browser dist/Starstream.app/Contents/MacOS/starstream-browser
+./target/release/starstream-browser --print-info-plist > dist/Starstream.app/Contents/Info.plist
+codesign --force --deep --sign - dist/Starstream.app
+```
+
+## 基本操作
+
+### Workspace によるセッション分離
+
+1 つのウィンドウが 1 つの Workspace に対応します。各 Workspace は固有の UUID に紐づく独立した `WKWebsiteDataStore` を持つため、同じ Web サービスを別々のアカウントで同時に開いても Cookie、`localStorage`、`IndexedDB` は混ざりません。
+
+ツールバー左側の Workspace ボタン（または `Cmd+Shift+N`）で一覧シートを開けます。未開の Workspace を選ぶと新しいウィンドウが立ち上がり、すでに開いている Workspace を選ぶとそのウィンドウが前面に出る仕組みです。新規作成時に「優先 Vault フォルダ」を指定しておくと、複数のログイン候補があるサイトでそのフォルダの項目を先頭に並べます。Workspace を削除すると確認のうえ、紐づく `WKWebsiteDataStore` の保存データも消去されます。
+
+### Vaultwarden 解錠と自動ログイン
+
+ツールバー右側の「Vault 解錠」（または `Cmd+Shift+L`）を押し、サーバー URL、メールアドレス、マスターパスワードを入力して解錠します。二要素認証が有効なアカウントでは、続けて確認コードの入力欄が開きます。
+
+ログイン画面を開くと、表示中ページの接続先（`https://` などの通信方式・ホスト名・ポート番号、または同一登録ドメイン `eTLD+1`）に合う項目数がツールバーの「自動入力」ボタンに表示されます。候補が 1 件ならボタンを押すだけで即座に、複数件なら候補一覧から選んで、メインフレームのユーザー名・パスワード・ワンタイムコード（TOTP）欄へ入力する動作です。TOTP が設定されている項目では、生成したコードをクリップボードへもコピーします。
+
+値を注入する直前に表示中 `WKWebView` の実際の URL を改めて検証するため、HTTPS 登録項目での HTTP ページや別サイトへの転送先には資格情報を渡しません。使い終えたらメニューバーの「Vault」→「今すぐ施錠」（またはツールバーの Vault 管理ボタン）からいつでもメモリ上の復号データを消去できます。
+
+### 外観テーマ
+
+ツールバー右端のテーマボタンまたは「表示」メニューから、暗色の **Sumi**（既定）、明色の **Yuki**、macOS の外観設定に追従する **自動** を切り替えられます。意匠トークンと画面構成の詳細は [DESIGN.md](DESIGN.md) を参照してください。
+
+### キーボードショートカット
+
+| ショートカット | 動作 |
+| --- | --- |
+| `Cmd+T` | 新規タブを開く |
+| `Cmd+W` | 現在のタブを閉じる |
+| `Cmd+Shift+W` | 現在の Workspace ウィンドウを閉じる |
+| `Cmd+L` | アドレスバーへフォーカスを移動 |
+| `Cmd+R` / `Cmd+.` | 再読み込み / 読み込みを停止 |
+| `Cmd+[` / `Cmd+]` | 履歴を戻る / 進む |
+| `Cmd+1`〜`Cmd+8` | 1〜8 番目のタブへ切り替え |
+| `Cmd+9` | 最後のタブへ切り替え |
+| `Cmd+Shift+N` | Workspace 切り替え・新規作成シートを開く |
+| `Cmd+Shift+L` | Vaultwarden 解錠または自動入力を実行 |
+| `Cmd+Option+L` | Vaultwarden 管理・施錠シートを開く |
+
+## データの保存と保護
+
+構成ファイルは既定で `~/Library/Application Support/starstream-browser/state.json` に所有者限定権限（`0600`）でアトミック保存されます。ディスクへ残すのはテーマ設定、Vaultwarden サーバー URL、メールアドレスの入力補助、Workspace 名とウィンドウ位置、仮想タブの URL・タイトル・スクロール位置のみです。
+
+マスターパスワード、派生暗号鍵、アクセストークン、復号したログイン項目と TOTP シードはディスクへ一切書き込まず、施錠時および終了時にメモリからゼロ消去します。また、アドレスバーの入力やページ内のリンク遷移では `http://`、`https://`、`about:blank` 以外の URL 形式（`javascript:`、`data:`、`file:` など）を拒否します。
+
+## CLI オプション
+
+| オプション | 動作 |
+| --- | --- |
+| `--state <path>` | 状態保存 JSON のパスを指定（環境変数 `STARSTREAM_STATE_PATH`） |
+| `--print-info-plist` | `Starstream.app` 用の `Info.plist` XML を標準出力へ出力 |
+| `--smoke-verify <dir>` | ローカルモックを用いた実ウィンドウ自動検品を実行し画像とメトリクスを出力 |
+| `-V`, `--version` | バージョンを表示 |
+| `-h`, `--help` | 使い方を表示 |
+
+## ライセンス
+
+[MIT License](LICENSE)
