@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       APP_ARCHIVE: Starstream-universal-apple-darwin.app.zip
       BIN_ASSET: starstream-browser-universal-apple-darwin
