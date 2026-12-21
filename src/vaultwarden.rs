@@ -28,7 +28,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     totp::{TotpCode, TotpError, TotpGenerator},
-    url_input::{HttpScheme, WebOrigin, sanitize_external_http_url},
+    url_input::{HttpScheme, WebOrigin, sanitize_external_http_url, sanitize_vault_login_uri},
 };
 
 pub const DEFAULT_VAULTWARDEN_URL: &str = "https://vault.sis.jp";
@@ -782,7 +782,7 @@ fn decrypt_single_login_cipher(
                     let Ok(uri_text) = std::str::from_utf8(&uri_bytes) else {
                         continue;
                     };
-                    if let Ok(sanitized_url) = sanitize_external_http_url(uri_text)
+                    if let Ok(sanitized_url) = sanitize_vault_login_uri(uri_text)
                         && let Some(origin) = WebOrigin::from_url_str(&sanitized_url)
                     {
                         clean_uris.push(VaultLoginUri {
@@ -810,14 +810,36 @@ fn decrypt_single_login_cipher(
     })
 }
 
-pub fn decrypt_sync_payload(
+fn resolve_effective_kdf(
+    prelogin_kdf: KdfConfig,
+    token: &TokenResponse,
+    profile: &SyncProfile,
+) -> Result<KdfConfig, VaultError> {
+    if token.kdf.is_some() {
+        KdfConfig::from_params(
+            token.kdf,
+            token.kdf_iterations,
+            token.kdf_memory,
+            token.kdf_parallelism,
+        )
+    } else if profile.kdf.is_some() {
+        KdfConfig::from_params(
+            profile.kdf,
+            profile.kdf_iterations,
+            profile.kdf_memory,
+            profile.kdf_parallelism,
+        )
+    } else {
+        Ok(prelogin_kdf)
+    }
+}
+
+pub fn decrypt_sync_payload_with_master_key(
     payload: &SyncPayload,
     fallback_key: Option<&str>,
-    master_password: &str,
-    kdf: KdfConfig,
+    master_key: &[u8; 32],
 ) -> Result<Vec<VaultLoginItem>, VaultError> {
-    let master_key = derive_master_key(master_password, &payload.profile.email, kdf)?;
-    let stretched = stretch_master_key(&master_key);
+    let stretched = stretch_master_key(master_key);
 
     let encrypted_user_key = payload
         .profile
@@ -842,6 +864,16 @@ pub fn decrypt_sync_payload(
         .collect();
 
     Ok(items)
+}
+
+pub fn decrypt_sync_payload(
+    payload: &SyncPayload,
+    fallback_key: Option<&str>,
+    master_password: &str,
+    kdf: KdfConfig,
+) -> Result<Vec<VaultLoginItem>, VaultError> {
+    let master_key = derive_master_key(master_password, &payload.profile.email, kdf)?;
+    decrypt_sync_payload_with_master_key(payload, fallback_key, &master_key)
 }
 
 pub fn match_url_against_uri(tab_url: &str, login_uri: &VaultLoginUri) -> Option<OriginMatchKind> {
@@ -1181,20 +1213,19 @@ impl VaultwardenVault {
         let token = client.authenticate_token(&email_lower, &pw_hash, two_factor_code)?;
         let payload = client.fetch_sync(&token.access_token)?;
 
-        let effective_kdf = KdfConfig::from_params(
-            token.kdf.or(payload.profile.kdf),
-            token.kdf_iterations.or(payload.profile.kdf_iterations),
-            token.kdf_memory.or(payload.profile.kdf_memory),
-            token.kdf_parallelism.or(payload.profile.kdf_parallelism),
-        )
-        .unwrap_or(prelogin_kdf);
+        let effective_kdf = resolve_effective_kdf(prelogin_kdf, &token, &payload.profile)?;
+        let profile_email_lower = payload.profile.email.trim().to_lowercase();
 
-        let items = decrypt_sync_payload(
-            &payload,
-            token.key.as_deref(),
-            &master_password,
-            effective_kdf,
-        )?;
+        let items = if effective_kdf == prelogin_kdf && profile_email_lower == email_lower {
+            decrypt_sync_payload_with_master_key(&payload, token.key.as_deref(), &master_key)?
+        } else {
+            decrypt_sync_payload(
+                &payload,
+                token.key.as_deref(),
+                &master_password,
+                effective_kdf,
+            )?
+        };
         let count = items.len();
 
         self.lock();
@@ -1481,6 +1512,176 @@ mod tests {
             &*decrypt_rsa_cipher_string(&type3, &priv_key).unwrap(),
             b"org-key-material",
             "decrypts type-3 RSA-OAEP-SHA256 cipher string"
+        );
+    }
+
+    #[test]
+    fn ingests_schemeless_login_uris_while_rejecting_schemes_and_search_words() {
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 1_000 };
+        let email = "alice@example.com";
+        let password = "correct-horse-battery";
+        let master_key = derive_master_key(password, email, kdf).unwrap();
+        let stretched = stretch_master_key(&master_key);
+
+        let user_key = SymmetricKey {
+            enc: [0x44; 32],
+            mac: Some([0x55; 32]),
+        };
+        let mut user_key_raw = Vec::with_capacity(64);
+        user_key_raw.extend_from_slice(&user_key.enc);
+        user_key_raw.extend_from_slice(user_key.mac.as_ref().unwrap());
+        let enc_user_key = encrypt_type2(&user_key_raw, &[0x01; 16], &stretched).unwrap();
+
+        let raw_uris = [
+            "example.co.jp/login",
+            "localhost:3000/dashboard",
+            "127.0.0.1:8080",
+            "a.service.localhost./auth",
+            "javascript:alert(1)",
+            "javascript:8080",
+            "starstream",
+            "bank login page",
+            "androidapp://com.bitwarden.mobile",
+        ];
+        let sync_uris: Vec<SyncUri> = raw_uris
+            .iter()
+            .enumerate()
+            .map(|(idx, u)| SyncUri {
+                uri: Some(
+                    encrypt_type2(
+                        u.as_bytes(),
+                        &[u8::try_from(idx + 10).unwrap(); 16],
+                        &user_key,
+                    )
+                    .unwrap(),
+                ),
+                match_mode: None,
+            })
+            .collect();
+
+        let payload = SyncPayload {
+            profile: SyncProfile {
+                id: Some("u1".into()),
+                email: email.into(),
+                key: Some(enc_user_key),
+                private_key: None,
+                organizations: Vec::new(),
+                kdf: None,
+                kdf_iterations: None,
+                kdf_memory: None,
+                kdf_parallelism: None,
+            },
+            folders: Vec::new(),
+            ciphers: vec![SyncCipher {
+                id: "c1".into(),
+                cipher_type: 1,
+                folder_id: None,
+                name: Some(encrypt_type2(b"Schemeless Test", &[0x02; 16], &user_key).unwrap()),
+                key: None,
+                organization_id: None,
+                deleted_date: None,
+                login: Some(SyncLogin {
+                    username: None,
+                    password: None,
+                    totp: None,
+                    uris: Some(sync_uris),
+                }),
+            }],
+        };
+
+        let items = decrypt_sync_payload(&payload, None, password, kdf).unwrap();
+        assert_eq!(items.len(), 1, "cipher decrypted");
+        let extracted: Vec<&str> = items[0].uris.iter().map(|u| u.raw_url.as_str()).collect();
+        assert_eq!(
+            extracted,
+            vec![
+                "https://example.co.jp/login",
+                "http://localhost:3000/dashboard",
+                "http://127.0.0.1:8080/",
+                "http://a.service.localhost/auth",
+            ],
+            "schemeless domain/loopback URIs normalize cleanly while schemes and search terms are rejected"
+        );
+
+        // Trailing-dot .localhost. and .local. must never cross-match via PSL.
+        let localhost_a = &items[0].uris[3];
+        assert_eq!(
+            match_url_against_uri("https://b.service.localhost./auth", localhost_a),
+            None,
+            "a.service.localhost. must never match b.service.localhost."
+        );
+    }
+
+    #[test]
+    fn resolves_effective_kdf_atomically_without_clobbering_prelogin_or_mixing_fields() {
+        let prelogin_argon = KdfConfig::Argon2id {
+            iterations: 3,
+            memory_mib: 64,
+            parallelism: 4,
+        };
+        let empty_token = TokenResponse {
+            access_token: "tok".into(),
+            kdf: None,
+            kdf_iterations: Some(600_000),
+            kdf_memory: None,
+            kdf_parallelism: None,
+            key: None,
+        };
+        let empty_profile = SyncProfile {
+            id: None,
+            email: "alice@example.com".into(),
+            key: None,
+            private_key: None,
+            organizations: Vec::new(),
+            kdf: None,
+            kdf_iterations: None,
+            kdf_memory: None,
+            kdf_parallelism: None,
+        };
+        assert_eq!(
+            resolve_effective_kdf(prelogin_argon, &empty_token, &empty_profile).unwrap(),
+            prelogin_argon,
+            "omitted token/profile kdf must preserve Argon2id prelogin_kdf instead of defaulting to PBKDF2"
+        );
+
+        let profile_argon = SyncProfile {
+            kdf: Some(1),
+            kdf_iterations: Some(2),
+            kdf_memory: Some(32),
+            kdf_parallelism: Some(2),
+            ..empty_profile
+        };
+        assert_eq!(
+            resolve_effective_kdf(
+                KdfConfig::Pbkdf2Sha256 {
+                    iterations: 100_000
+                },
+                &empty_token,
+                &profile_argon
+            )
+            .unwrap(),
+            KdfConfig::Argon2id {
+                iterations: 2,
+                memory_mib: 32,
+                parallelism: 2,
+            },
+            "profile KDF tuple must not mix stray kdf_iterations from token when token.kdf is None"
+        );
+
+        let token_override = TokenResponse {
+            access_token: "tok".into(),
+            kdf: Some(0),
+            kdf_iterations: Some(250_000),
+            kdf_memory: None,
+            kdf_parallelism: None,
+            key: None,
+        };
+        assert_eq!(
+            resolve_effective_kdf(prelogin_argon, &token_override, &profile_argon).unwrap(),
+            KdfConfig::Pbkdf2Sha256 {
+                iterations: 250_000
+            },
+            "present token.kdf takes precedence as an atomic tuple over profile.kdf"
         );
     }
 }

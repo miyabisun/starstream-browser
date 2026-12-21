@@ -481,3 +481,107 @@ fn rejects_non_loopback_plaintext_http_vaultwarden_server() {
         "default HTTPS Vaultwarden URL is accepted"
     );
 }
+
+#[test]
+fn unlocks_argon2id_when_token_and_sync_omit_kdf_and_matches_schemeless_uris() {
+    let kdf = KdfConfig::Argon2id {
+        iterations: 1,
+        memory_mib: 16,
+        parallelism: 1,
+    };
+    let mut fixture = build_fixture("Bob@Example.com", "argon2-omitted-kdf-pass", kdf);
+
+    // Real-world Vaultwarden /connect/token and /api/sync often omit KDF fields entirely,
+    // or leave null KDF code alongside stale iteration fields.
+    let token_val: serde_json::Value = serde_json::from_str(&fixture.token_json).unwrap();
+    fixture.token_json = serde_json::to_string(&serde_json::json!({
+        "access_token": token_val["access_token"],
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "Key": token_val["Key"],
+    }))
+    .unwrap();
+
+    let mut sync_payload: SyncPayload = serde_json::from_str(&fixture.sync_json).unwrap();
+    sync_payload.profile.kdf = None;
+    sync_payload.profile.kdf_iterations = None;
+    sync_payload.profile.kdf_memory = None;
+    sync_payload.profile.kdf_parallelism = None;
+
+    // Also attach a schemeless Login URI (`portal.example.co.jp/login` and `localhost:3000/dev`)
+    // encrypted under the user key `[0x21; 32]` / `[0x42; 32]` used in `build_fixture`.
+    let user_key = SymmetricKey {
+        enc: [0x21; 32],
+        mac: Some([0x42; 32]),
+    };
+    sync_payload.ciphers.push(SyncCipher {
+        id: "cipher-schemeless".into(),
+        cipher_type: 1,
+        folder_id: None,
+        name: Some(encrypt_type2(b"Schemeless Portal", &[0x41; 16], &user_key).unwrap()),
+        key: None,
+        organization_id: None,
+        deleted_date: None,
+        login: Some(SyncLogin {
+            username: Some(encrypt_type2(b"bob", &[0x42; 16], &user_key).unwrap()),
+            password: Some(encrypt_type2(b"bob-pw", &[0x43; 16], &user_key).unwrap()),
+            totp: None,
+            uris: Some(vec![
+                SyncUri {
+                    uri: Some(
+                        encrypt_type2(b"portal.example.co.jp/login", &[0x44; 16], &user_key)
+                            .unwrap(),
+                    ),
+                    match_mode: None,
+                },
+                SyncUri {
+                    uri: Some(
+                        encrypt_type2(b"localhost:3000/dev", &[0x45; 16], &user_key).unwrap(),
+                    ),
+                    match_mode: None,
+                },
+            ]),
+        }),
+    });
+    fixture.sync_json = serde_json::to_string(&sync_payload).unwrap();
+
+    let base_url = spawn_mock_vaultwarden_server(Arc::new(fixture), 4);
+    let client = VaultwardenClient::new(&base_url).unwrap();
+    let mut vault = VaultwardenVault::new();
+
+    let count = vault
+        .unlock(
+            &client,
+            "Bob@Example.com",
+            Zeroizing::new("argon2-omitted-kdf-pass".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        count, 3,
+        "Argon2id unlock must preserve prelogin_kdf when token and profile omit kdf"
+    );
+
+    let https_candidates = vault
+        .candidates_for_url("https://portal.example.co.jp/login", None)
+        .unwrap();
+    assert!(
+        https_candidates
+            .iter()
+            .any(|m| m.item.cipher_id == "cipher-schemeless"),
+        "schemeless domain URI matches HTTPS page"
+    );
+
+    let localhost_candidates = vault
+        .candidates_for_url("http://localhost:3000/dev", None)
+        .unwrap();
+    assert_eq!(
+        localhost_candidates.len(),
+        1,
+        "schemeless localhost:3000 URI matches HTTP loopback page"
+    );
+    assert_eq!(
+        localhost_candidates[0].item.cipher_id, "cipher-schemeless",
+        "matched schemeless loopback cipher"
+    );
+}

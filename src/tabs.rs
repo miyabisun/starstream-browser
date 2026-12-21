@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::url_input::{BLANK_URL, UrlInputError, sanitize_navigable_url};
 
 pub const MAX_LIVE_WEBVIEWS_PER_WINDOW: usize = 2;
+pub const MAX_CONFIGURABLE_LIVE_WEBVIEWS: usize = 16;
 pub const BLANK_TAB_URL: &str = BLANK_URL;
 
 /// Unique identifier for a virtual tab within a Workspace window.
@@ -127,7 +128,10 @@ impl fmt::Display for TabError {
             Self::NotFound(id) => write!(f, "tab not found: {id}"),
             Self::IndexOutOfBounds(idx) => write!(f, "tab index out of bounds: {idx}"),
             Self::InvalidUrl(err) => write!(f, "{err}"),
-            Self::InvalidMaxLiveWebviews => f.write_str("max_live_webviews must be >= 1"),
+            Self::InvalidMaxLiveWebviews => write!(
+                f,
+                "max_live_webviews must be within 1..={MAX_CONFIGURABLE_LIVE_WEBVIEWS}"
+            ),
         }
     }
 }
@@ -162,7 +166,7 @@ impl TabManager {
     }
 
     pub fn with_max_live_webviews(max_live_webviews: usize) -> Result<Self, TabError> {
-        if max_live_webviews == 0 {
+        if !(1..=MAX_CONFIGURABLE_LIVE_WEBVIEWS).contains(&max_live_webviews) {
             return Err(TabError::InvalidMaxLiveWebviews);
         }
         let mut mgr = Self::new();
@@ -175,7 +179,7 @@ impl TabManager {
     }
 
     pub fn set_max_live_webviews(&mut self, max_live: usize) -> Result<Vec<TabId>, TabError> {
-        if max_live == 0 {
+        if !(1..=MAX_CONFIGURABLE_LIVE_WEBVIEWS).contains(&max_live) {
             return Err(TabError::InvalidMaxLiveWebviews);
         }
         self.max_live_webviews = max_live;
@@ -414,6 +418,10 @@ impl TabManager {
 
     pub fn update_loading(&mut self, id: TabId, is_loading: bool) -> Result<(), TabError> {
         let tab = self.tab_mut(id)?;
+        if tab.residency == TabResidency::Suspended {
+            tab.is_loading = false;
+            return Ok(());
+        }
         tab.is_loading = is_loading;
         Ok(())
     }
@@ -425,6 +433,11 @@ impl TabManager {
         can_go_forward: bool,
     ) -> Result<(), TabError> {
         let tab = self.tab_mut(id)?;
+        if tab.residency == TabResidency::Suspended {
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            return Ok(());
+        }
         tab.can_go_back = can_go_back;
         tab.can_go_forward = can_go_forward;
         Ok(())
@@ -437,6 +450,9 @@ impl TabManager {
         for tab in &mut self.tabs {
             if tab.id == active_id {
                 tab.residency = TabResidency::Live;
+                tab.is_loading = false;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
                 restore_plan = Some(RestorePlan {
                     tab_id: tab.id,
                     url: tab.url.clone(),
@@ -454,8 +470,11 @@ impl TabManager {
     }
 
     pub(crate) fn validate_invariants(&mut self) -> Result<(), String> {
-        if self.max_live_webviews == 0 {
-            return Err("max_live_webviews cannot be 0".into());
+        if !(1..=MAX_CONFIGURABLE_LIVE_WEBVIEWS).contains(&self.max_live_webviews) {
+            return Err(format!(
+                "max_live_webviews must be within 1..={MAX_CONFIGURABLE_LIVE_WEBVIEWS}, got {}",
+                self.max_live_webviews
+            ));
         }
         if self.tabs.is_empty() {
             return Err("workspace tab list cannot be empty".into());
@@ -478,7 +497,7 @@ impl TabManager {
             return Err("active_tab_id does not reference any tab".into());
         }
         self.seq_counter = max_seq;
-        let _ = self.evict_excess_live_tabs();
+        let _ = self.prepare_cold_restore();
         Ok(())
     }
 }
@@ -747,6 +766,86 @@ mod tests {
             mgr.live_webview_count(),
             1,
             "cold restore spawns only the active tab WebView"
+        );
+    }
+
+    #[test]
+    fn ignores_loading_and_history_mutations_on_suspended_tabs_and_caps_max_live() {
+        assert_eq!(
+            TabManager::with_max_live_webviews(17).unwrap_err(),
+            TabError::InvalidMaxLiveWebviews,
+            "max_live_webviews above upper cap must be rejected"
+        );
+
+        let mut mgr = TabManager::new();
+        assert_eq!(
+            mgr.set_max_live_webviews(17).unwrap_err(),
+            TabError::InvalidMaxLiveWebviews,
+            "set_max_live_webviews above upper cap must be rejected"
+        );
+
+        let bg = mgr
+            .open_background_tab("https://suspended.example.com/")
+            .unwrap();
+        assert_eq!(
+            mgr.tab(bg).unwrap().residency,
+            TabResidency::Suspended,
+            "background tab is Suspended"
+        );
+        mgr.update_loading(bg, true).unwrap();
+        mgr.update_history_state(bg, true, true).unwrap();
+        let tab = mgr.tab(bg).unwrap();
+        assert!(
+            !tab.is_loading && !tab.can_go_back && !tab.can_go_forward,
+            "Suspended tab must ignore true loading/history updates"
+        );
+    }
+
+    #[test]
+    fn validate_invariants_rejects_excessive_budget_and_normalizes_cold_active_residency() {
+        let mut mgr = TabManager::new();
+        let t0 = mgr.active_tab_id();
+        mgr.update_url(t0, "https://zero.example.com/").unwrap();
+        let t1 = mgr
+            .open_tab("https://one.example.com/")
+            .unwrap()
+            .active_tab_id;
+        let t2 = mgr
+            .open_tab("https://two.example.com/")
+            .unwrap()
+            .active_tab_id;
+
+        // Tamper active_tab_id to point to t0 (currently Suspended) while t1 and t2 are Live.
+        let mut val = serde_json::to_value(&mgr).unwrap();
+        val["active_tab_id"] = serde_json::to_value(t0).unwrap();
+        let mut restored: TabManager = serde_json::from_value(val.clone()).unwrap();
+        restored.validate_invariants().unwrap();
+        assert_eq!(
+            restored.active_tab().residency,
+            TabResidency::Live,
+            "active_tab_id must always become Live after validate_invariants"
+        );
+        assert_eq!(
+            restored.tab(t1).unwrap().residency,
+            TabResidency::Suspended,
+            "non-active tab t1 suspended on cold load normalization"
+        );
+        assert_eq!(
+            restored.tab(t2).unwrap().residency,
+            TabResidency::Suspended,
+            "non-active tab t2 suspended on cold load normalization"
+        );
+        assert_eq!(
+            restored.live_webview_count(),
+            1,
+            "cold load normalization leaves only active tab Live"
+        );
+
+        val["max_live_webviews"] = serde_json::json!(99);
+        let mut excessive: TabManager = serde_json::from_value(val).unwrap();
+        assert!(
+            excessive.validate_invariants().is_err(),
+            "excessive max_live_webviews in persisted JSON must be rejected"
         );
     }
 }

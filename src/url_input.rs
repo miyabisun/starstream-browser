@@ -112,18 +112,24 @@ impl WebOrigin {
     }
 
     pub fn registrable_domain(&self) -> Option<String> {
-        if self.is_ip_address() || self.is_loopback() || !self.host.contains('.') {
+        if self.is_ip_address() || self.is_loopback() {
             return None;
         }
-        if self
-            .host
+        let clean = strip_single_trailing_dot_non_ip(&self.host)?;
+        if !clean.contains('.')
+            || !is_plausible_hostname(clean)
+            || has_all_numeric_last_label(clean)
+        {
+            return None;
+        }
+        if clean
             .rsplit('.')
             .next()
             .is_some_and(|tld| tld.eq_ignore_ascii_case("local"))
         {
             return None;
         }
-        psl::domain_str(&self.host).map(str::to_owned)
+        psl::domain_str(clean).map(str::to_owned)
     }
 }
 
@@ -214,19 +220,48 @@ fn parse_strict_ipv4(host: &str) -> Option<Ipv4Addr> {
     host.parse::<Ipv4Addr>().ok()
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost")
-        || host
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.eq_ignore_ascii_case("localhost"))
-    {
-        return true;
+fn has_all_numeric_last_label(host: &str) -> bool {
+    host.rsplit('.')
+        .next()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn strip_single_trailing_dot_non_ip(host: &str) -> Option<&str> {
+    if host.starts_with('[') {
+        return Some(host);
     }
+    if let Some(stripped) = host.strip_suffix('.') {
+        if stripped.is_empty()
+            || stripped.ends_with('.')
+            || parse_strict_ipv4(stripped).is_some()
+            || has_all_numeric_last_label(stripped)
+        {
+            return None;
+        }
+        Some(stripped)
+    } else {
+        (!host.is_empty()).then_some(host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return inner.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
     }
-    parse_strict_ipv4(host).is_some_and(|ip| ip.is_loopback())
+    if let Some(ip) = parse_strict_ipv4(host) {
+        return ip.is_loopback();
+    }
+    let Some(clean) = strip_single_trailing_dot_non_ip(host) else {
+        return false;
+    };
+    if !is_plausible_hostname(clean) {
+        return false;
+    }
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.eq_ignore_ascii_case("localhost"))
 }
 
 fn is_plausible_hostname(host: &str) -> bool {
@@ -261,21 +296,39 @@ fn has_valid_domain_tld(host: &str) -> bool {
         .all(|c| c.is_ascii_alphabetic() || !c.is_ascii())
 }
 
-fn build_search_target(query: &str, search_template: &str) -> NavigationTarget {
+fn resolve_search_template(search_template: &str) -> Result<&str, UrlInputError> {
+    let trimmed = search_template.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SEARCH_TEMPLATE);
+    }
+    if let Some(blocked) = detect_blocked_scheme(trimmed) {
+        return Err(UrlInputError::BlockedScheme(blocked));
+    }
+    if trimmed.contains("{query}") {
+        let probe = trimmed.replace("{query}", "probe");
+        let _ = sanitize_external_http_url(&probe)?;
+        Ok(trimmed)
+    } else {
+        let _ = sanitize_external_http_url(trimmed)?;
+        Ok(DEFAULT_SEARCH_TEMPLATE)
+    }
+}
+
+fn build_search_target(
+    query: &str,
+    active_template: &str,
+) -> Result<NavigationTarget, UrlInputError> {
     let clean_query: String = query
         .chars()
         .filter(|c| !c.is_ascii_control())
         .collect::<String>();
     let encoded: String = url::form_urlencoded::byte_serialize(clean_query.as_bytes()).collect();
-    let url = if search_template.contains("{query}") {
-        search_template.replace("{query}", &encoded)
-    } else {
-        format!("{DEFAULT_SEARCH_TEMPLATE}{encoded}")
-    };
-    NavigationTarget::Search {
+    let raw_url = active_template.replace("{query}", &encoded);
+    let url = sanitize_external_http_url(&raw_url)?;
+    Ok(NavigationTarget::Search {
         query: clean_query,
         url,
-    }
+    })
 }
 
 pub fn sanitize_external_http_url(raw: &str) -> Result<String, UrlInputError> {
@@ -305,18 +358,82 @@ pub fn sanitize_external_http_url(raw: &str) -> Result<String, UrlInputError> {
         ));
     }
 
-    let parsed =
+    let mut parsed =
         Url::parse(trimmed).map_err(|e| UrlInputError::InvalidUrl(format!("parse error: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(UrlInputError::BlockedScheme(parsed.scheme().to_owned()));
     }
-    let Some(host) = parsed.host_str() else {
-        return Err(UrlInputError::InvalidUrl("missing host".into()));
-    };
-    if host.is_empty() {
-        return Err(UrlInputError::InvalidUrl("empty host".into()));
+    match parsed.host() {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {}
+        Some(url::Host::Domain(domain)) => {
+            let Some(clean_domain) = strip_single_trailing_dot_non_ip(domain) else {
+                return Err(UrlInputError::InvalidUrl("invalid domain host".into()));
+            };
+            if !is_plausible_hostname(clean_domain) || has_all_numeric_last_label(clean_domain) {
+                return Err(UrlInputError::InvalidUrl(
+                    "malformed domain hostname".into(),
+                ));
+            }
+            if clean_domain.len() != domain.len() {
+                let normalized_host = clean_domain.to_owned();
+                parsed.set_host(Some(&normalized_host)).map_err(|e| {
+                    UrlInputError::InvalidUrl(format!("failed to normalize host: {e}"))
+                })?;
+            }
+        }
+        None => return Err(UrlInputError::InvalidUrl("missing host".into())),
     }
     Ok(parsed.into())
+}
+
+/// Sanitizes a Vaultwarden Login item URI, accepting explicit `http(s)://` URLs and schemeless
+/// host/path URIs (`https://` for non-loopback hosts, `http://` for loopback hosts) while rejecting
+/// dangerous/non-web schemes and bare search terms.
+pub fn sanitize_vault_login_uri(raw: &str) -> Result<String, UrlInputError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UrlInputError::Empty);
+    }
+    if let Some(blocked) = detect_blocked_scheme(trimmed) {
+        return Err(UrlInputError::BlockedScheme(blocked));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(UrlInputError::InvalidUrl(
+            "whitespace or control characters are not allowed in login URIs".into(),
+        ));
+    }
+
+    if let Some((scheme, _)) = trimmed.split_once("://")
+        && is_valid_scheme_name(scheme)
+    {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return sanitize_external_http_url(trimmed);
+        }
+        return Err(UrlInputError::BlockedScheme(scheme.to_ascii_lowercase()));
+    }
+
+    if let Some((scheme, _)) = trimmed.split_once(':')
+        && NON_WEB_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+    {
+        return Err(UrlInputError::BlockedScheme(scheme.to_ascii_lowercase()));
+    }
+
+    if let Some(completed) = complete_bare_host_input(trimmed, HttpScheme::Https)? {
+        return Ok(completed);
+    }
+
+    if let Some((scheme, _)) = trimmed.split_once(':')
+        && is_valid_scheme_name(scheme)
+    {
+        return Err(UrlInputError::BlockedScheme(scheme.to_ascii_lowercase()));
+    }
+
+    Err(UrlInputError::InvalidUrl(
+        "login URI is neither an HTTP(S) URL nor a valid host URI".into(),
+    ))
 }
 
 pub fn sanitize_navigable_url(raw: &str) -> Result<String, UrlInputError> {
@@ -348,6 +465,8 @@ pub fn normalize_user_input_with_search(
     if let Some(blocked) = detect_blocked_scheme(trimmed) {
         return Err(UrlInputError::BlockedScheme(blocked));
     }
+    let active_template = resolve_search_template(search_template)?;
+
     if trimmed.eq_ignore_ascii_case(BLANK_URL) {
         return Ok(NavigationTarget::Url(BLANK_URL.to_owned()));
     }
@@ -377,17 +496,20 @@ pub fn normalize_user_input_with_search(
         .chars()
         .any(|c| c.is_whitespace() || c.is_ascii_control())
     {
-        return Ok(build_search_target(trimmed, search_template));
+        return build_search_target(trimmed, active_template);
     }
 
-    if let Some(completed) = try_complete_bare_host_input(trimmed)? {
+    if let Some(completed) = complete_bare_host_input(trimmed, HttpScheme::Http)? {
         return Ok(NavigationTarget::Url(completed));
     }
 
-    Ok(build_search_target(trimmed, search_template))
+    build_search_target(trimmed, active_template)
 }
 
-fn try_complete_bare_host_input(trimmed: &str) -> Result<Option<String>, UrlInputError> {
+fn complete_bare_host_input(
+    trimmed: &str,
+    non_loopback_port_scheme: HttpScheme,
+) -> Result<Option<String>, UrlInputError> {
     let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
     if authority.is_empty() || authority.contains('@') {
         return Ok(None);
@@ -417,8 +539,10 @@ fn try_complete_bare_host_input(trimmed: &str) -> Result<Option<String>, UrlInpu
 
         let scheme = if port == Some(443) {
             "https"
-        } else if ipv6.is_loopback() || port.is_some() {
+        } else if ipv6.is_loopback() {
             "http"
+        } else if port.is_some() {
+            non_loopback_port_scheme.as_str()
         } else {
             "https"
         };
@@ -447,8 +571,10 @@ fn try_complete_bare_host_input(trimmed: &str) -> Result<Option<String>, UrlInpu
     if let Some(ipv4) = parse_strict_ipv4(host_part) {
         let scheme = if port == Some(443) {
             "https"
-        } else if ipv4.is_loopback() || port.is_some() {
+        } else if ipv4.is_loopback() {
             "http"
+        } else if port.is_some() {
+            non_loopback_port_scheme.as_str()
         } else {
             "https"
         };
@@ -456,21 +582,30 @@ fn try_complete_bare_host_input(trimmed: &str) -> Result<Option<String>, UrlInpu
         return sanitize_external_http_url(&candidate).map(Some);
     }
 
-    if is_loopback_host(host_part) {
+    let Some(clean_host) = strip_single_trailing_dot_non_ip(host_part) else {
+        return Ok(None);
+    };
+
+    if is_loopback_host(clean_host) {
         let scheme = if port == Some(443) { "https" } else { "http" };
         let candidate = format!("{scheme}://{trimmed}");
         return sanitize_external_http_url(&candidate).map(Some);
     }
 
     if let Some(p) = port
-        && is_plausible_hostname(host_part)
+        && is_plausible_hostname(clean_host)
+        && !has_all_numeric_last_label(clean_host)
     {
-        let scheme = if p == 443 { "https" } else { "http" };
+        let scheme = if p == 443 {
+            "https"
+        } else {
+            non_loopback_port_scheme.as_str()
+        };
         let candidate = format!("{scheme}://{trimmed}");
         return sanitize_external_http_url(&candidate).map(Some);
     }
 
-    if has_valid_domain_tld(host_part) {
+    if has_valid_domain_tld(clean_host) {
         let candidate = format!("https://{trimmed}");
         return sanitize_external_http_url(&candidate).map(Some);
     }
@@ -652,6 +787,151 @@ mod tests {
         assert_eq!(
             userinfo_phish.host, "phishing.evil.example",
             "userinfo prefix never spoofs WebOrigin host"
+        );
+    }
+
+    #[test]
+    fn normalizes_trailing_dot_fqdn_and_isolates_localhost_local_and_bare_dot() {
+        for invalid in [
+            "https://.",
+            "https://./",
+            "https://..",
+            "https://example.com../",
+            "https://.example.com/",
+            "https://example..com/",
+        ] {
+            assert!(
+                sanitize_external_http_url(invalid).is_err(),
+                "invalid dot/trailing-dot host must be rejected: {invalid}"
+            );
+            assert!(
+                WebOrigin::from_url_str(invalid).is_none(),
+                "WebOrigin must reject invalid dot host: {invalid}"
+            );
+        }
+
+        assert_eq!(
+            sanitize_external_http_url("https://Example.COM./login?x=1").unwrap(),
+            "https://example.com/login?x=1",
+            "FQDN trailing dot must be stripped during canonicalization"
+        );
+        let fqdn_origin = WebOrigin::from_url_str("https://sub.example.co.jp./path").unwrap();
+        assert_eq!(
+            fqdn_origin.host, "sub.example.co.jp",
+            "WebOrigin strips trailing dot from non-IP hostname"
+        );
+        assert_eq!(
+            fqdn_origin.registrable_domain().as_deref(),
+            Some("example.co.jp"),
+            "PSL resolves normalized FQDN"
+        );
+
+        let local_a = WebOrigin::from_url_str("https://a.service.localhost./").unwrap();
+        let local_b = WebOrigin::from_url_str("https://b.service.localhost./").unwrap();
+        assert!(
+            local_a.is_loopback() && local_b.is_loopback(),
+            "trailing-dot .localhost. subdomains must be recognized as loopback"
+        );
+        assert_eq!(
+            local_a.registrable_domain(),
+            None,
+            "a.service.localhost. must have no registrable domain"
+        );
+        assert_eq!(
+            local_b.registrable_domain(),
+            None,
+            "b.service.localhost. must have no registrable domain"
+        );
+        assert_ne!(
+            local_a.host, local_b.host,
+            "distinct .localhost. services remain distinct hosts"
+        );
+
+        let root_localhost = WebOrigin::from_url_str("http://localhost.:3000/").unwrap();
+        assert_eq!(
+            root_localhost.host, "localhost",
+            "localhost. normalizes to localhost"
+        );
+        assert!(
+            root_localhost.is_loopback(),
+            "localhost. is recognized as loopback"
+        );
+        assert_eq!(
+            normalize_user_input("localhost.").unwrap(),
+            NavigationTarget::Url("http://localhost/".into()),
+            "bare localhost. completes to http://localhost/"
+        );
+        assert_eq!(
+            normalize_user_input("example.com./path").unwrap(),
+            NavigationTarget::Url("https://example.com/path".into()),
+            "bare FQDN with trailing dot completes to canonical https URL"
+        );
+
+        let mdns_a = WebOrigin::from_url_str("https://a.nas.local./").unwrap();
+        let mdns_b = WebOrigin::from_url_str("https://b.nas.local./").unwrap();
+        assert_eq!(
+            mdns_a.registrable_domain(),
+            None,
+            "trailing-dot .local. host must not produce PSL registrable domain"
+        );
+        assert_eq!(
+            mdns_b.registrable_domain(),
+            None,
+            "trailing-dot .local. sibling must not produce PSL registrable domain"
+        );
+    }
+
+    #[test]
+    fn validates_custom_search_template_scheme_and_placeholder_fallback() {
+        for bad_tpl in [
+            "javascript:alert('{query}')",
+            "  JaVaScRiPt:alert('{query}')",
+            "javascript:alert(1)",
+            "data:text/html,{query}",
+            "file:///etc/{query}",
+            "ftp://files.example.com/{query}",
+        ] {
+            assert!(
+                matches!(
+                    normalize_user_input_with_search("rust wkwebview", bad_tpl),
+                    Err(UrlInputError::BlockedScheme(_))
+                ),
+                "non-HTTP(S) search_template must be rejected: {bad_tpl}"
+            );
+        }
+
+        let fallback_no_placeholder =
+            normalize_user_input_with_search("rust wkwebview", "https://search.example.com/search")
+                .unwrap();
+        assert_eq!(
+            fallback_no_placeholder,
+            NavigationTarget::Search {
+                query: "rust wkwebview".into(),
+                url: "https://duckduckgo.com/?q=rust+wkwebview".into(),
+            },
+            "template missing {{query}} placeholder must substitute DEFAULT_SEARCH_TEMPLATE cleanly"
+        );
+
+        let fallback_empty_tpl = normalize_user_input_with_search("rust wkwebview", "").unwrap();
+        assert_eq!(
+            fallback_empty_tpl,
+            NavigationTarget::Search {
+                query: "rust wkwebview".into(),
+                url: "https://duckduckgo.com/?q=rust+wkwebview".into(),
+            },
+            "empty search_template must fall back to DEFAULT_SEARCH_TEMPLATE without leftover {{query}}"
+        );
+
+        let custom_valid =
+            normalize_user_input_with_search("rust wkwebview", "https://kagi.com/search?q={query}")
+                .unwrap();
+        assert_eq!(
+            custom_valid,
+            NavigationTarget::Search {
+                query: "rust wkwebview".into(),
+                url: "https://kagi.com/search?q=rust+wkwebview".into(),
+            },
+            "valid HTTPS custom search_template substitutes encoded query"
         );
     }
 }

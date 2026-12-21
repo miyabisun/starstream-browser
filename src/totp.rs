@@ -168,6 +168,39 @@ fn validate_totp_params(digits: u8, period: u32) -> Result<(), TotpError> {
     Ok(())
 }
 
+const fn from_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(10 + (byte - b'a')),
+        b'A'..=b'F' => Some(10 + (byte - b'A')),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 3986 percent-encoded path segments without treating `+` as space or `&` as a separator.
+fn percent_decode_rfc3986(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                from_hex_nibble(bytes[idx + 1]),
+                from_hex_nibble(bytes[idx + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 impl TotpGenerator {
     pub fn from_raw_secret(
         mut secret: Vec<u8>,
@@ -219,11 +252,8 @@ impl TotpGenerator {
             return Err(TotpError::UnsupportedOtpType(otp_type.to_ascii_lowercase()));
         }
 
-        let decoded_label: Option<String> = (!raw_label.is_empty()).then(|| {
-            url::form_urlencoded::parse(format!("l={raw_label}").as_bytes())
-                .next()
-                .map_or_else(|| raw_label.to_owned(), |(_, v)| v.into_owned())
-        });
+        let decoded_label: Option<String> =
+            (!raw_label.is_empty()).then(|| percent_decode_rfc3986(raw_label));
 
         let (label_issuer, account_name) = match decoded_label.as_deref() {
             Some(lbl) => match lbl.split_once(':') {
@@ -481,6 +511,36 @@ mod tests {
         assert!(
             !dbg.contains("JBSWY3DPEHPK3PXP") && !dbg.contains("72"),
             "Debug output must never expose secret material: {dbg}"
+        );
+    }
+
+    #[test]
+    fn decodes_rfc3986_path_labels_preserving_ampersand_and_plus() {
+        let literal_uri =
+            "otpauth://totp/AT&T:alice+work@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let parsed_literal = TotpGenerator::parse(literal_uri).unwrap();
+        assert_eq!(
+            parsed_literal.issuer(),
+            Some("AT&T"),
+            "literal ampersand in path label issuer must not truncate label"
+        );
+        assert_eq!(
+            parsed_literal.account_name(),
+            Some("alice+work@example.com"),
+            "literal plus in path label account must not turn into space"
+        );
+
+        let encoded_uri = "otpauth://totp/AT%26T%3A%20alice%2Bwork%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let parsed_encoded = TotpGenerator::parse(encoded_uri).unwrap();
+        assert_eq!(
+            parsed_encoded.issuer(),
+            Some("AT&T"),
+            "percent-encoded ampersand and colon in path label must decode via RFC 3986"
+        );
+        assert_eq!(
+            parsed_encoded.account_name(),
+            Some("alice+work@example.com"),
+            "percent-encoded plus in path label must decode to literal +"
         );
     }
 }

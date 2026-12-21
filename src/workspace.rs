@@ -317,20 +317,27 @@ impl WorkspaceRegistry {
         if self.workspace(workspace_id).is_none() {
             return Err(WorkspaceError::NotFound(workspace_id));
         }
-        if let Some(existing_win) = self.window_for_workspace(workspace_id)
-            && existing_win != window_id
-        {
+        if let Some(existing_win) = self.window_for_workspace(workspace_id) {
             return Ok(WorkspaceWindowAction::FocusExisting {
                 window_id: existing_win,
                 workspace_id,
             });
         }
-        self.open_windows.insert(window_id, workspace_id);
+        if let Some(previous_ws_id) = self.open_windows.insert(window_id, workspace_id)
+            && previous_ws_id != workspace_id
+            && let Some(prev_ws) = self.workspace_mut(previous_ws_id)
+        {
+            let _ = prev_ws.tabs_mut().prepare_cold_restore();
+        }
         Ok(WorkspaceWindowAction::OpenNewWindow { workspace_id })
     }
 
     pub fn unbind_window(&mut self, window_id: WindowId) -> Option<Uuid> {
-        self.open_windows.remove(&window_id)
+        let removed_ws_id = self.open_windows.remove(&window_id)?;
+        if let Some(ws) = self.workspace_mut(removed_ws_id) {
+            let _ = ws.tabs_mut().prepare_cold_restore();
+        }
+        Some(removed_ws_id)
     }
 
     pub fn window_for_workspace(&self, workspace_id: Uuid) -> Option<WindowId> {
@@ -509,6 +516,62 @@ mod tests {
             reg.plan_window_for_workspace(ws_a).unwrap(),
             WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
             "closed window releases Workspace for future open"
+        );
+    }
+
+    #[test]
+    fn idempotent_bind_window_returns_focus_existing_and_unbind_suspends_inactive_tabs() {
+        let mut reg = WorkspaceRegistry::new();
+        let ws_a = reg.workspaces()[0].id();
+
+        {
+            let ws = reg.workspace_mut(ws_a).unwrap();
+            let t0 = ws.active_tab_id();
+            ws.tabs_mut()
+                .update_url(t0, "https://first.example.com/")
+                .unwrap();
+            let t1 = ws
+                .tabs_mut()
+                .open_tab("https://second.example.com/")
+                .unwrap()
+                .active_tab_id;
+            ws.tabs_mut().update_loading(t1, true).unwrap();
+            ws.tabs_mut().update_history_state(t1, true, true).unwrap();
+            assert_eq!(
+                ws.tabs().live_webview_count(),
+                2,
+                "two tabs are Live while Workspace window is open"
+            );
+        }
+
+        assert_eq!(
+            reg.bind_window(WindowId(10), ws_a).unwrap(),
+            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
+            "first bind opens new window"
+        );
+        assert_eq!(
+            reg.bind_window(WindowId(10), ws_a).unwrap(),
+            WorkspaceWindowAction::FocusExisting {
+                window_id: WindowId(10),
+                workspace_id: ws_a,
+            },
+            "re-binding the same (window_id, workspace_id) returns FocusExisting idempotently"
+        );
+
+        assert_eq!(
+            reg.unbind_window(WindowId(10)),
+            Some(ws_a),
+            "unbind returns unbound Workspace ID"
+        );
+        let ws = reg.workspace(ws_a).unwrap();
+        assert_eq!(
+            ws.tabs().live_webview_count(),
+            1,
+            "unbinding window suspends non-active tabs so only active tab remains Live for cold restore"
+        );
+        assert!(
+            !ws.tabs().active_tab().is_loading && !ws.tabs().active_tab().can_go_back,
+            "unbinding window clears transient WebView loading/history flags"
         );
     }
 }
