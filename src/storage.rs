@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     theme::ThemeMode,
+    url_input::{SearchEnginePreset, effective_search_template, validate_custom_search_template},
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, VaultwardenClient,
     },
@@ -27,6 +28,10 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 pub struct PersistedBrowserState {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub search_engine_preset: SearchEnginePreset,
+    #[serde(default)]
+    pub custom_search_template: Option<String>,
     #[serde(default)]
     pub bitwarden_region: BitwardenRegion,
     #[serde(default)]
@@ -45,6 +50,8 @@ impl Default for PersistedBrowserState {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             theme_mode: ThemeMode::default(),
+            search_engine_preset: SearchEnginePreset::default(),
+            custom_search_template: None,
             bitwarden_region: BitwardenRegion::Us,
             use_custom_server: false,
             custom_server_url: None,
@@ -56,6 +63,13 @@ impl Default for PersistedBrowserState {
 }
 
 impl PersistedBrowserState {
+    pub fn effective_search_template(&self) -> String {
+        effective_search_template(
+            self.search_engine_preset,
+            self.custom_search_template.as_deref(),
+        )
+    }
+
     pub fn effective_server_url(&self) -> &str {
         if self.use_custom_server {
             self.custom_server_url
@@ -138,6 +152,10 @@ pub fn save_state_atomic(path: &Path, state: &PersistedBrowserState) -> Result<(
 struct RawPersistedBrowserState {
     schema_version: u32,
     theme_mode: ThemeMode,
+    #[serde(default)]
+    search_engine_preset: serde_json::Value,
+    #[serde(default)]
+    custom_search_template: serde_json::Value,
     #[serde(default)]
     bitwarden_region: Option<BitwardenRegion>,
     #[serde(default)]
@@ -227,7 +245,19 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         .validate_invariants()
         .map_err(StorageError::Corrupted)?;
 
+    let custom_search_template = raw
+        .custom_search_template
+        .as_str()
+        .and_then(|raw| validate_custom_search_template(raw).ok());
+    let mut search_engine_preset =
+        serde_json::from_value(raw.search_engine_preset).unwrap_or_default();
+    if search_engine_preset == SearchEnginePreset::Custom && custom_search_template.is_none() {
+        search_engine_preset = SearchEnginePreset::Google;
+    }
+
     Ok(PersistedBrowserState {
+        search_engine_preset,
+        custom_search_template,
         schema_version: CURRENT_SCHEMA_VERSION,
         theme_mode: raw.theme_mode,
         bitwarden_region,
@@ -268,6 +298,30 @@ mod tests {
         assert!(!fresh.use_custom_server);
         assert_eq!(fresh.custom_server_url, None);
         assert_eq!(fresh.effective_server_url(), "https://vault.bitwarden.com");
+    }
+
+    #[test]
+    fn search_settings_load_legacy_and_tampered_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut json = serde_json::json!({"schema_version":2,"theme_mode":"auto","registry":WorkspaceRegistry::new()});
+        let load = |value: &serde_json::Value| {
+            fs::write(&path, value.to_string()).unwrap();
+            load_state(&path).unwrap()
+        };
+        let legacy = load(&json);
+        assert_eq!(legacy.search_engine_preset, SearchEnginePreset::Google);
+        assert_eq!(legacy.custom_search_template, None);
+        json["search_engine_preset"] = "custom".into();
+        json["custom_search_template"] = "file:///{query}".into();
+        let invalid = load(&json);
+        assert_eq!(invalid.search_engine_preset, SearchEnginePreset::Google);
+        assert_eq!(invalid.custom_search_template, None);
+        json["custom_search_template"] = " https://example.com/{query} ".into();
+        assert_eq!(
+            load(&json).effective_search_template(),
+            "https://example.com/{query}"
+        );
     }
 
     #[test]

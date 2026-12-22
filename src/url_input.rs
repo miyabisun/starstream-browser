@@ -1,5 +1,6 @@
 //! Address-bar URL normalization, dangerous scheme filtering, and origin / `eTLD+1` extraction.
 
+use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr},
@@ -7,7 +8,48 @@ use std::{
 use url::Url;
 
 pub const BLANK_URL: &str = "about:blank";
-pub const DEFAULT_SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
+pub const GOOGLE_SEARCH_TEMPLATE: &str = "https://www.google.com/search?q={query}";
+pub const DUCKDUCKGO_SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
+pub const DEFAULT_SEARCH_TEMPLATE: &str = GOOGLE_SEARCH_TEMPLATE;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEnginePreset {
+    #[default]
+    Google,
+    DuckDuckGo,
+    Custom,
+}
+
+pub fn validate_custom_search_template(raw: &str) -> Result<String, UrlInputError> {
+    let template = raw.trim();
+    if template.is_empty() {
+        return Err(UrlInputError::Empty);
+    }
+    if !template.contains("{query}") || raw.chars().any(char::is_control) {
+        return Err(UrlInputError::InvalidUrl(
+            "expected a search URL containing {query} without control characters".into(),
+        ));
+    }
+    if template
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.starts_with(['/', '\\']))
+    {
+        return Err(UrlInputError::InvalidUrl("missing host".into()));
+    }
+    sanitize_external_http_url(&template.replace("{query}", "probe"))?;
+    Ok(template.to_owned())
+}
+
+pub fn effective_search_template(preset: SearchEnginePreset, custom: Option<&str>) -> String {
+    match preset {
+        SearchEnginePreset::Google => GOOGLE_SEARCH_TEMPLATE.into(),
+        SearchEnginePreset::DuckDuckGo => DUCKDUCKGO_SEARCH_TEMPLATE.into(),
+        SearchEnginePreset::Custom => custom
+            .and_then(|s| validate_custom_search_template(s).ok())
+            .unwrap_or_else(|| DEFAULT_SEARCH_TEMPLATE.into()),
+    }
+}
 
 const ALWAYS_BLOCKED_SCHEMES: &[&str] = &[
     "javascript",
@@ -331,8 +373,7 @@ fn resolve_search_template(search_template: &str) -> Result<&str, UrlInputError>
         return Err(UrlInputError::BlockedScheme(blocked));
     }
     if trimmed.contains("{query}") {
-        let probe = trimmed.replace("{query}", "probe");
-        let _ = sanitize_external_http_url(&probe)?;
+        validate_custom_search_template(trimmed)?;
         Ok(trimmed)
     } else {
         let _ = sanitize_external_http_url(trimmed)?;
@@ -803,13 +844,59 @@ mod tests {
     }
 
     #[test]
+    fn search_presets_validate_and_fall_back_safely() {
+        use SearchEnginePreset::{Custom, DuckDuckGo, Google};
+        assert_eq!(
+            effective_search_template(Google, None),
+            "https://www.google.com/search?q={query}"
+        );
+        assert_eq!(
+            effective_search_template(DuckDuckGo, None),
+            "https://duckduckgo.com/?q={query}"
+        );
+        assert_eq!(
+            effective_search_template(Custom, None),
+            GOOGLE_SEARCH_TEMPLATE
+        );
+        for raw in [
+            "",
+            "  ",
+            "https://example.com/",
+            "javascript:{query}",
+            "file:///{query}",
+            "data:,{query}",
+            "https://?q={query}",
+            "https:///search?q={query}",
+            "https://host/\n{query}",
+        ] {
+            assert!(
+                validate_custom_search_template(raw).is_err(),
+                "accepted {raw:?}"
+            );
+            assert_eq!(
+                effective_search_template(Custom, Some(raw)),
+                GOOGLE_SEARCH_TEMPLATE
+            );
+        }
+        for raw in [
+            "https://example.com/search?q={query}",
+            "http://localhost:3000/{query}",
+        ] {
+            assert_eq!(
+                effective_search_template(Custom, Some(&format!(" {raw} "))),
+                raw
+            );
+        }
+    }
+
+    #[test]
     fn falls_back_to_search_for_queries_and_keywords() {
         let res = normalize_user_input("rust wkwebview datastore").unwrap();
         assert_eq!(
             res,
             NavigationTarget::Search {
                 query: "rust wkwebview datastore".into(),
-                url: "https://duckduckgo.com/?q=rust+wkwebview+datastore".into(),
+                url: "https://www.google.com/search?q=rust+wkwebview+datastore".into(),
             },
             "multi-word query falls back to search URL"
         );
@@ -1035,7 +1122,7 @@ mod tests {
             fallback_no_placeholder,
             NavigationTarget::Search {
                 query: "rust wkwebview".into(),
-                url: "https://duckduckgo.com/?q=rust+wkwebview".into(),
+                url: "https://www.google.com/search?q=rust+wkwebview".into(),
             },
             "template missing {{query}} placeholder must substitute DEFAULT_SEARCH_TEMPLATE cleanly"
         );
@@ -1045,7 +1132,7 @@ mod tests {
             fallback_empty_tpl,
             NavigationTarget::Search {
                 query: "rust wkwebview".into(),
-                url: "https://duckduckgo.com/?q=rust+wkwebview".into(),
+                url: "https://www.google.com/search?q=rust+wkwebview".into(),
             },
             "empty search_template must fall back to DEFAULT_SEARCH_TEMPLATE without leftover {{query}}"
         );

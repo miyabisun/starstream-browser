@@ -3890,8 +3890,12 @@ int main(int argc, char **argv) {
 }
 
 fn settings_probe(w: WindowId, action: u32) -> Result<(), String> {
-    // SAFETY: Invokes native controls on the smoke window on the main thread.
-    if unsafe { super::ss_macos_settings_probe(w.0, action) } {
+    settings_probe_value(w, action, c"")
+}
+
+fn settings_probe_value(w: WindowId, action: u32, value: &std::ffi::CStr) -> Result<(), String> {
+    // SAFETY: The main-thread probe reads the live C string synchronously.
+    if unsafe { super::ss_macos_settings_probe(w.0, action, value.as_ptr()) } {
         Ok(())
     } else {
         Err(format!("settings action {action} failed"))
@@ -3909,6 +3913,44 @@ fn update_view(w: WindowId) -> Result<crate::controller::WindowViewModel, String
     }
     Err("update timed out".into())
 }
+fn verify_search_settings(w: WindowId, env: &SmokeEnv) -> Result<(), String> {
+    use crate::url_input::SearchEnginePreset::{Custom, DuckDuckGo, Google};
+    let active = || with_controller(|c| c.persisted().search_engine_preset);
+    if active() != Some(Google) {
+        return Err("wrong initial search engine".into());
+    }
+    settings_probe(w, 13)?;
+    if update_view(w)?.settings.search_engine_preset != DuckDuckGo {
+        return Err("DuckDuckGo selection failed".into());
+    }
+    settings_probe(w, 14)?;
+    settings_probe_value(w, 15, c"file:///{query}")?;
+    settings_probe(w, 16)?;
+    if active() != Some(DuckDuckGo) || update_view(w)?.settings.search_error.is_empty() {
+        return Err("invalid search template changed the engine or lacked feedback".into());
+    }
+    let template =
+        CString::new(format!("{}/search?q={{query}}", env.origin_a)).map_err(|e| e.to_string())?;
+    settings_probe_value(w, 15, &template)?;
+    if active() != Some(Custom) || !update_view(w)?.settings.search_error.is_empty() {
+        return Err("loopback search template save failed".into());
+    }
+    super::ss_rust_on_address_submitted(w.0, c"starstream search".as_ptr());
+    wait_until_loaded(w, 4000);
+    let target = "/search?q=starstream+search";
+    if !env.has_origin_a_hit(target)
+        || eval_js(w, active_tab_of(w)?, "location.href") != format!("{}{target}", env.origin_a)
+    {
+        return Err("custom search navigation failed".into());
+    }
+    settings_probe(w, 1)?;
+    settings_probe(w, 12)?;
+    if active() != Some(Google) {
+        return Err("Google reset failed".into());
+    }
+    settings_probe(w, 17)
+}
+
 fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let windows = with_controller(AppController::open_window_ids).unwrap_or_default();
     if windows.len() < 2 {
@@ -3943,9 +3985,12 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
             unsafe {
                 ss_macos_window_set_content_size(w.0, width, height);
             }
+            sync_window_ui_now(w);
+            settings_probe(w, 17)?;
             capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
         }
     }
+    verify_search_settings(w, env)?;
     settings_probe(w, 6)?;
     if update_view(w)?.workspace_name != "Settings Probe" {
         return Err("settings rename failed".into());

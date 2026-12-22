@@ -23,7 +23,7 @@ use crate::{
     theme::{SystemAppearance, ThemeMode},
     ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
     updater::{BASE, Release, Staged, Updater, UpdaterError},
-    url_input::sanitize_navigable_url,
+    url_input::{SearchEnginePreset, sanitize_navigable_url},
     vaultwarden::{SecretString, VaultError, VaultwardenVault},
     workspace::{WindowId, WindowRect},
 };
@@ -47,7 +47,7 @@ unsafe extern "C" {
     fn ss_macos_set_background_smoke_mode(enabled: bool);
     fn ss_macos_frontmost_app_pid() -> i32;
     fn ss_macos_focus_changes() -> u32;
-    fn ss_macos_settings_probe(win: u64, action: u32) -> bool;
+    fn ss_macos_settings_probe(win: u64, action: u32, value: *const c_char) -> bool;
     pub(crate) fn ss_macos_app_init() -> bool;
     pub(crate) fn ss_macos_app_run();
     pub(crate) fn ss_macos_app_teardown();
@@ -1311,6 +1311,29 @@ pub extern "C" fn ss_rust_on_autofill_finished(
         with_controller_mut(|ctrl| ctrl.record_autofill_report(WindowId(win_id), &report))
             .unwrap_or_default();
     execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_settings_set_search_engine(win: u64, index: u32) {
+    let preset = match index {
+        0 => SearchEnginePreset::Google,
+        1 => SearchEnginePreset::DuckDuckGo,
+        2 => SearchEnginePreset::Custom,
+        _ => return,
+    };
+    execute_effects(
+        with_controller_mut(|c| c.set_search_engine_preset(WindowId(win), preset))
+            .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_settings_save_custom_search(win: u64, value: *const c_char) {
+    let raw = cstr_to_str(value).unwrap_or_default();
+    execute_effects(
+        with_controller_mut(|c| c.save_custom_search_template(WindowId(win), raw))
+            .unwrap_or_default(),
+    );
 }
 
 #[unsafe(no_mangle)]

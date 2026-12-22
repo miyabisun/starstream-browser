@@ -21,7 +21,9 @@ use crate::{
         ActiveOverlay, ButtonTier, ChromeLayout, RectF, ReloadStopSlot, ShortcutCommand,
         SidebarEntrySpec, resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
     },
-    url_input::normalize_user_input,
+    url_input::{
+        SearchEnginePreset, normalize_user_input_with_search, validate_custom_search_template,
+    },
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, MatchedVaultItem,
         VaultError, VaultwardenClient, VaultwardenVault,
@@ -184,11 +186,20 @@ enum SessionNotice {
     NavigationError(TabId, String),
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum SearchEdit {
+    #[default]
+    Inactive,
+    Editing,
+    Invalid,
+}
+
 #[derive(Default)]
 struct WindowSession {
     live: Option<WindowLiveState>,
     window_rect: WindowRect,
     settings_open: bool,
+    search_edit: SearchEdit,
     overlay: ActiveOverlay,
     workspace_sheet_focus_create: bool,
     pending_delete_workspace_id: Option<Uuid>,
@@ -460,6 +471,9 @@ pub struct VaultCandidateViewModel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
+    pub search_engine_preset: SearchEnginePreset,
+    pub custom_search_template: Option<String>,
+    pub search_error: String,
     pub version: String,
     pub preferred_folder: String,
     pub release: Option<crate::updater::Release>,
@@ -694,7 +708,9 @@ impl AppController {
             .or_default()
             .pending_delete_workspace_id = None;
         let effects = self.dismiss_overlay(w);
-        self.sessions.entry(w).or_default().settings_open = true;
+        let session = self.sessions.entry(w).or_default();
+        session.settings_open = true;
+        session.search_edit = SearchEdit::Inactive;
         effects
     }
 
@@ -874,6 +890,42 @@ impl AppController {
             }
         }
         vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn set_search_engine_preset(
+        &mut self,
+        window_id: WindowId,
+        preset: SearchEnginePreset,
+    ) -> Vec<PlatformEffect> {
+        let Some(session) = self.sessions.get_mut(&window_id) else {
+            return Vec::new();
+        };
+        if preset == SearchEnginePreset::Custom && self.persisted.custom_search_template.is_none() {
+            session.search_edit = SearchEdit::Editing;
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        self.persisted.search_engine_preset = preset;
+        for session in self.sessions.values_mut() {
+            session.search_edit = SearchEdit::Inactive;
+        }
+        self.persist();
+        self.sync_all_windows_effects()
+    }
+
+    pub fn save_custom_search_template(
+        &mut self,
+        window_id: WindowId,
+        raw_template: &str,
+    ) -> Vec<PlatformEffect> {
+        let Some(session) = self.sessions.get_mut(&window_id) else {
+            return Vec::new();
+        };
+        let Ok(template) = validate_custom_search_template(raw_template) else {
+            session.search_edit = SearchEdit::Invalid;
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        };
+        self.persisted.custom_search_template = Some(template);
+        self.set_search_engine_preset(window_id, SearchEnginePreset::Custom)
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode) -> Vec<PlatformEffect> {
@@ -1398,7 +1450,10 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
-        let target_url = match normalize_user_input(raw_input) {
+        let target_url = match normalize_user_input_with_search(
+            raw_input,
+            &self.persisted.effective_search_template(),
+        ) {
             Ok(target) => target.into_url(),
             Err(err) => {
                 self.set_window_notice(
@@ -2435,6 +2490,17 @@ impl AppController {
         folder: Option<&str>,
     ) -> SettingsPaneViewModel {
         SettingsPaneViewModel {
+            search_engine_preset: if session.search_edit == SearchEdit::Inactive {
+                self.persisted.search_engine_preset
+            } else {
+                SearchEnginePreset::Custom
+            },
+            custom_search_template: self.persisted.custom_search_template.clone(),
+            search_error: if session.search_edit == SearchEdit::Invalid {
+                "{query} を含む有効な HTTP または HTTPS の URL を入力してください。".into()
+            } else {
+                String::new()
+            },
             version: format!("v{}", crate::version()),
             preferred_folder: folder.unwrap_or_default().into(),
             update_primary: session.settings_open
@@ -4245,6 +4311,74 @@ mod tests {
         let vm_after_explicit_close = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
         assert_eq!(vm_after_explicit_close.tabs.len(), 2);
         assert!(vm_after_explicit_close.pinned_divider_rect.is_none());
+    }
+
+    #[test]
+    fn search_settings_sync_only_after_valid_save() {
+        use SearchEnginePreset::{Custom, DuckDuckGo, Google};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let (a, b) = (WindowId(1), WindowId(2));
+        c.open_new_window(Some(a));
+        let settings =
+            |c: &AppController, w| c.build_window_view_model(w, 800., 560.).unwrap().settings;
+        let check_sync = |effects: Vec<PlatformEffect>| {
+            for w in [a, b] {
+                assert!(
+                    effects.iter().any(
+                        |e| matches!(e,PlatformEffect::SyncWindowUi{window_id} if *window_id==w)
+                    ),
+                    "missing window {w:?}"
+                );
+            }
+        };
+        check_sync(c.set_search_engine_preset(a, DuckDuckGo));
+        c.set_search_engine_preset(a, Custom);
+        assert_eq!(settings(&c, a).search_engine_preset, Custom);
+        assert_eq!(settings(&c, b).search_engine_preset, DuckDuckGo);
+        c.save_custom_search_template(a, "file:///{query}");
+        assert!(
+            !settings(&c, a).search_error.is_empty(),
+            "invalid template needs feedback"
+        );
+        assert_eq!(
+            crate::storage::load_state(&path)
+                .unwrap()
+                .search_engine_preset,
+            DuckDuckGo
+        );
+        assert!(
+            matches!(&c.submit_address_bar(b,"two words")[0],PlatformEffect::WebViewNavigate{url,..} if url=="https://duckduckgo.com/?q=two+words"),
+            "unsaved edit must not switch engines"
+        );
+        check_sync(c.save_custom_search_template(a, " http://localhost/search?q={query} "));
+        assert_eq!(settings(&c, b).search_engine_preset, Custom);
+        c.save_custom_search_template(a, "invalid");
+        assert_eq!(
+            crate::storage::load_state(&path)
+                .unwrap()
+                .effective_search_template(),
+            "http://localhost/search?q={query}"
+        );
+        assert!(
+            matches!(&c.submit_address_bar(b,"a & b")[0],PlatformEffect::WebViewNavigate{url,..} if url=="http://localhost/search?q=a+%26+b"),
+            "custom query must be encoded"
+        );
+        check_sync(c.set_search_engine_preset(b, Google));
+        assert!(
+            settings(&c, a).search_error.is_empty(),
+            "switch clears errors"
+        );
+        assert_eq!(settings(&c, a).search_engine_preset, Google);
+        check_sync(c.set_search_engine_preset(a, Custom));
+        assert_eq!(
+            crate::storage::load_state(&path)
+                .unwrap()
+                .search_engine_preset,
+            Custom
+        );
     }
 
     #[test]

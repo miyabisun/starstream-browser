@@ -191,8 +191,9 @@ components:
 
 1. **アップデートとリリースノート**。GitHub API を使わず、`releases/latest` と `releases.atom` で更新を確認する。更新があると全窓のハンバーガーボタンを `warning-subtle` 面に変え、枠、三本線、右上のドットを `warning` で描く。設定には新バージョン、スクロールできる変更点、Primary の「今すぐ更新して再起動」を直接表示する。更新がないときの「アップデートを確認」は Secondary。処理中は再操作を無効にし、SHA-256 の不一致などはカード内に `danger` で示す。
 2. **外観テーマ**。Sumi、Yuki、自動の選択には Secondary の選択状態を使う。
-3. **Bitwarden**。全 Workspace 共通の接続先と施錠状態を示す。解錠と接続管理は Secondary、施錠は Destructive とする。
-4. **現在の Workspace**。名前と優先フォルダを編集できる。保存と管理シートを開く操作は Secondary とする。
+3. **検索エンジン**。Google（既定）、DuckDuckGo、カスタムから 1 つを選ぶ。選択状態は外観テーマと同じ Secondary で示す。カスタムを選ぶと「検索 URL テンプレート（{query} を含む）」の入力欄と Secondary の「検索設定を保存」を表示する。入力エラーはカード内に `danger` で示す。
+4. **Bitwarden**。全 Workspace 共通の接続先と施錠状態を示す。解錠と接続管理は Secondary、施錠は Destructive とする。
+5. **現在の Workspace**。名前と優先フォルダを編集できる。保存と管理シートを開く操作は Secondary とする。
 
 更新の主操作がある間はツールバーの解錠・自動入力を Secondary にする。シートを開くと更新ボタンも Secondary になり、シートだけが Primary を使える。
 

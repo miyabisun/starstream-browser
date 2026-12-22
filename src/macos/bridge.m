@@ -12,6 +12,8 @@
 #include <string.h>
 
 // --- Callbacks implemented in Rust (`src/macos/mod.rs`) ---
+extern void ss_rust_settings_set_search_engine(uint64_t, uint32_t);
+extern void ss_rust_settings_save_custom_search(uint64_t, const char *);
 extern void ss_rust_settings_save(uint64_t, const char *, const char *);
 extern void ss_rust_update_ready(void);
 extern void ss_rust_on_app_will_terminate(void);
@@ -1470,7 +1472,11 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property(nonatomic,strong) SSButton *saveButton;
 @property(nonatomic,strong) SSInputBoxView *nameBox;
 @property(nonatomic,strong) SSInputBoxView *folderBox;
-@property(nonatomic,strong) NSMutableArray<SSButton *> *themes;
+@property(nonatomic,strong) NSArray<SSButton *> *themes;
+@property(nonatomic,strong) NSArray<SSButton *> *engines;
+@property(nonatomic,strong) SSInputBoxView *searchBox;
+@property(nonatomic,strong) SSButton *saveSearchButton;
+@property(nonatomic,strong) NSTextField *searchError;
 @property(nonatomic,strong) NSArray *projection;
 @property(nonatomic,strong) SSPalette *palette;
 @end
@@ -1511,6 +1517,21 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     return box;
 }
 
+- (NSArray<SSButton *> *)choices:(NSArray<NSString *> *)titles in:(NSView *)card
+                           keys:(NSArray<NSString *> *)keys selected:(NSString *)selected
+                         action:(void (^)(uint32_t))action {
+    NSMutableArray<SSButton *> *buttons = [NSMutableArray array];
+    CGFloat segment = floor((card.bounds.size.width-40-16)/3);
+    for (uint32_t i=0; i<3; i++) {
+        SSButton *button = [self button:titles[i] in:card
+            frame:NSMakeRect(20+i*(segment+8),50,segment,34) tier:SSButtonTierSecondary
+            action:^{ action(i); }];
+        button.selectedChoice = [selected isEqual:keys[i]];
+        [buttons addObject:button];
+    }
+    return buttons;
+}
+
 - (void)render:(NSDictionary *)vm width:(CGFloat)width palette:(SSPalette *)p {
     NSDictionary *settings = vm[@"settings"], *vault = vm[@"vault"];
     NSArray *projection = @[settings,vm[@"theme_mode"],vm[@"workspace_name"],vault, @(width),@(p.isDark)];
@@ -1520,6 +1541,11 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
         [self.projection[0][@"preferred_folder"] isEqual:folder]) {
         name = self.nameBox.textField.stringValue;
         folder = self.folderBox.textField.stringValue;
+    }
+    id saved = settings[@"custom_search_template"];
+    NSString *search = [saved isKindOfClass:NSString.class] ? saved : @"";
+    if (self.searchBox && [self.projection[0][@"custom_search_template"] isEqual:saved]) {
+        search = self.searchBox.textField.stringValue;
     }
     self.projection = projection;
     self.palette = p;
@@ -1564,17 +1590,47 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 
     y += h+24;
     card = [self card:@"外観テーマ" frame:NSMakeRect(x,y,w,104)];
-    self.themes = [NSMutableArray array];
-    CGFloat segment = floor((inner-16)/3);
-    for (uint32_t i=0; i<3; i++) {
-        SSButton *button = [self button:@[@"Sumi（暗色）",@"Yuki（明色）",@"自動（OS 追従）"][i]
-            in:card frame:NSMakeRect(20+i*(segment+8),50,segment,34) tier:SSButtonTierSecondary
-            action:^{ ss_rust_on_menu_theme(i); }];
-        button.selectedChoice = [vm[@"theme_mode"] isEqual:@[@"sumi",@"yuki",@"auto"][i]];
-        [self.themes addObject:button];
-    }
+    self.themes = [self choices:@[@"Sumi（暗色）",@"Yuki（明色）",@"自動（OS 追従）"] in:card
+        keys:@[@"sumi",@"yuki",@"auto"] selected:vm[@"theme_mode"]
+        action:^(uint32_t i){ ss_rust_on_menu_theme(i); }];
 
     y += 128;
+    __weak SSSettingsPaneView *weakPane = self;
+    NSString *engine = settings[@"search_engine_preset"];
+    BOOL custom = [engine isEqual:@"custom"];
+    NSString *message = settings[@"search_error"];
+    BOOL revealSearch = custom && self.searchBox == nil && self.engines != nil;
+    BOOL revealError = message.length && !self.searchError;
+    self.searchBox = nil;
+    self.saveSearchButton = nil;
+    self.searchError = nil;
+    h = custom ? 224 : 104;
+    if (custom && message.length) {
+        self.searchError = ssMakeWrappingLabel(NSMakeRect(20,162,inner,20),message,14,NSFontWeightMedium,p.danger);
+        CGFloat lines = ceil([self.searchError.cell cellSizeForBounds:NSMakeRect(0,0,inner,CGFLOAT_MAX)].height)+4;
+        self.searchError.frame = NSMakeRect(20,162,inner,lines);
+        h += lines+8;
+    }
+    card = [self card:@"検索エンジン" frame:NSMakeRect(x,y,w,h)];
+    self.engines = [self choices:@[@"Google",@"DuckDuckGo",@"カスタム"] in:card
+        keys:@[@"google",@"duck_duck_go",@"custom"] selected:engine
+        action:^(uint32_t i){ ss_rust_settings_set_search_engine(wid,i); }];
+    if (custom) {
+        self.searchBox = [self field:@"検索 URL テンプレート（{query} を含む）" value:search in:card y:100];
+        self.searchBox.placeholderText = @"https://example.com/search?q={query}";
+        [self.searchBox applyPalette:p];
+        if (self.searchError) [card addSubview:self.searchError];
+        self.searchBox.onSubmit = ^(NSString *value) {
+            ss_rust_settings_save_custom_search(wid,value.UTF8String);
+        };
+        self.saveSearchButton = [self button:@"検索設定を保存" in:card frame:NSMakeRect(20,h-54,160,34)
+            tier:SSButtonTierSecondary action:^{
+                SSInputBoxView *box = weakPane.searchBox;
+                if (box) box.onSubmit(box.textField.stringValue);
+            }];
+    }
+
+    y += h+24;
     BOOL unlocked = [vault[@"is_unlocked"] boolValue];
     NSString *server = @{@"us":@"Bitwarden 公式 US",@"eu":@"Bitwarden 公式 EU"}[vault[@"connection_mode"]] ?: vault[@"server_url"];
     NSString *status = [NSString stringWithFormat:@"%@  ·  %@",unlocked ? @"解錠済み" : @"施錠中",server];
@@ -1593,7 +1649,6 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     card = [self card:@"現在の Workspace" frame:NSMakeRect(x,y,w,250)];
     self.nameBox = [self field:@"Workspace 名" value:name in:card y:50];
     self.folderBox = [self field:@"優先 Bitwarden フォルダ（任意）" value:folder in:card y:118];
-    __weak SSSettingsPaneView *weakPane = self;
     self.saveButton = [self button:@"Workspace 設定を保存" in:card frame:NSMakeRect(20,194,196,34)
         tier:SSButtonTierSecondary action:^{
             SSSettingsPaneView *pane = weakPane;
@@ -1602,6 +1657,9 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,194,inner-208,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_open_workspace_sheet(wid,false); }];
     self.frame = NSMakeRect(0,0,width,y+274);
+    if (revealSearch || revealError) {
+        [self scrollRectToVisible:NSInsetRect(self.searchBox.superview.frame,0,-12)];
+    }
 }
 @end
 
@@ -6282,7 +6340,7 @@ void ss_macos_set_background_smoke_mode(bool enabled) {
 
 uint32_t ss_macos_focus_changes(void) { return gFocusChanges; }
 
-bool ss_macos_settings_probe(uint64_t win, uint32_t action) {
+bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win)];
         SSSettingsPaneView *pane = ctrl.settingsPane;
@@ -6323,6 +6381,33 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action) {
             case 11:
                 ctrl.addTabButton.onClick();
                 break;
+            case 12:
+            case 13:
+            case 14:
+                if (pane.engines.count != 3) return false;
+                pane.engines[action-12].onClick();
+                break;
+            case 15:
+                if (!pane.searchBox || !pane.saveSearchButton || !pane.engines[2].selectedChoice ||
+                    pane.saveSearchButton.tier != SSButtonTierSecondary || !value) return false;
+                pane.searchBox.textField.stringValue = [NSString stringWithUTF8String:value];
+                pane.saveSearchButton.onClick();
+                break;
+            case 16:
+                return pane.searchError.stringValue.length && pane.engines[2].selectedChoice &&
+                    [pane.searchError.textColor isEqual:pane.palette.danger] &&
+                    NSMaxY(pane.searchError.frame) < NSMinY(pane.saveSearchButton.frame);
+            case 17: {
+                if (pane.engines.count != 3 || !pane.engines[0].selectedChoice || pane.searchBox) return false;
+                NSView *card = pane.engines[0].superview;
+                for (SSButton *button in pane.engines) {
+                    if (button.tier != SSButtonTierSecondary || !NSContainsRect(card.bounds,button.frame) ||
+                        button.selectedChoice != (button == pane.engines[0])) return false;
+                }
+                [pane scrollPoint:NSZeroPoint];
+                [pane scrollRectToVisible:NSInsetRect(card.frame,0,-12)];
+                return NSContainsRect(pane.visibleRect,card.frame);
+            }
             case 9: return ctrl.webViewContainer.hidden && !ctrl.settingsScroll.hidden &&
                 pane.updateButton.tier == SSButtonTierPrimary && [pane.updateButton.title isEqual:@"今すぐ更新して再起動"];
             default: return false;
