@@ -635,7 +635,7 @@ mod tests {
             "unbinding window suspends non-active tabs so only active tab remains Live for cold restore"
         );
         assert!(
-            !ws.tabs().active_tab().is_loading && !ws.tabs().active_tab().can_go_back,
+            !ws.tabs().active_tab().is_loading && !ws.tabs().active_tab().history.can_go_back,
             "unbinding window clears transient WebView loading/history flags"
         );
     }

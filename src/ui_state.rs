@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::theme::{
-    MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TAB_STRIP_HEIGHT_PX,
-    TOOLBAR_HEIGHT_PX,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SIDEBAR_FOOTER_HEIGHT_PX, SIDEBAR_HEADER_HEIGHT_PX,
+    SIDEBAR_STACK_HEADER_HEIGHT_PX, SIDEBAR_TAB_ROW_HEIGHT_PX, TOOLBAR_HEIGHT_PX,
+    sidebar_width_for_window,
 };
 
 /// 4-tier action button hierarchy defined in `DESIGN.md`.
@@ -85,26 +86,42 @@ impl RectF {
     }
 }
 
-/// Deterministic layout of the 44px toolbar, 36px tab strip, and remaining `WebView` viewport.
+/// Descriptor of a visible row inside the vertical tab sidebar used to compute layout geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarEntrySpec {
+    PinnedTab,
+    UnpinnedTab,
+    StackHeader { collapsed: bool },
+    StackedTab,
+}
+
+/// Deterministic layout of the 44px top toolbar, left vertical tab sidebar, and right `WebView` pane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChromeLayout {
     pub toolbar_rect: RectF,
-    pub tab_strip_rect: RectF,
+    pub sidebar_rect: RectF,
+    pub sidebar_header_rect: RectF,
+    pub sidebar_footer_rect: RectF,
     pub webview_rect: RectF,
     pub back_button: RectF,
     pub forward_button: RectF,
     pub reload_stop_button: RectF,
-    pub workspace_button: RectF,
     pub address_bar: RectF,
     pub vault_button: RectF,
     pub vault_manage_button: Option<RectF>,
     pub theme_button: RectF,
-    /// Horizontal scrollable viewport inside the tab strip that never overlaps `new_tab_button`.
+    pub workspace_select_button: RectF,
+    pub workspace_add_button: RectF,
+    /// Vertical scrollable viewport inside the left sidebar between Workspace header and footer.
     pub tabs_viewport_rect: RectF,
-    /// Total scrollable width of all tab pills placed inside `tabs_viewport_rect`.
-    pub tabs_content_width: f64,
-    /// Tab pill rectangles in `tabs_viewport_rect`-local document coordinates.
-    pub tab_rects: Vec<RectF>,
+    /// Total scrollable document height of all visible entries placed inside `tabs_viewport_rect`.
+    pub tabs_content_height: f64,
+    /// Optional `1px` divider between pinned tabs and unpinned/stack entries (`tabs_viewport_rect`-local).
+    pub pinned_divider_rect: Option<RectF>,
+    /// Vertical guide rails connecting expanded stack children (`(stack_header_entry_idx, rail_rect)`).
+    pub stack_rail_rects: Vec<(usize, RectF)>,
+    /// Visible sidebar entry rectangles in `tabs_viewport_rect`-local document coordinates.
+    pub entry_rects: Vec<RectF>,
     pub new_tab_button: RectF,
 }
 
@@ -219,6 +236,13 @@ pub fn resolve_vault_toolbar_control(
     }
 }
 
+struct SidebarEntriesGeometry {
+    content_height: f64,
+    pinned_divider_rect: Option<RectF>,
+    stack_rail_rects: Vec<(usize, RectF)>,
+    entry_rects: Vec<RectF>,
+}
+
 impl ChromeLayout {
     pub fn compute(
         window_width: f64,
@@ -226,15 +250,39 @@ impl ChromeLayout {
         tab_count: usize,
         show_vault_manage_button: bool,
     ) -> Self {
+        let entries = vec![SidebarEntrySpec::UnpinnedTab; tab_count];
+        Self::compute_with_sidebar(
+            window_width,
+            window_height,
+            &entries,
+            show_vault_manage_button,
+        )
+    }
+
+    pub fn compute_with_sidebar(
+        window_width: f64,
+        window_height: f64,
+        entries: &[SidebarEntrySpec],
+        show_vault_manage_button: bool,
+    ) -> Self {
         let w = window_width.max(MIN_WINDOW_WIDTH);
         let h = window_height.max(MIN_WINDOW_HEIGHT);
         let toolbar_h = f64::from(TOOLBAR_HEIGHT_PX);
-        let strip_h = f64::from(TAB_STRIP_HEIGHT_PX);
-        let chrome_h = f64::from(MAX_CHROME_HEIGHT_PX);
+        let sidebar_w = sidebar_width_for_window(w);
+        let header_h = f64::from(SIDEBAR_HEADER_HEIGHT_PX);
+        let footer_h = f64::from(SIDEBAR_FOOTER_HEIGHT_PX);
 
         let toolbar_rect = RectF::new(0.0, 0.0, w, toolbar_h);
-        let tab_strip_rect = RectF::new(0.0, toolbar_h, w, strip_h);
-        let webview_rect = RectF::new(0.0, chrome_h, w, (h - chrome_h).max(0.0));
+        let sidebar_rect = RectF::new(0.0, toolbar_h, sidebar_w, (h - toolbar_h).max(0.0));
+        let sidebar_header_rect = RectF::new(0.0, toolbar_h, sidebar_w, header_h);
+        let sidebar_footer_rect =
+            RectF::new(0.0, (h - footer_h).max(toolbar_h), sidebar_w, footer_h);
+        let webview_rect = RectF::new(
+            sidebar_w,
+            toolbar_h,
+            (w - sidebar_w).max(0.0),
+            (h - toolbar_h).max(0.0),
+        );
 
         let pad_x = 8.0;
         let nav_size = 30.0;
@@ -246,14 +294,6 @@ impl ChromeLayout {
         let forward_button = RectF::new(back_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
         let reload_stop_button =
             RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
-
-        let ws_width = if w >= 1040.0 { 132.0 } else { 108.0 };
-        let workspace_button = RectF::new(
-            reload_stop_button.right() + group_gap,
-            ctrl_y,
-            ws_width,
-            nav_size,
-        );
 
         let theme_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
         let (vault_manage_button, right_anchor_x) = if show_vault_manage_button {
@@ -276,86 +316,164 @@ impl ChromeLayout {
             nav_size,
         );
 
-        let addr_x = workspace_button.right() + group_gap;
+        let addr_x = reload_stop_button.right() + group_gap;
         let addr_w = (vault_button.x - group_gap - addr_x).max(160.0);
         let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
 
-        let (tabs_viewport_rect, tabs_content_width, tab_rects, new_tab_button) =
-            Self::compute_tab_strip(w, toolbar_h, strip_h, tab_count);
+        let inner_sidebar_w = (sidebar_w - 1.0).max(60.0);
+        let hdr_ctrl_h = 30.0;
+        let hdr_ctrl_y = sidebar_header_rect.y + (header_h - hdr_ctrl_h) * 0.5;
+        let ws_plus_size = 30.0;
+        let ws_gap = 6.0;
+        let workspace_add_button = RectF::new(
+            inner_sidebar_w - pad_x - ws_plus_size,
+            hdr_ctrl_y,
+            ws_plus_size,
+            hdr_ctrl_h,
+        );
+        let workspace_select_button = RectF::new(
+            pad_x,
+            hdr_ctrl_y,
+            (workspace_add_button.x - ws_gap - pad_x).max(64.0),
+            hdr_ctrl_h,
+        );
+
+        let viewport_y = sidebar_header_rect.bottom();
+        let viewport_h = (sidebar_footer_rect.y - viewport_y).max(0.0);
+        let tabs_viewport_rect = RectF::new(0.0, viewport_y, inner_sidebar_w, viewport_h);
+
+        let sidebar_geo = Self::compute_sidebar_entries(inner_sidebar_w, entries);
+
+        let new_tab_h = 28.0;
+        let new_tab_button = RectF::new(
+            6.0,
+            sidebar_footer_rect.y + (footer_h - new_tab_h) * 0.5,
+            (inner_sidebar_w - 12.0).max(64.0),
+            new_tab_h,
+        );
 
         Self {
             toolbar_rect,
-            tab_strip_rect,
+            sidebar_rect,
+            sidebar_header_rect,
+            sidebar_footer_rect,
             webview_rect,
             back_button,
             forward_button,
             reload_stop_button,
-            workspace_button,
             address_bar,
             vault_button,
             vault_manage_button,
             theme_button,
+            workspace_select_button,
+            workspace_add_button,
             tabs_viewport_rect,
-            tabs_content_width,
-            tab_rects,
+            tabs_content_height: sidebar_geo.content_height,
+            pinned_divider_rect: sidebar_geo.pinned_divider_rect,
+            stack_rail_rects: sidebar_geo.stack_rail_rects,
+            entry_rects: sidebar_geo.entry_rects,
             new_tab_button,
         }
     }
 
-    fn compute_tab_strip(
-        window_width: f64,
-        toolbar_h: f64,
-        strip_h: f64,
-        tab_count: usize,
-    ) -> (RectF, f64, Vec<RectF>, RectF) {
-        const MIN_TAB_WIDTH: f64 = 88.0;
-        const MAX_TAB_WIDTH: f64 = 200.0;
+    fn compute_sidebar_entries(
+        viewport_w: f64,
+        entries: &[SidebarEntrySpec],
+    ) -> SidebarEntriesGeometry {
+        let pad_x = 6.0;
+        let pad_y = 8.0;
+        let row_gap = 4.0;
+        let stack_indent = 12.0;
+        let tab_h = f64::from(SIDEBAR_TAB_ROW_HEIGHT_PX);
+        let hdr_h = f64::from(SIDEBAR_STACK_HEADER_HEIGHT_PX);
 
-        let pad_x = 8.0;
-        let tab_h = 28.0;
-        let local_tab_y = (strip_h - tab_h) * 0.5;
-        let global_tab_y = toolbar_h + local_tab_y;
-        let plus_size = 28.0;
-        let tab_gap = 4.0;
-
-        let mut tab_rects = Vec::with_capacity(tab_count);
-        if tab_count == 0 {
-            let empty_vp = RectF::new(pad_x, toolbar_h, 0.0, strip_h);
-            return (
-                empty_vp,
-                0.0,
-                tab_rects,
-                RectF::new(pad_x, global_tab_y, plus_size, plus_size),
-            );
-        }
-
-        let max_viewport_w = (window_width - pad_x * 2.0 - plus_size - tab_gap).max(MIN_TAB_WIDTH);
-        let count_f = u32::try_from(tab_count).map_or(f64::from(u32::MAX), f64::from);
-        let total_gaps = (count_f - 1.0).max(0.0) * tab_gap;
-        let ideal_each_w = (max_viewport_w - total_gaps) / count_f;
-        let each_tab_w = ideal_each_w.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
-
-        let mut cursor_x = 0.0;
-        for idx in 0..tab_count {
-            let rect = RectF::new(cursor_x, local_tab_y, each_tab_w, tab_h);
-            cursor_x = if idx + 1 < tab_count {
-                rect.right() + tab_gap
-            } else {
-                rect.right()
+        if entries.is_empty() {
+            return SidebarEntriesGeometry {
+                content_height: 0.0,
+                pinned_divider_rect: None,
+                stack_rail_rects: Vec::new(),
+                entry_rects: Vec::new(),
             };
-            tab_rects.push(rect);
         }
 
-        let content_w = cursor_x;
-        let viewport_w = content_w.min(max_viewport_w);
-        let tabs_viewport_rect = RectF::new(pad_x, toolbar_h, viewport_w, strip_h);
-        let plus_x = (tabs_viewport_rect.right() + tab_gap).min(window_width - pad_x - plus_size);
-        (
-            tabs_viewport_rect,
-            content_w,
-            tab_rects,
-            RectF::new(plus_x, global_tab_y, plus_size, plus_size),
-        )
+        let has_pinned = entries
+            .iter()
+            .any(|e| matches!(e, SidebarEntrySpec::PinnedTab));
+        let has_unpinned = entries
+            .iter()
+            .any(|e| !matches!(e, SidebarEntrySpec::PinnedTab));
+
+        let mut cursor_y = pad_y;
+        let mut pinned_divider_rect = None;
+        let mut entry_rects = Vec::with_capacity(entries.len());
+
+        for (idx, entry) in entries.iter().copied().enumerate() {
+            if idx > 0 {
+                if has_pinned
+                    && has_unpinned
+                    && matches!(entries[idx - 1], SidebarEntrySpec::PinnedTab)
+                    && !matches!(entry, SidebarEntrySpec::PinnedTab)
+                {
+                    let div_y = cursor_y + 6.0;
+                    pinned_divider_rect =
+                        Some(RectF::new(10.0, div_y, (viewport_w - 20.0).max(0.0), 1.0));
+                    cursor_y = div_y + 1.0 + 6.0;
+                } else {
+                    cursor_y += row_gap;
+                }
+            }
+
+            let rect = match entry {
+                SidebarEntrySpec::PinnedTab | SidebarEntrySpec::UnpinnedTab => {
+                    RectF::new(pad_x, cursor_y, (viewport_w - pad_x * 2.0).max(0.0), tab_h)
+                }
+                SidebarEntrySpec::StackHeader { .. } => {
+                    RectF::new(pad_x, cursor_y, (viewport_w - pad_x * 2.0).max(0.0), hdr_h)
+                }
+                SidebarEntrySpec::StackedTab => RectF::new(
+                    pad_x + stack_indent,
+                    cursor_y,
+                    (viewport_w - pad_x * 2.0 - stack_indent).max(0.0),
+                    tab_h,
+                ),
+            };
+            cursor_y = rect.bottom();
+            entry_rects.push(rect);
+        }
+
+        let mut stack_rail_rects = Vec::new();
+        let mut idx = 0;
+        while idx < entries.len() {
+            if matches!(
+                entries[idx],
+                SidebarEntrySpec::StackHeader { collapsed: false }
+            ) {
+                let first_child = idx + 1;
+                let mut last_child = idx;
+                while last_child + 1 < entries.len()
+                    && matches!(entries[last_child + 1], SidebarEntrySpec::StackedTab)
+                {
+                    last_child += 1;
+                }
+                if last_child >= first_child {
+                    let top = entry_rects[first_child].y + 4.0;
+                    let bottom = entry_rects[last_child].bottom() - 4.0;
+                    if bottom > top {
+                        stack_rail_rects.push((idx, RectF::new(11.0, top, 2.0, bottom - top)));
+                    }
+                }
+                idx = last_child + 1;
+            } else {
+                idx += 1;
+            }
+        }
+
+        SidebarEntriesGeometry {
+            content_height: cursor_y + pad_y,
+            pinned_divider_rect,
+            stack_rail_rects,
+            entry_rects,
+        }
     }
 }
 
@@ -719,148 +837,166 @@ mod tests {
         }
     }
 
-    #[test]
-    fn computes_chrome_layout_within_80px_budget_without_overlap_at_default_and_min_sizes() {
-        for (w, h, tabs, manage) in [
-            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 5, true),
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 1, false),
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 8, true),
-        ] {
-            let layout = ChromeLayout::compute(w, h, tabs, manage);
-            assert_eq!(
-                layout.toolbar_rect,
-                RectF::new(0.0, 0.0, w, f64::from(TOOLBAR_HEIGHT_PX)),
-                "toolbar is exact 44px top row"
-            );
-            assert_eq!(
-                layout.tab_strip_rect,
-                RectF::new(
-                    0.0,
-                    f64::from(TOOLBAR_HEIGHT_PX),
-                    w,
-                    f64::from(TAB_STRIP_HEIGHT_PX)
-                ),
-                "tab strip is exact 36px second row"
-            );
-            assert_eq!(
-                layout.webview_rect,
-                RectF::new(
-                    0.0,
-                    f64::from(MAX_CHROME_HEIGHT_PX),
-                    w,
-                    h - f64::from(MAX_CHROME_HEIGHT_PX)
-                ),
-                "WebView occupies full remaining area below 80px chrome"
-            );
-
+    fn assert_toolbar_and_sidebar_invariants(
+        layout: &ChromeLayout,
+        w: f64,
+        h: f64,
+        expected_sidebar_w: f64,
+    ) {
+        assert_eq!(
+            layout.toolbar_rect,
+            RectF::new(0.0, 0.0, w, f64::from(TOOLBAR_HEIGHT_PX)),
+            "toolbar is exact 44px single top row"
+        );
+        assert_eq!(
+            layout.sidebar_rect,
+            RectF::new(
+                0.0,
+                f64::from(TOOLBAR_HEIGHT_PX),
+                expected_sidebar_w,
+                h - f64::from(TOOLBAR_HEIGHT_PX)
+            ),
+            "left sidebar occupies x=0..{expected_sidebar_w} below 44px toolbar"
+        );
+        assert_eq!(
+            layout.sidebar_header_rect,
+            RectF::new(0.0, f64::from(TOOLBAR_HEIGHT_PX), expected_sidebar_w, 42.0),
+            "left sidebar top Workspace header is 42px tall"
+        );
+        assert_eq!(
+            layout.sidebar_footer_rect,
+            RectF::new(0.0, h - 36.0, expected_sidebar_w, 36.0),
+            "left sidebar bottom footer is 36px tall"
+        );
+        assert_eq!(
+            layout.webview_rect,
+            RectF::new(
+                expected_sidebar_w,
+                f64::from(TOOLBAR_HEIGHT_PX),
+                w - expected_sidebar_w,
+                h - f64::from(TOOLBAR_HEIGHT_PX)
+            ),
+            "WebView occupies right pane x=sidebar_w..w, y=44..h"
+        );
+        assert!(
+            layout.back_button.right() <= layout.forward_button.x
+                && layout.forward_button.right() <= layout.reload_stop_button.x
+                && layout.reload_stop_button.right() < layout.address_bar.x
+                && layout.address_bar.width >= 400.0
+                && layout.address_bar.right() < layout.vault_button.x
+                && layout.vault_button.width >= 140.0
+                && layout.theme_button.right() <= w - 8.0 + 0.01,
+            "toolbar controls ordered cleanly without Workspace button"
+        );
+        if let Some(mgr_rect) = layout.vault_manage_button {
             assert!(
-                layout.back_button.right() <= layout.forward_button.x
-                    && layout.forward_button.right() <= layout.reload_stop_button.x
-                    && layout.reload_stop_button.right() < layout.workspace_button.x
-                    && layout.workspace_button.right() < layout.address_bar.x,
-                "left toolbar controls ordered cleanly without overlap"
+                layout.vault_button.right() < mgr_rect.x
+                    && mgr_rect.right() < layout.theme_button.x,
+                "vault -> manage -> theme ordered cleanly"
             );
+        } else {
             assert!(
-                layout.vault_button.width >= 140.0,
-                "Bitwarden toolbar button retains >= 140px width without truncating 'Bitwarden 解錠' (got {})",
-                layout.vault_button.width
-            );
-            assert!(
-                layout.address_bar.width >= 300.0,
-                "address bar retains >= 300px width even at {w}x{h} (got {})",
-                layout.address_bar.width
-            );
-            assert!(
-                layout.address_bar.right() < layout.vault_button.x,
-                "address bar before vault button"
-            );
-            if let Some(mgr_rect) = layout.vault_manage_button {
-                assert!(
-                    layout.vault_button.right() < mgr_rect.x
-                        && mgr_rect.right() < layout.theme_button.x,
-                    "vault -> manage -> theme ordered cleanly"
-                );
-            } else {
-                assert!(
-                    layout.vault_button.right() < layout.theme_button.x,
-                    "vault -> theme ordered cleanly"
-                );
-            }
-            assert!(
-                layout.theme_button.right() <= w - 8.0 + 0.01,
-                "theme button stays inside right margin"
-            );
-
-            assert_eq!(
-                layout.tab_rects.len(),
-                tabs,
-                "computed rect per virtual tab"
-            );
-            for pair in layout.tab_rects.windows(2) {
-                assert!(
-                    pair[0].right() <= pair[1].x,
-                    "adjacent virtual tabs must not overlap"
-                );
-            }
-            if let Some(last_tab) = layout.tab_rects.last() {
-                assert!(
-                    last_tab.right() <= layout.tabs_content_width + 0.01,
-                    "last tab fits within tabs_content_width"
-                );
-            }
-            assert!(
-                layout.tabs_viewport_rect.right() <= layout.new_tab_button.x,
-                "tabs viewport sits strictly left of + button"
-            );
-            assert!(
-                layout.new_tab_button.right() <= w - 8.0 + 0.01,
-                "new tab + button never overflows tab strip width at {w}px"
+                layout.vault_button.right() < layout.theme_button.x,
+                "vault -> theme ordered cleanly"
             );
         }
     }
 
     #[test]
-    fn twenty_tabs_fit_scrollable_viewport_without_overlapping_new_tab_button() {
+    fn computes_single_row_toolbar_and_vertical_sidebar_layout_at_default_and_min_sizes() {
+        for (w, h, expected_sidebar_w, tabs, manage) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 224.0, 5, true),
+            (960.0, 700.0, 224.0, 3, false),
+            (959.0, 700.0, 188.0, 3, true),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 1, false),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 8, true),
+        ] {
+            let layout = ChromeLayout::compute(w, h, tabs, manage);
+            assert_toolbar_and_sidebar_invariants(&layout, w, h, expected_sidebar_w);
+            assert!(
+                layout.workspace_select_button.x >= 6.0
+                    && layout.workspace_select_button.right() < layout.workspace_add_button.x
+                    && layout.workspace_add_button.right() <= expected_sidebar_w - 1.0,
+                "Workspace select box and right-neighbor + button fit cleanly inside sidebar header"
+            );
+            assert!(
+                layout.tabs_viewport_rect.y >= layout.sidebar_header_rect.bottom() - 0.01
+                    && layout.tabs_viewport_rect.bottom() <= layout.sidebar_footer_rect.y + 0.01
+                    && layout.tabs_viewport_rect.bottom() <= layout.new_tab_button.y + 0.01,
+                "vertical tabs viewport never overlaps header or bottom + new tab button"
+            );
+            assert_eq!(layout.entry_rects.len(), tabs);
+            for pair in layout.entry_rects.windows(2) {
+                assert!(
+                    pair[0].bottom() < pair[1].y,
+                    "adjacent vertical tab rows must not overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_tabs_pinned_divider_and_stacks_compute_scrollable_geometry_without_overlap() {
         for (w, h) in [
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         ] {
-            let layout = ChromeLayout::compute(w, h, 20, true);
-            assert_eq!(layout.tab_rects.len(), 20, "20 tab rects computed");
+            let many = ChromeLayout::compute(w, h, 22, true);
+            assert_eq!(many.entry_rects.len(), 22);
             assert!(
-                layout.tabs_viewport_rect.x >= 8.0,
-                "tabs viewport respects left padding"
+                many.tabs_content_height > many.tabs_viewport_rect.height,
+                "22 vertical tabs exceed viewport height and activate vertical scrolling at {w}x{h}"
             );
             assert!(
-                layout.tabs_viewport_rect.right() + 4.0 <= layout.new_tab_button.x + 0.01,
-                "tabs_viewport_rect ({:?}) must never overlap + button ({:?}) at {w}px",
-                layout.tabs_viewport_rect,
-                layout.new_tab_button
+                many.pinned_divider_rect.is_none(),
+                "no pinned divider when all tabs are unpinned"
+            );
+
+            let only_pinned = ChromeLayout::compute_with_sidebar(
+                w,
+                h,
+                &[SidebarEntrySpec::PinnedTab, SidebarEntrySpec::PinnedTab],
+                false,
             );
             assert!(
-                layout.new_tab_button.right() <= w - 8.0 + 0.01,
-                "+ button stays inside window width at {w}px"
+                only_pinned.pinned_divider_rect.is_none(),
+                "no pinned divider when only pinned tabs exist"
+            );
+
+            let mixed = ChromeLayout::compute_with_sidebar(
+                w,
+                h,
+                &[
+                    SidebarEntrySpec::PinnedTab,
+                    SidebarEntrySpec::StackHeader { collapsed: false },
+                    SidebarEntrySpec::StackedTab,
+                    SidebarEntrySpec::StackedTab,
+                    SidebarEntrySpec::StackHeader { collapsed: true },
+                    SidebarEntrySpec::UnpinnedTab,
+                ],
+                false,
+            );
+            let div = mixed
+                .pinned_divider_rect
+                .expect("divider drawn between pinned and unpinned sections");
+            assert!(
+                mixed.entry_rects[0].bottom() < div.y && div.bottom() < mixed.entry_rects[1].y,
+                "divider sits strictly between last pinned row and first unpinned/stack row"
+            );
+            assert_eq!(
+                mixed.entry_rects[1].height, 30.0,
+                "stack header row is 30px"
             );
             assert!(
-                layout.tabs_content_width > layout.tabs_viewport_rect.width,
-                "20 tabs exceed viewport width and activate horizontal scrolling at {w}px"
+                mixed.entry_rects[2].x > mixed.entry_rects[1].x,
+                "expanded stack member rows are indented relative to stack header"
             );
-            for tab in &layout.tab_rects {
-                assert!(
-                    tab.width >= 88.0,
-                    "each tab retains >= 88pt width for title + 24x24 close hit rect"
-                );
-            }
-            for pair in layout.tab_rects.windows(2) {
-                assert!(
-                    pair[0].right() < pair[1].x,
-                    "adjacent scrollable tab pills must not overlap"
-                );
-            }
-            assert!(
-                layout.tab_rects.last().unwrap().right() <= layout.tabs_content_width + 0.01,
-                "last tab fits within scrollable tabs_content_width"
+            assert_eq!(
+                mixed.stack_rail_rects.len(),
+                1,
+                "only expanded stack with visible children produces a vertical guide rail"
             );
+            assert_eq!(mixed.stack_rail_rects[0].0, 1);
         }
     }
 

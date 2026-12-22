@@ -489,4 +489,79 @@ mod tests {
             "tampered state containing javascript: URL must be rejected as corrupted"
         );
     }
+
+    #[test]
+    fn persists_pinned_tabs_and_stacks_and_loads_legacy_json_without_pin_or_stack_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned-stacks.json");
+        let mut state = PersistedBrowserState::default();
+        let ws_id = state.registry.workspaces()[0].id();
+
+        let (pinned_id, stack_id, stacked_b) = {
+            let ws = state.registry.workspace_mut(ws_id).unwrap();
+            let t0 = ws.active_tab_id();
+            ws.tabs_mut()
+                .update_url(t0, "https://mail.example.com/")
+                .unwrap();
+            ws.tabs_mut().pin_tab(t0).unwrap();
+
+            let t1 = ws
+                .tabs_mut()
+                .open_tab("https://docs.example.com/a")
+                .unwrap()
+                .active_tab_id;
+            let tr = ws
+                .tabs_mut()
+                .open_link_in_tab_stack(t1, "https://docs.example.com/b")
+                .unwrap();
+            let sid = ws.tabs().tab(t1).unwrap().stack_id.unwrap();
+            ws.tabs_mut().set_stack_collapsed(sid, true).unwrap();
+            (t0, sid, tr.active_tab_id)
+        };
+
+        save_state_atomic(&path, &state).unwrap();
+        let restored = load_state(&path).unwrap();
+        let ws = restored.registry.workspace(ws_id).unwrap();
+        assert!(ws.tabs().tab(pinned_id).unwrap().pinned, "pinned restored");
+        assert_eq!(
+            ws.tabs().tab(stacked_b).unwrap().stack_id,
+            Some(stack_id),
+            "stack membership restored"
+        );
+        assert!(
+            ws.tabs().stack(stack_id).unwrap().collapsed,
+            "collapsed flag restored"
+        );
+
+        // Strip `pinned`, `stack_id`, and `stacks` from serialized JSON to simulate pre-05 state.json.
+        let mut raw_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let ws_obj = &mut raw_val["registry"]["workspaces"][0]["tabs"];
+        ws_obj.as_object_mut().unwrap().remove("stacks");
+        for tab_val in ws_obj["tabs"].as_array_mut().unwrap() {
+            let obj = tab_val.as_object_mut().unwrap();
+            obj.remove("pinned");
+            obj.remove("stack_id");
+        }
+        let legacy_tabs_path = dir.path().join("legacy-no-pin-no-stack.json");
+        std::fs::write(
+            &legacy_tabs_path,
+            serde_json::to_vec_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_legacy = load_state(&legacy_tabs_path).unwrap();
+        let lws = loaded_legacy.registry.workspace(ws_id).unwrap();
+        assert_eq!(lws.virtual_tabs().len(), 3, "all 3 tabs loaded cleanly");
+        assert!(
+            lws.virtual_tabs()
+                .iter()
+                .all(|t| !t.pinned && t.stack_id.is_none()),
+            "missing pinned/stack_id fields default to false/None"
+        );
+        assert!(
+            lws.tabs().stacks().is_empty(),
+            "missing stacks defaults to empty"
+        );
+    }
 }

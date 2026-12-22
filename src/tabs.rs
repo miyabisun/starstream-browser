@@ -1,4 +1,4 @@
-//! Virtual tab strip and deterministic LRU `WebView` budget (`MAX_LIVE_WEBVIEWS_PER_WINDOW = 2`).
+//! Virtual vertical tabs, pinned tabs, tab stacks, and deterministic LRU `WebView` budget (`MAX_LIVE_WEBVIEWS_PER_WINDOW = 2`).
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
@@ -33,6 +33,39 @@ impl fmt::Display for TabId {
     }
 }
 
+/// Unique identifier for a collapsible tab stack within a Workspace window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TabStackId(pub Uuid);
+
+impl TabStackId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for TabStackId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for TabStackId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Collapsible tab stack metadata persisted per Workspace window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStack {
+    pub id: TabStackId,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 /// Saved viewport scroll offset `(x, y)` in CSS pixels for suspended tab restoration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrollPosition {
@@ -57,7 +90,14 @@ pub enum TabResidency {
     Suspended,
 }
 
-/// Virtual tab metadata persisted and displayed in the tab strip regardless of `WebView` residency.
+/// Transient back/forward history availability reported by a live `WebView`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabHistoryState {
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Virtual tab metadata persisted and displayed in the vertical tab sidebar regardless of `WebView` residency.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VirtualTab {
     pub id: TabId,
@@ -65,12 +105,14 @@ pub struct VirtualTab {
     pub title: String,
     pub scroll: ScrollPosition,
     pub residency: TabResidency,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub stack_id: Option<TabStackId>,
     #[serde(skip)]
     pub is_loading: bool,
     #[serde(skip)]
-    pub can_go_back: bool,
-    #[serde(skip)]
-    pub can_go_forward: bool,
+    pub history: TabHistoryState,
     pub(crate) last_active_seq: u64,
 }
 
@@ -82,9 +124,10 @@ impl VirtualTab {
             title: String::new(),
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
+            pinned: false,
+            stack_id: None,
             is_loading: false,
-            can_go_back: false,
-            can_go_forward: false,
+            history: TabHistoryState::default(),
             last_active_seq: seq,
         }
     }
@@ -92,8 +135,7 @@ impl VirtualTab {
     fn suspend(&mut self) {
         self.residency = TabResidency::Suspended;
         self.is_loading = false;
-        self.can_go_back = false;
-        self.can_go_forward = false;
+        self.history = TabHistoryState::default();
     }
 }
 
@@ -113,10 +155,12 @@ pub struct TabTransition {
     pub destroy_webviews: Vec<TabId>,
 }
 
-/// Errors produced by virtual tab operations.
+/// Errors produced by virtual tab and tab stack operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TabError {
     NotFound(TabId),
+    StackNotFound(TabStackId),
+    CannotStackPinnedTab(TabId),
     IndexOutOfBounds(usize),
     InvalidUrl(UrlInputError),
     InvalidMaxLiveWebviews,
@@ -126,6 +170,10 @@ impl fmt::Display for TabError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(id) => write!(f, "tab not found: {id}"),
+            Self::StackNotFound(id) => write!(f, "tab stack not found: {id}"),
+            Self::CannotStackPinnedTab(id) => {
+                write!(f, "pinned tab cannot belong to a tab stack: {id}")
+            }
             Self::IndexOutOfBounds(idx) => write!(f, "tab index out of bounds: {idx}"),
             Self::InvalidUrl(err) => write!(f, "{err}"),
             Self::InvalidMaxLiveWebviews => write!(
@@ -143,6 +191,8 @@ impl std::error::Error for TabError {}
 pub struct TabManager {
     max_live_webviews: usize,
     tabs: Vec<VirtualTab>,
+    #[serde(default)]
+    stacks: Vec<TabStack>,
     active_tab_id: TabId,
     seq_counter: u64,
 }
@@ -160,6 +210,7 @@ impl TabManager {
         Self {
             max_live_webviews: MAX_LIVE_WEBVIEWS_PER_WINDOW,
             tabs: vec![initial],
+            stacks: Vec::new(),
             active_tab_id,
             seq_counter: 1,
         }
@@ -215,6 +266,104 @@ impl TabManager {
         &self.tabs
     }
 
+    pub fn stacks(&self) -> &[TabStack] {
+        &self.stacks
+    }
+
+    pub fn stack(&self, id: TabStackId) -> Option<&TabStack> {
+        self.stacks.iter().find(|s| s.id == id)
+    }
+
+    fn stack_mut(&mut self, id: TabStackId) -> Result<&mut TabStack, TabError> {
+        self.stacks
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(TabError::StackNotFound(id))
+    }
+
+    pub fn stack_member_count(&self, id: TabStackId) -> usize {
+        self.tabs.iter().filter(|t| t.stack_id == Some(id)).count()
+    }
+
+    pub fn stack_contains_active_tab(&self, id: TabStackId) -> bool {
+        self.active_tab().stack_id == Some(id)
+    }
+
+    pub fn stack_display_title(&self, id: TabStackId) -> Option<String> {
+        let stack = self.stack(id)?;
+        if !stack.title.trim().is_empty() {
+            return Some(stack.title.trim().to_owned());
+        }
+        if let Some(first_tab) = self.tabs.iter().find(|t| t.stack_id == Some(id)) {
+            let parsed_host = url::Url::parse(&first_tab.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .filter(|h| !h.is_empty());
+            if let Some(host) = parsed_host.as_deref()
+                && !matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+            {
+                return Some(host.to_owned());
+            }
+            if !first_tab.title.trim().is_empty() {
+                return Some(first_tab.title.trim().to_owned());
+            }
+            if let Some(host) = parsed_host {
+                return Some(host);
+            }
+        }
+        Some("タブスタック".to_owned())
+    }
+
+    fn prune_empty_stacks(&mut self) {
+        let active_stack_ids: BTreeSet<TabStackId> =
+            self.tabs.iter().filter_map(|t| t.stack_id).collect();
+        self.stacks.retain(|s| active_stack_ids.contains(&s.id));
+    }
+
+    fn normalize_tab_order(&mut self) {
+        let valid_stack_ids: BTreeSet<TabStackId> = self.stacks.iter().map(|s| s.id).collect();
+        for tab in &mut self.tabs {
+            if tab.pinned {
+                tab.stack_id = None;
+            } else if let Some(sid) = tab.stack_id
+                && !valid_stack_ids.contains(&sid)
+            {
+                tab.stack_id = None;
+            }
+        }
+
+        let old_tabs = std::mem::take(&mut self.tabs);
+        let mut pinned_tabs = Vec::new();
+        let mut unpinned_tabs = Vec::new();
+        for tab in old_tabs {
+            if tab.pinned {
+                pinned_tabs.push(tab);
+            } else {
+                unpinned_tabs.push(tab);
+            }
+        }
+
+        let mut ordered_unpinned = Vec::with_capacity(unpinned_tabs.len());
+        let mut emitted_stacks = BTreeSet::new();
+        for idx in 0..unpinned_tabs.len() {
+            if let Some(sid) = unpinned_tabs[idx].stack_id {
+                if emitted_stacks.insert(sid) {
+                    for candidate in &unpinned_tabs {
+                        if candidate.stack_id == Some(sid) {
+                            ordered_unpinned.push(candidate.clone());
+                        }
+                    }
+                }
+            } else {
+                ordered_unpinned.push(unpinned_tabs[idx].clone());
+            }
+        }
+
+        self.tabs = pinned_tabs;
+        self.tabs.extend(ordered_unpinned);
+        self.prune_empty_stacks();
+    }
+
     pub fn tab(&self, id: TabId) -> Option<&VirtualTab> {
         self.tabs.iter().find(|t| t.id == id)
     }
@@ -252,6 +401,350 @@ impl TabManager {
             .collect()
     }
 
+    pub fn pin_tab(&mut self, id: TabId) -> Result<(), TabError> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TabError::NotFound(id))?;
+        if self.tabs[idx].pinned {
+            self.tabs[idx].stack_id = None;
+            return Ok(());
+        }
+
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = true;
+        tab.stack_id = None;
+        self.tabs.insert(pinned_count, tab);
+        self.prune_empty_stacks();
+        Ok(())
+    }
+
+    pub fn unpin_tab(&mut self, id: TabId) -> Result<(), TabError> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TabError::NotFound(id))?;
+        if !self.tabs[idx].pinned {
+            return Ok(());
+        }
+
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = false;
+        tab.stack_id = None;
+        let remaining_pinned = self.tabs.iter().filter(|t| t.pinned).count();
+        self.tabs.insert(remaining_pinned, tab);
+        Ok(())
+    }
+
+    pub fn toggle_pin_tab(&mut self, id: TabId) -> Result<bool, TabError> {
+        let is_pinned = self.tab(id).ok_or(TabError::NotFound(id))?.pinned;
+        if is_pinned {
+            self.unpin_tab(id)?;
+            Ok(false)
+        } else {
+            self.pin_tab(id)?;
+            Ok(true)
+        }
+    }
+
+    pub fn create_stack_from_tab(
+        &mut self,
+        id: TabId,
+        title: Option<String>,
+    ) -> Result<TabStackId, TabError> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TabError::NotFound(id))?;
+        if self.tabs[idx].pinned {
+            return Err(TabError::CannotStackPinnedTab(id));
+        }
+
+        let new_stack_id = TabStackId::new();
+        self.stacks.push(TabStack {
+            id: new_stack_id,
+            title: title.unwrap_or_default().trim().to_owned(),
+            collapsed: false,
+        });
+
+        if let Some(old_sid) = self.tabs[idx].stack_id {
+            let mut tab = self.tabs.remove(idx);
+            tab.stack_id = Some(new_stack_id);
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.stack_id == Some(old_sid))
+                .map_or(idx.min(self.tabs.len()), |last_idx| last_idx + 1);
+            self.tabs.insert(insert_at, tab);
+            self.prune_empty_stacks();
+        } else {
+            self.tabs[idx].stack_id = Some(new_stack_id);
+        }
+        Ok(new_stack_id)
+    }
+
+    pub fn move_tab_to_stack(
+        &mut self,
+        id: TabId,
+        target_stack_id: TabStackId,
+    ) -> Result<(), TabError> {
+        if self.stack(target_stack_id).is_none() {
+            return Err(TabError::StackNotFound(target_stack_id));
+        }
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TabError::NotFound(id))?;
+        if self.tabs[idx].pinned {
+            return Err(TabError::CannotStackPinnedTab(id));
+        }
+        if self.tabs[idx].stack_id == Some(target_stack_id) {
+            return Ok(());
+        }
+
+        let mut tab = self.tabs.remove(idx);
+        tab.stack_id = Some(target_stack_id);
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.stack_id == Some(target_stack_id))
+            .map_or(self.tabs.len(), |last_idx| last_idx + 1);
+        self.tabs.insert(insert_at, tab);
+        self.prune_empty_stacks();
+        Ok(())
+    }
+
+    pub fn remove_tab_from_stack(&mut self, id: TabId) -> Result<(), TabError> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TabError::NotFound(id))?;
+        let Some(old_sid) = self.tabs[idx].stack_id else {
+            return Ok(());
+        };
+
+        let mut tab = self.tabs.remove(idx);
+        tab.stack_id = None;
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.stack_id == Some(old_sid))
+            .map_or(idx.min(self.tabs.len()), |last_idx| last_idx + 1);
+        self.tabs.insert(insert_at, tab);
+        self.prune_empty_stacks();
+        Ok(())
+    }
+
+    pub fn ungroup_stack(&mut self, stack_id: TabStackId) -> Result<(), TabError> {
+        if self.stack(stack_id).is_none() {
+            return Err(TabError::StackNotFound(stack_id));
+        }
+        for tab in &mut self.tabs {
+            if tab.stack_id == Some(stack_id) {
+                tab.stack_id = None;
+            }
+        }
+        self.stacks.retain(|s| s.id != stack_id);
+        Ok(())
+    }
+
+    pub fn set_stack_collapsed(
+        &mut self,
+        stack_id: TabStackId,
+        collapsed: bool,
+    ) -> Result<(), TabError> {
+        self.stack_mut(stack_id)?.collapsed = collapsed;
+        Ok(())
+    }
+
+    pub fn toggle_stack_collapsed(&mut self, stack_id: TabStackId) -> Result<bool, TabError> {
+        let stack = self.stack_mut(stack_id)?;
+        stack.collapsed = !stack.collapsed;
+        Ok(stack.collapsed)
+    }
+
+    pub fn open_tab_in_stack(
+        &mut self,
+        stack_id: TabStackId,
+        url: &str,
+    ) -> Result<TabTransition, TabError> {
+        if self.stack(stack_id).is_none() {
+            return Err(TabError::StackNotFound(stack_id));
+        }
+        let clean_url = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
+        self.stack_mut(stack_id)?.collapsed = false;
+
+        let seq = self.next_seq();
+        let tab = VirtualTab {
+            id: TabId::new(),
+            url: clean_url.clone(),
+            title: String::new(),
+            scroll: ScrollPosition::default(),
+            residency: TabResidency::Live,
+            pinned: false,
+            stack_id: Some(stack_id),
+            is_loading: false,
+            history: TabHistoryState::default(),
+            last_active_seq: seq,
+        };
+        let new_id = tab.id;
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.stack_id == Some(stack_id))
+            .map_or(self.tabs.len(), |last_idx| last_idx + 1);
+        self.tabs.insert(insert_at, tab);
+        self.active_tab_id = new_id;
+        let destroy_webviews = self.evict_excess_live_tabs();
+
+        Ok(TabTransition {
+            active_tab_id: new_id,
+            spawn_or_restore: Some(RestorePlan {
+                tab_id: new_id,
+                url: clean_url,
+                scroll: ScrollPosition::default(),
+            }),
+            destroy_webviews,
+        })
+    }
+
+    pub fn open_blank_tab_in_stack(
+        &mut self,
+        stack_id: TabStackId,
+    ) -> Result<TabTransition, TabError> {
+        self.open_tab_in_stack(stack_id, BLANK_TAB_URL)
+    }
+
+    pub fn close_stack_tabs(&mut self, stack_id: TabStackId) -> Result<TabTransition, TabError> {
+        if self.stack(stack_id).is_none() {
+            return Err(TabError::StackNotFound(stack_id));
+        }
+        let first_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.stack_id == Some(stack_id))
+            .unwrap_or(0);
+        let mut destroy_webviews = Vec::new();
+        self.tabs.retain(|t| {
+            if t.stack_id == Some(stack_id) {
+                if t.residency == TabResidency::Live {
+                    destroy_webviews.push(t.id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.stacks.retain(|s| s.id != stack_id);
+
+        if self.tabs.is_empty() {
+            let seq = self.next_seq();
+            let replacement = VirtualTab::new_blank(seq);
+            let new_id = replacement.id;
+            self.tabs.push(replacement);
+            self.active_tab_id = new_id;
+            return Ok(TabTransition {
+                active_tab_id: new_id,
+                spawn_or_restore: Some(RestorePlan {
+                    tab_id: new_id,
+                    url: BLANK_TAB_URL.to_owned(),
+                    scroll: ScrollPosition::default(),
+                }),
+                destroy_webviews,
+            });
+        }
+
+        if self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+            return Ok(TabTransition {
+                active_tab_id: self.active_tab_id,
+                spawn_or_restore: None,
+                destroy_webviews,
+            });
+        }
+
+        let next_idx = first_idx.min(self.tabs.len() - 1);
+        let next_id = self.tabs[next_idx].id;
+        let mut sub_transition = self.select_tab(next_id)?;
+        destroy_webviews.append(&mut sub_transition.destroy_webviews);
+
+        Ok(TabTransition {
+            active_tab_id: sub_transition.active_tab_id,
+            spawn_or_restore: sub_transition.spawn_or_restore,
+            destroy_webviews,
+        })
+    }
+
+    pub fn open_link_in_tab_stack(
+        &mut self,
+        source_tab_id: TabId,
+        url: &str,
+    ) -> Result<TabTransition, TabError> {
+        let source_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == source_tab_id)
+            .ok_or(TabError::NotFound(source_tab_id))?;
+        let clean_url = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
+
+        let (target_stack_id, insert_at) = if self.tabs[source_idx].pinned {
+            let new_sid = TabStackId::new();
+            self.stacks.push(TabStack {
+                id: new_sid,
+                title: String::new(),
+                collapsed: false,
+            });
+            (new_sid, self.tabs.len())
+        } else if let Some(existing_sid) = self.tabs[source_idx].stack_id {
+            if let Ok(stack) = self.stack_mut(existing_sid) {
+                stack.collapsed = false;
+            }
+            (existing_sid, source_idx + 1)
+        } else {
+            let new_sid = TabStackId::new();
+            self.stacks.push(TabStack {
+                id: new_sid,
+                title: String::new(),
+                collapsed: false,
+            });
+            self.tabs[source_idx].stack_id = Some(new_sid);
+            (new_sid, source_idx + 1)
+        };
+
+        let seq = self.next_seq();
+        let new_tab = VirtualTab {
+            id: TabId::new(),
+            url: clean_url.clone(),
+            title: String::new(),
+            scroll: ScrollPosition::default(),
+            residency: TabResidency::Live,
+            pinned: false,
+            stack_id: Some(target_stack_id),
+            is_loading: false,
+            history: TabHistoryState::default(),
+            last_active_seq: seq,
+        };
+        let new_id = new_tab.id;
+        self.tabs.insert(insert_at, new_tab);
+        self.active_tab_id = new_id;
+        let destroy_webviews = self.evict_excess_live_tabs();
+
+        Ok(TabTransition {
+            active_tab_id: new_id,
+            spawn_or_restore: Some(RestorePlan {
+                tab_id: new_id,
+                url: clean_url,
+                scroll: ScrollPosition::default(),
+            }),
+            destroy_webviews,
+        })
+    }
+
     pub fn open_tab(&mut self, url: &str) -> Result<TabTransition, TabError> {
         let clean_url = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
         let seq = self.next_seq();
@@ -261,9 +754,10 @@ impl TabManager {
             title: String::new(),
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
+            pinned: false,
+            stack_id: None,
             is_loading: false,
-            can_go_back: false,
-            can_go_forward: false,
+            history: TabHistoryState::default(),
             last_active_seq: seq,
         };
         let new_id = tab.id;
@@ -296,9 +790,10 @@ impl TabManager {
             title: String::new(),
             scroll: ScrollPosition::default(),
             residency: TabResidency::Suspended,
+            pinned: false,
+            stack_id: None,
             is_loading: false,
-            can_go_back: false,
-            can_go_forward: false,
+            history: TabHistoryState::default(),
             last_active_seq: seq,
         };
         let id = tab.id;
@@ -350,6 +845,7 @@ impl TabManager {
             .ok_or(TabError::NotFound(id))?;
 
         let removed = self.tabs.remove(idx);
+        self.prune_empty_stacks();
         let mut destroy_webviews = Vec::new();
         if removed.residency == TabResidency::Live {
             destroy_webviews.push(removed.id);
@@ -434,12 +930,13 @@ impl TabManager {
     ) -> Result<(), TabError> {
         let tab = self.tab_mut(id)?;
         if tab.residency == TabResidency::Suspended {
-            tab.can_go_back = false;
-            tab.can_go_forward = false;
+            tab.history = TabHistoryState::default();
             return Ok(());
         }
-        tab.can_go_back = can_go_back;
-        tab.can_go_forward = can_go_forward;
+        tab.history = TabHistoryState {
+            can_go_back,
+            can_go_forward,
+        };
         Ok(())
     }
 
@@ -451,8 +948,7 @@ impl TabManager {
             if tab.id == active_id {
                 tab.residency = TabResidency::Live;
                 tab.is_loading = false;
-                tab.can_go_back = false;
-                tab.can_go_forward = false;
+                tab.history = TabHistoryState::default();
                 restore_plan = Some(RestorePlan {
                     tab_id: tab.id,
                     url: tab.url.clone(),
@@ -480,6 +976,14 @@ impl TabManager {
             return Err("workspace tab list cannot be empty".into());
         }
 
+        let mut seen_stack_ids = BTreeSet::new();
+        for stack in &mut self.stacks {
+            if stack.id.0.is_nil() || !seen_stack_ids.insert(stack.id) {
+                return Err(format!("invalid or duplicate tab stack ID: {}", stack.id));
+            }
+            stack.title = stack.title.trim().to_owned();
+        }
+
         let mut seen_ids = BTreeSet::new();
         let mut max_seq = self.seq_counter;
         for tab in &mut self.tabs {
@@ -497,6 +1001,7 @@ impl TabManager {
             return Err("active_tab_id does not reference any tab".into());
         }
         self.seq_counter = max_seq;
+        self.normalize_tab_order();
         let _ = self.prepare_cold_restore();
         Ok(())
     }
@@ -686,8 +1191,11 @@ mod tests {
         mgr.update_history_state(id, true, false).unwrap();
         mgr.update_title(id, "Vault").unwrap();
         assert!(mgr.active_tab().is_loading, "loading flag updated");
-        assert!(mgr.active_tab().can_go_back, "can_go_back updated");
-        assert!(!mgr.active_tab().can_go_forward, "can_go_forward updated");
+        assert!(mgr.active_tab().history.can_go_back, "can_go_back updated");
+        assert!(
+            !mgr.active_tab().history.can_go_forward,
+            "can_go_forward updated"
+        );
 
         assert!(
             matches!(
@@ -796,7 +1304,7 @@ mod tests {
         mgr.update_history_state(bg, true, true).unwrap();
         let tab = mgr.tab(bg).unwrap();
         assert!(
-            !tab.is_loading && !tab.can_go_back && !tab.can_go_forward,
+            !tab.is_loading && !tab.history.can_go_back && !tab.history.can_go_forward,
             "Suspended tab must ignore true loading/history updates"
         );
     }
@@ -846,6 +1354,229 @@ mod tests {
         assert!(
             excessive.validate_invariants().is_err(),
             "excessive max_live_webviews in persisted JSON must be rejected"
+        );
+    }
+
+    fn assert_tab_manager_invariants(mgr: &TabManager) {
+        assert!(
+            mgr.live_webview_count() <= mgr.max_live_webviews(),
+            "live WebView budget must never be exceeded"
+        );
+        let mut seen_unpinned = false;
+        let mut finished_stacks = BTreeSet::new();
+        let mut current_run_stack: Option<TabStackId> = None;
+
+        for tab in mgr.tabs() {
+            if tab.pinned {
+                assert!(
+                    !seen_unpinned,
+                    "all pinned tabs must precede unpinned tabs: {:?}",
+                    mgr.tabs()
+                );
+                assert_eq!(
+                    tab.stack_id, None,
+                    "pinned tab must never belong to a stack"
+                );
+            } else {
+                seen_unpinned = true;
+            }
+
+            if current_run_stack != tab.stack_id {
+                if let Some(prev_sid) = current_run_stack {
+                    finished_stacks.insert(prev_sid);
+                }
+                if let Some(next_sid) = tab.stack_id {
+                    assert!(
+                        !finished_stacks.contains(&next_sid),
+                        "tabs in stack {next_sid} must remain contiguous"
+                    );
+                    assert!(
+                        mgr.stack(next_sid).is_some(),
+                        "tab stack_id {next_sid} must exist in mgr.stacks()"
+                    );
+                }
+                current_run_stack = tab.stack_id;
+            }
+        }
+
+        for stack in mgr.stacks() {
+            assert!(
+                mgr.stack_member_count(stack.id) >= 1,
+                "zero-member stack {} must be automatically removed",
+                stack.id
+            );
+        }
+    }
+
+    #[test]
+    fn pins_and_unpins_tabs_preserving_partition_detaching_from_stacks_and_cleaning_empty_stacks() {
+        let mut mgr = TabManager::new();
+        let t0 = mgr.active_tab_id();
+        mgr.update_url(t0, "https://zero.example.com/").unwrap();
+        let t1 = mgr
+            .open_tab("https://one.example.com/")
+            .unwrap()
+            .active_tab_id;
+        let t2 = mgr
+            .open_tab("https://two.example.com/")
+            .unwrap()
+            .active_tab_id;
+
+        // Put t2 into a 1-tab stack, then pin t2 -> must detach from stack, delete 0-member stack, and move to index 0.
+        let sid = mgr.create_stack_from_tab(t2, None).unwrap();
+        assert_eq!(mgr.stacks().len(), 1, "1-tab stack is kept alive");
+        assert_eq!(mgr.stacks()[0].id, sid, "created stack id matches");
+        mgr.pin_tab(t2).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert!(
+            mgr.stacks().is_empty(),
+            "pinning sole member of a stack must prune the empty stack"
+        );
+        assert!(mgr.tab(t2).unwrap().pinned, "t2 is pinned");
+        assert_eq!(mgr.tab(t2).unwrap().stack_id, None, "pinned tab detached");
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2, t0, t1],
+            "pinned tab moved to front before unpinned tabs"
+        );
+
+        // Pinning t1 places it at the end of the pinned section [t2, t1, t0].
+        mgr.pin_tab(t1).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2, t1, t0],
+            "second pinned tab sits at end of pinned range"
+        );
+
+        // Unpinning t2 moves it to the start of the unpinned range (right after pinned t1): [t1, t2, t0].
+        mgr.unpin_tab(t2).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert!(!mgr.tab(t2).unwrap().pinned, "t2 unpinned");
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t1, t2, t0],
+            "unpinned tab moves immediately after remaining pinned section"
+        );
+    }
+
+    #[test]
+    fn manages_tab_stacks_contiguity_collapse_ungroup_and_open_link_in_tab_stack_within_lru_cap() {
+        let mut mgr = TabManager::new();
+        let t_pin = mgr.active_tab_id();
+        mgr.update_url(t_pin, "https://pinned.example.com/")
+            .unwrap();
+        mgr.pin_tab(t_pin).unwrap();
+
+        let t_a = mgr
+            .open_tab("https://docs.example.com/intro")
+            .unwrap()
+            .active_tab_id;
+        let t_b = mgr
+            .open_tab("https://other.example.com/")
+            .unwrap()
+            .active_tab_id;
+        assert_tab_manager_invariants(&mgr);
+
+        // Cannot create a stack directly on a pinned tab.
+        assert_eq!(
+            mgr.create_stack_from_tab(t_pin, None).unwrap_err(),
+            TabError::CannotStackPinnedTab(t_pin),
+            "pinned tabs cannot enter a stack"
+        );
+
+        // 1. `open_link_in_tab_stack` from unpinned, unstacked `t_a` creates a 2-tab stack [t_a, t_a2].
+        let tr1 = mgr
+            .open_link_in_tab_stack(t_a, "https://docs.example.com/api")
+            .unwrap();
+        let t_a2 = tr1.active_tab_id;
+        assert_tab_manager_invariants(&mgr);
+        let stack_docs = mgr
+            .tab(t_a)
+            .unwrap()
+            .stack_id
+            .expect("t_a joined new stack");
+        assert_eq!(
+            mgr.tab(t_a2).unwrap().stack_id,
+            Some(stack_docs),
+            "new link tab shares t_a stack"
+        );
+        assert_eq!(
+            mgr.stack_display_title(stack_docs).as_deref(),
+            Some("docs.example.com"),
+            "unnamed stack auto-derives host name from first member"
+        );
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t_pin, t_a, t_a2, t_b],
+            "new stacked link tab inserted contiguously right after source tab"
+        );
+
+        // 2. Collapse `stack_docs`, then `open_link_in_tab_stack` from `t_a` -> auto-expands & appends in same stack.
+        assert!(
+            mgr.toggle_stack_collapsed(stack_docs).unwrap(),
+            "stack collapsed"
+        );
+        assert!(
+            mgr.stack_contains_active_tab(stack_docs),
+            "collapsed stack tracks active member"
+        );
+        let tr2 = mgr
+            .open_link_in_tab_stack(t_a, "https://docs.example.com/guide")
+            .unwrap();
+        let t_a3 = tr2.active_tab_id;
+        assert_tab_manager_invariants(&mgr);
+        assert!(
+            !mgr.stack(stack_docs).unwrap().collapsed,
+            "opening link in collapsed stack auto-expands it"
+        );
+        assert_eq!(mgr.stack_member_count(stack_docs), 3);
+
+        // 3. Removing middle tab `t_a3` from `stack_docs` must NOT split `[t_a, t_a2]`.
+        mgr.remove_tab_from_stack(t_a3).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert_eq!(mgr.tab(t_a3).unwrap().stack_id, None);
+        assert_eq!(mgr.stack_member_count(stack_docs), 2);
+
+        // 4. `open_link_in_tab_stack` from pinned `t_pin` keeps `t_pin` pinned and creates a new stack in unpinned section.
+        let tr3 = mgr
+            .open_link_in_tab_stack(t_pin, "https://news.example.com/story")
+            .unwrap();
+        let t_news = tr3.active_tab_id;
+        assert_tab_manager_invariants(&mgr);
+        assert!(
+            mgr.tab(t_pin).unwrap().pinned && mgr.tab(t_pin).unwrap().stack_id.is_none(),
+            "source pinned tab remains pinned and unstacked"
+        );
+        let stack_news = mgr
+            .tab(t_news)
+            .unwrap()
+            .stack_id
+            .expect("link from pinned tab opens in a new stack");
+        assert_ne!(stack_news, stack_docs);
+
+        // 5. Move `t_b` into `stack_news`, open a blank tab inside `stack_news`, then ungroup `stack_docs` and close `stack_news`.
+        mgr.move_tab_to_stack(t_b, stack_news).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert_eq!(mgr.stack_member_count(stack_news), 2);
+
+        let _ = mgr.open_blank_tab_in_stack(stack_news).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert_eq!(mgr.stack_member_count(stack_news), 3);
+
+        mgr.ungroup_stack(stack_docs).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert!(mgr.stack(stack_docs).is_none(), "stack_docs ungrouped");
+        assert!(
+            mgr.tab(t_a).is_some() && mgr.tab(t_a2).is_some(),
+            "ungrouping preserves member tabs"
+        );
+
+        let _ = mgr.close_stack_tabs(stack_news).unwrap();
+        assert_tab_manager_invariants(&mgr);
+        assert!(
+            mgr.stack(stack_news).is_none() && mgr.tab(t_news).is_none() && mgr.tab(t_b).is_none(),
+            "close_stack_tabs closes all member tabs and removes stack"
         );
     }
 }

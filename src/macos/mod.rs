@@ -19,7 +19,7 @@ use crate::{
     controller::{
         AppController, PlatformEffect, StatusTone, VaultConnectionMode, WebViewStateUpdate,
     },
-    tabs::{ScrollPosition, TabId},
+    tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
     url_input::sanitize_navigable_url,
@@ -123,6 +123,40 @@ unsafe extern "C" {
     );
 
     pub(crate) fn ss_macos_window_active_webview_is_loading(win_id: u64) -> bool;
+    pub(crate) fn ss_macos_window_sidebar_scroll_offset_y(win_id: u64) -> f64;
+    pub(crate) fn ss_macos_window_workspace_select_menu_titles_json(win_id: u64) -> *mut c_char;
+    pub(crate) fn ss_macos_window_invoke_workspace_select_menu_item(
+        win_id: u64,
+        workspace_uuid: *const c_char,
+    ) -> bool;
+    pub(crate) fn ss_macos_window_invoke_workspace_plus_menu_item(
+        win_id: u64,
+        item_index: u32,
+    ) -> bool;
+    pub(crate) fn ss_macos_window_tab_context_menu_titles_json(
+        win_id: u64,
+        tab_uuid: *const c_char,
+    ) -> *mut c_char;
+    pub(crate) fn ss_macos_window_invoke_tab_context_menu_title(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        item_title_utf8: *const c_char,
+    ) -> bool;
+    pub(crate) fn ss_macos_window_stack_context_menu_titles_json(
+        win_id: u64,
+        stack_uuid: *const c_char,
+    ) -> *mut c_char;
+    pub(crate) fn ss_macos_window_invoke_stack_context_menu_title(
+        win_id: u64,
+        stack_uuid: *const c_char,
+        item_title_utf8: *const c_char,
+    ) -> bool;
+    pub(crate) fn ss_macos_webview_test_context_menu_json(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        include_wk_open_link_item: bool,
+        invoke_title_or_null: *const c_char,
+    ) -> *mut c_char;
     pub(crate) fn ss_macos_webview_eval_js_sync(
         win_id: u64,
         tab_uuid: *const c_char,
@@ -875,6 +909,130 @@ pub extern "C" fn ss_rust_on_open_new_tab_url(win_id: u64, url_utf8: *const c_ch
     };
     let effects = with_controller_mut(|ctrl| ctrl.open_new_tab(WindowId(win_id), Some(url)))
         .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_open_link_in_tab_stack(
+    win_id: u64,
+    source_tab_uuid: *const c_char,
+    url_utf8: *const c_char,
+) {
+    let (Some(tid), Some(url)) = (parse_uuid_cstr(source_tab_uuid), cstr_to_str(url_utf8)) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.open_link_in_tab_stack(WindowId(win_id), TabId(tid), url))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_open_workspace_sheet(win_id: u64, focus_create: bool) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.open_workspace_sheet(WindowId(win_id), focus_create))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_toggle_pin(win_id: u64, tab_uuid: *const c_char) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.toggle_pin_tab(WindowId(win_id), TabId(tid)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_reload(win_id: u64, tab_uuid: *const c_char) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.reload_tab(WindowId(win_id), TabId(tid)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_create_stack(win_id: u64, tab_uuid: *const c_char) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.create_stack_from_tab(WindowId(win_id), TabId(tid)))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_move_to_stack(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    stack_uuid: *const c_char,
+) {
+    let (Some(tid), Some(sid)) = (parse_uuid_cstr(tab_uuid), parse_uuid_cstr(stack_uuid)) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.move_tab_to_stack(WindowId(win_id), TabId(tid), TabStackId(sid))
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_remove_from_stack(win_id: u64, tab_uuid: *const c_char) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.remove_tab_from_stack(WindowId(win_id), TabId(tid)))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_stack_toggle_collapsed(win_id: u64, stack_uuid: *const c_char) {
+    let Some(sid) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.toggle_stack_collapsed(WindowId(win_id), TabStackId(sid)))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_stack_open_new_tab(win_id: u64, stack_uuid: *const c_char) {
+    let Some(sid) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.open_new_tab_in_stack(WindowId(win_id), TabStackId(sid)))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_stack_ungroup(win_id: u64, stack_uuid: *const c_char) {
+    let Some(sid) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.ungroup_stack(WindowId(win_id), TabStackId(sid)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_stack_close_all_tabs(win_id: u64, stack_uuid: *const c_char) {
+    let Some(sid) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.close_stack_tabs(WindowId(win_id), TabStackId(sid)))
+            .unwrap_or_default();
     execute_effects(effects);
 }
 

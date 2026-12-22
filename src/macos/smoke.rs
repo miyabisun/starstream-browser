@@ -35,14 +35,21 @@ use crate::{
         ss_macos_request_terminate_running_app, ss_macos_schedule_state_flush,
         ss_macos_terminate_and_wait_pid, ss_macos_webview_eval_js_sync,
         ss_macos_webview_live_url_copy, ss_macos_webview_show_active,
-        ss_macos_webview_spawn_or_restore, ss_macos_window_active_webview_is_loading,
-        ss_macos_window_close, ss_macos_window_create,
+        ss_macos_webview_spawn_or_restore, ss_macos_webview_test_context_menu_json,
+        ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_create,
         ss_macos_window_fill_and_submit_vault_unlock, ss_macos_window_focus,
-        ss_macos_window_focused_overlay_field_copy, ss_macos_window_live_webview_count,
-        ss_macos_window_perform_close, ss_macos_window_set_content_size, sync_window_ui_now,
-        take_owned_cstring, with_controller, with_controller_mut,
+        ss_macos_window_focused_overlay_field_copy,
+        ss_macos_window_invoke_stack_context_menu_title,
+        ss_macos_window_invoke_tab_context_menu_title,
+        ss_macos_window_invoke_workspace_plus_menu_item,
+        ss_macos_window_invoke_workspace_select_menu_item, ss_macos_window_live_webview_count,
+        ss_macos_window_perform_close, ss_macos_window_set_content_size,
+        ss_macos_window_sidebar_scroll_offset_y, ss_macos_window_stack_context_menu_titles_json,
+        ss_macos_window_tab_context_menu_titles_json,
+        ss_macos_window_workspace_select_menu_titles_json, sync_window_ui_now, take_owned_cstring,
+        with_controller, with_controller_mut,
     },
-    storage::{PersistedBrowserState, save_state_atomic},
+    storage::{PersistedBrowserState, load_state, save_state_atomic},
     tabs::TabId,
     theme::{
         DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
@@ -157,6 +164,36 @@ pub struct AppLaunchVerificationMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct WorkspaceHeaderSmokeMetrics {
+    pub shared_bitwarden_across_workspaces: bool,
+    pub workspace_select_menu_switched_window: bool,
+    pub workspace_plus_menu_create_and_manage_modes: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PinnedTabSmokeMetrics {
+    pub vertical_scroll_offset_at_16_min_window: f64,
+    pub vertical_scroll_offset_at_22_default_window: f64,
+    pub pinned_tab_blocked_cmd_w_close: bool,
+    pub pinned_state_persisted_to_disk: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkStackContextMenuMetrics {
+    pub webview_link_opened_in_stack: bool,
+    pub shadow_dom_link_opened_in_stack: bool,
+    pub non_link_and_javascript_link_omitted_stack_menu: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerticalTabsStacksMetrics {
+    pub workspace_header: WorkspaceHeaderSmokeMetrics,
+    pub pinned_and_scroll: PinnedTabSmokeMetrics,
+    pub tab_stack_lifecycle_verified: bool,
+    pub link_context_menu: LinkStackContextMenuMetrics,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -170,6 +207,7 @@ pub struct SmokeMetrics {
     pub reinit_safety: ReinitSafetyMetrics,
     pub app_launch: AppLaunchVerificationMetrics,
     pub isolation: IsolationMetrics,
+    pub vertical_tabs_and_stacks: VerticalTabsStacksMetrics,
     pub tab_lru_steps: Vec<TabLruStepMetric>,
     pub tab_restore: TabRestoreMetrics,
     pub autofill: ControlledAutofillMetrics,
@@ -196,6 +234,7 @@ impl Drop for LoopbackServerHandle {
 
 struct SmokeEnv {
     temp_dir: PathBuf,
+    state_path: PathBuf,
     out_dir: PathBuf,
     origin_a: String,
     origin_a_hits: Arc<Mutex<BTreeSet<String>>>,
@@ -292,6 +331,28 @@ fn login_page_html(portal_label: &str) -> String {
 </body>
 </html>"#
     )
+}
+
+fn links_hub_page_html() -> String {
+    r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Starstream Links Hub</title></head>
+<body style="margin:0;padding:28px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;">
+  <div style="max-width:560px;padding:22px;border-radius:12px;background:#22262a;border:1px solid #2d3238;">
+    <h1 style="margin:0 0 12px 0;font-size:18px;">ドキュメント参照リンク一覧</h1>
+    <p id="plain-paragraph" style="margin:0 0 14px 0;color:#97a0aa;font-size:13px;">右クリックのタブスタック起動検証ページです。</p>
+    <p style="margin:0 0 10px 0;"><a id="normal-link" href="/article/2" style="color:#7fb0e5;">Spec Note #2 を開く</a></p>
+    <div id="shadow-host" style="margin:0 0 10px 0;"></div>
+    <p style="margin:0;"><a id="js-link" href="javascript:void(0)" style="color:#97a0aa;">JavaScript アクション</a></p>
+  </div>
+  <script>
+    const host = document.getElementById("shadow-host");
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = '<a id="shadow-link" href="/article/3" style="color:#7fb0e5;"><span id="shadow-inner">Shadow Spec Note #3 を開く</span></a>';
+  </script>
+</body>
+</html>"#
+        .to_owned()
 }
 
 fn article_page_html(index: usize) -> String {
@@ -411,6 +472,8 @@ fn build_mock_web_response(
              <code id=\"http-cookie\" style=\"color:#7aa5d8;\">{cookie_hdr}</code></div></body></html>"
         );
         (String::new(), body)
+    } else if raw_target.starts_with("/links-hub") {
+        (String::new(), links_hub_page_html())
     } else if let Some(num_str) = raw_target.strip_prefix("/article/") {
         let idx = num_str.parse::<usize>().unwrap_or(1);
         (String::new(), article_page_html(idx))
@@ -823,7 +886,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     let mock_vw = spawn_smoke_vaultwarden_server(&web_a.base_url, vault_email, vault_pw)?;
 
     let pb_cstr = CString::new(SMOKE_PASTEBOARD_NAME).map_err(|e| e.to_string())?;
-    let mut ctrl = AppController::new_in_memory(state_path, SystemAppearance::Dark);
+    let mut ctrl = AppController::new_in_memory(state_path.clone(), SystemAppearance::Dark);
     let work_ws_id = ctrl.persisted().registry.workspaces()[0].id();
     ctrl.configure_workspace(work_ws_id, "Work", Some("Work".into()))
         .map_err(|e| e.to_string())?;
@@ -831,6 +894,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     install_runtime(ctrl, Some(pb_cstr.clone()), true);
     let mut env = SmokeEnv {
         temp_dir: temp_dir.path().to_path_buf(),
+        state_path,
         out_dir: out_dir.to_path_buf(),
         origin_a: web_a.base_url.clone(),
         origin_a_hits: Arc::clone(&web_a.observed_paths),
@@ -882,10 +946,10 @@ fn execute_smoke_phases(
     }
 
     let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
-    let (cookie_isolated, close_ok, isolation) = phase_verify_workspace_isolation(win_work, env)?;
-    let (max_live, many_tabs_count, tab5_id, lru_steps, tab_restore) =
-        phase_verify_tab_lru_and_scroll(win_work, env)?;
-    phase_capture_theme_and_size_matrix(win_work, tab5_id, env)?;
+    let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
+    let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
+    let vertical_tabs_and_stacks =
+        phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
 
@@ -906,25 +970,26 @@ fn execute_smoke_phases(
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
         min_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / MIN_WINDOW_HEIGHT,
-        cookie_isolated,
+        cookie_isolated: ws_outcome.cookie_isolated,
         live_webview_count: final_live,
-        max_live_webviews_observed: max_live,
+        max_live_webviews_observed: lru_outcome.max_live,
         autofill_applied,
         origin_mismatch_blocked: origin_blocked,
         vault_unlocked_item_count: unlocked_count,
         reinit_safety,
         app_launch,
-        isolation,
-        tab_lru_steps: lru_steps,
-        tab_restore,
+        isolation: ws_outcome.isolation,
+        vertical_tabs_and_stacks,
+        tab_lru_steps: lru_outcome.lru_steps,
+        tab_restore: lru_outcome.tab_restore,
         autofill,
         security,
         provisional_and_world_guard: prov_world_guard,
         lifecycle_and_navigation: LifecycleNavigationMetrics {
             spa_push_state_tracked: spa_ok,
-            window_close_released_workspace_and_gwindows: close_ok,
+            window_close_released_workspace_and_gwindows: ws_outcome.close_ok,
             async_vault_unlock_succeeded: async_unlock_ok,
-            scrollable_tab_strip_verified_tabs: many_tabs_count,
+            scrollable_tab_strip_verified_tabs: lru_outcome.many_tabs_count,
         },
         screenshots: env.screenshots.clone(),
     };
@@ -1078,10 +1143,174 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
 }
 
+fn verify_cross_workspace_bitwarden_sharing(
+    win_work: WindowId,
+    win_personal: WindowId,
+    env: &SmokeEnv,
+) -> Result<bool, String> {
+    let login_url = format!("{}/login", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_personal, &login_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_personal, 4_000);
+
+    let initially_shared = with_controller(|c| {
+        let vm_w = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let vm_p = c.build_window_view_model(win_personal, 1280.0, 800.0)?;
+        Some(
+            vm_w.vault.is_unlocked
+                && vm_p.vault.is_unlocked
+                && vm_w.candidates.first().map(|x| x.cipher_id.as_str()) == Some("cipher-work")
+                && vm_p.candidates.first().map(|x| x.cipher_id.as_str()) == Some("cipher-personal"),
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !initially_shared {
+        return Err("Personal Workspace did not immediately share unlocked Bitwarden state".into());
+    }
+
+    // Lock from Window 2 (Personal) -> Window 1 (Work) must immediately become locked too.
+    execute_effects(with_controller_mut(|c| c.lock_vault(Some(win_personal))).unwrap_or_default());
+    let both_locked = with_controller(|c| {
+        let vm_w = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let vm_p = c.build_window_view_model(win_personal, 1280.0, 800.0)?;
+        Some(
+            !vm_w.vault.is_unlocked
+                && !vm_p.vault.is_unlocked
+                && vm_w.candidates.is_empty()
+                && vm_p.candidates.is_empty(),
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !both_locked {
+        return Err("locking Bitwarden in Window 2 did not immediately lock Window 1".into());
+    }
+
+    // Re-unlock from Window 2 (Personal) -> Window 1 (Work) must immediately become unlocked too.
+    execute_effects(
+        with_controller_mut(|c| {
+            c.submit_vault_unlock(
+                win_personal,
+                &env.vault_url,
+                &env.vault_email,
+                zeroize::Zeroizing::new(env.vault_pw.clone()),
+                None,
+            )
+        })
+        .unwrap_or_default(),
+    );
+    execute_effects(
+        with_controller_mut(|c| {
+            c.submit_vault_unlock(
+                win_personal,
+                &env.vault_url,
+                &env.vault_email,
+                zeroize::Zeroizing::new(String::new()),
+                Some("654321"),
+            )
+        })
+        .unwrap_or_default(),
+    );
+    execute_effects(
+        with_controller_mut(|c| c.clear_window_notice(win_personal)).unwrap_or_default(),
+    );
+
+    let reunlocked_shared = with_controller(|c| {
+        let vm_w = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let vm_p = c.build_window_view_model(win_personal, 1280.0, 800.0)?;
+        Some(vm_w.vault.is_unlocked && vm_p.vault.is_unlocked && vm_w.candidates.len() == 2)
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !reunlocked_shared {
+        return Err("unlocking Bitwarden in Window 2 did not immediately unlock Window 1".into());
+    }
+    Ok(true)
+}
+
+fn verify_sidebar_workspace_menus(
+    win_work: WindowId,
+    personal_ws_id: Uuid,
+) -> Result<(bool, bool), String> {
+    sync_window_ui_now(win_work);
+    // SAFETY: Main thread query of Workspace select NSMenu JSON.
+    let menu_json = take_owned_cstring(unsafe {
+        ss_macos_window_workspace_select_menu_titles_json(win_work.0)
+    })
+    .ok_or("missing workspace select menu json")?;
+    let items: serde_json::Value =
+        serde_json::from_str(&menu_json).map_err(|e| format!("bad ws menu json: {e}"))?;
+    let arr = items.as_array().ok_or("ws menu json not array")?;
+    let has_checked_work = arr
+        .iter()
+        .any(|it| it["title"].as_str() == Some("Work") && it["checked"].as_bool() == Some(true));
+    let has_personal = arr
+        .iter()
+        .any(|it| it["title"].as_str() == Some("Personal"));
+    if !has_checked_work || !has_personal {
+        return Err(format!(
+            "unexpected workspace select menu items: {menu_json}"
+        ));
+    }
+
+    let personal_c = CString::new(personal_ws_id.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread invocation of Workspace select NSMenuItem.
+    let switched = unsafe {
+        ss_macos_window_invoke_workspace_select_menu_item(win_work.0, personal_c.as_ptr())
+    };
+    let personal_open =
+        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
+            .flatten()
+            .is_some();
+    if !switched || !personal_open {
+        return Err("Workspace select NSMenu failed to focus/open target Workspace".into());
+    }
+
+    // SAFETY: Bring Work window front and test `+` button menu items 0 (create) and 1 (manage).
+    unsafe {
+        ss_macos_window_focus(win_work.0);
+    }
+    // SAFETY: Main thread invocation of `+` menu item 0 (`新規 Workspace を作成…`).
+    let invoked_create = unsafe { ss_macos_window_invoke_workspace_plus_menu_item(win_work.0, 0) };
+    let create_focused = focused_overlay_field(win_work).as_deref() == Some("ws_name");
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
+
+    // SAFETY: Main thread invocation of `+` menu item 1 (`Workspace を管理・削除…`).
+    let invoked_manage = unsafe { ss_macos_window_invoke_workspace_plus_menu_item(win_work.0, 1) };
+    let manage_not_in_input = focused_overlay_field(win_work).is_none()
+        && with_controller(|c| {
+            let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+            Some(vm.active_overlay == "workspace_sheet" && !vm.workspace_sheet_focus_create)
+        })
+        .flatten()
+        .unwrap_or(false);
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
+
+    if !invoked_create || !create_focused || !invoked_manage || !manage_not_in_input {
+        return Err(format!(
+            "Workspace + menu failed: inv_create={invoked_create}, focus_create={create_focused}, inv_mgr={invoked_manage}, mgr_mode={manage_not_in_input}"
+        ));
+    }
+    Ok((true, true))
+}
+
+struct WorkspaceIsolationPhaseOutcome {
+    cookie_isolated: bool,
+    close_ok: bool,
+    header_metrics: WorkspaceHeaderSmokeMetrics,
+    isolation: IsolationMetrics,
+}
+
 fn phase_verify_workspace_isolation(
     win_work: WindowId,
     env: &mut SmokeEnv,
-) -> Result<(bool, bool, IsolationMetrics), String> {
+) -> Result<WorkspaceIsolationPhaseOutcome, String> {
     let fx = with_controller_mut(|c| {
         c.create_and_open_workspace(win_work, "Personal", Some("Personal".into()))
     })
@@ -1093,6 +1322,8 @@ fn phase_verify_workspace_isolation(
             .flatten()
             .ok_or("missing Personal workspace UUID")?;
     env.created_workspaces.push(personal_ws_id);
+
+    let shared_vault_ok = verify_cross_workspace_bitwarden_sharing(win_work, win_personal, env)?;
 
     let set_a = format!("{}/cookie-set?value=work-alpha", env.origin_a);
     let read_url = format!("{}/cookie-read", env.origin_a);
@@ -1136,6 +1367,7 @@ fn phase_verify_workspace_isolation(
     }
 
     let close_ok = verify_window_close_and_reopen(win_personal, personal_ws_id)?;
+    let (ws_select_ok, ws_plus_ok) = verify_sidebar_workspace_menus(win_work, personal_ws_id)?;
     let datastore_removed = verify_sandbox_datastore_deletion(win_work, env)?;
 
     let work_ws_id = with_controller(|c| c.persisted().registry.workspace_for_window(win_work))
@@ -1158,17 +1390,22 @@ fn phase_verify_workspace_isolation(
 
     verify_min_window_crowded_workspace_sheet(win_work, env)?;
 
-    Ok((
+    Ok(WorkspaceIsolationPhaseOutcome {
         cookie_isolated,
         close_ok,
-        IsolationMetrics {
+        header_metrics: WorkspaceHeaderSmokeMetrics {
+            shared_bitwarden_across_workspaces: shared_vault_ok,
+            workspace_select_menu_switched_window: ws_select_ok,
+            workspace_plus_menu_create_and_manage_modes: ws_plus_ok,
+        },
+        isolation: IsolationMetrics {
             workspace_a_cookie: ws_a_cookie,
             workspace_b_cookie_before_set: ws_b_before,
             workspace_b_cookie_after_set: ws_b_after,
             workspace_a_cookie_recheck: ws_a_recheck,
             deleted_workspace_datastore_removed: datastore_removed,
         },
-    ))
+    })
 }
 
 fn verify_window_close_and_reopen(
@@ -1368,10 +1605,112 @@ fn record_lru_step(
     Ok(())
 }
 
+fn verify_vertical_sidebar_scrolling_16_and_22(
+    win_work: WindowId,
+    extra_tabs: &mut Vec<TabId>,
+    lru_steps: &mut Vec<TabLruStepMetric>,
+    max_live: &mut u32,
+    env: &mut SmokeEnv,
+) -> Result<(f64, f64), String> {
+    for idx in 6..=16 {
+        let u = format!("{}/article/{idx}", env.origin_a);
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(win_work, Some(&u))).unwrap_or_default(),
+        );
+        wait_until_loaded(win_work, 4_000);
+        extra_tabs.push(active_tab_of(win_work)?);
+        if idx == 16 {
+            record_lru_step(win_work, "tab_16_opened", lru_steps, max_live)?;
+        }
+    }
+
+    // SAFETY: Main thread window resize to 800x560 and active tab scroll check for 16 tabs.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    }
+    if let Some(&tab15_id) = extra_tabs.get(9) {
+        execute_effects(
+            with_controller_mut(|c| c.select_tab(win_work, tab15_id)).unwrap_or_default(),
+        );
+    }
+    if let Some(&tab16_id) = extra_tabs.last() {
+        execute_effects(
+            with_controller_mut(|c| c.select_tab(win_work, tab16_id)).unwrap_or_default(),
+        );
+    }
+    // SAFETY: Query vertical NSScrollView offset at 800x560 with 16 tabs.
+    let scroll_16_min = unsafe { ss_macos_window_sidebar_scroll_offset_y(win_work.0) };
+    let sixteen_min_ok = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)?;
+        Some(
+            vm.tabs.len() == 16
+                && vm.tabs_content_height > vm.tabs_viewport_rect.height
+                && vm.tabs_viewport_rect.y + vm.tabs_viewport_rect.height
+                    <= vm.sidebar_footer_rect.y + 0.01
+                && scroll_16_min > 40.0,
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !sixteen_min_ok {
+        return Err(format!(
+            "16 vertical tabs did not scroll cleanly at 800x560 (offset={scroll_16_min})"
+        ));
+    }
+
+    // SAFETY: Main thread window resize back to 1280x800.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    for idx in 17..=22 {
+        let u = format!("{}/article/{idx}", env.origin_a);
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(win_work, Some(&u))).unwrap_or_default(),
+        );
+        wait_until_loaded(win_work, 4_000);
+        extra_tabs.push(active_tab_of(win_work)?);
+        if idx == 22 {
+            record_lru_step(win_work, "tab_22_opened", lru_steps, max_live)?;
+        }
+    }
+    // SAFETY: Query vertical NSScrollView offset at 1280x800 with 22 tabs.
+    let scroll_22_def = unsafe { ss_macos_window_sidebar_scroll_offset_y(win_work.0) };
+    let many_tabs_ok = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        Some(
+            vm.tabs.len() == 22
+                && vm.tabs_content_height > vm.tabs_viewport_rect.height
+                && vm.tabs_viewport_rect.y + vm.tabs_viewport_rect.height
+                    <= vm.sidebar_footer_rect.y + 0.01
+                && scroll_22_def > 40.0,
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !many_tabs_ok {
+        return Err(format!(
+            "22 vertical tabs failed viewport overflow check at 1280x800 (offset={scroll_22_def})"
+        ));
+    }
+    capture_png(win_work, env, "sumi-many-tabs-1280x800.png")?;
+    Ok((scroll_16_min, scroll_22_def))
+}
+
+struct TabLruPhaseOutcome {
+    max_live: u32,
+    many_tabs_count: usize,
+    scroll_16_min: f64,
+    scroll_22_def: f64,
+    tab1_id: TabId,
+    tab5_id: TabId,
+    lru_steps: Vec<TabLruStepMetric>,
+    tab_restore: TabRestoreMetrics,
+}
+
 fn phase_verify_tab_lru_and_scroll(
     win_work: WindowId,
     env: &mut SmokeEnv,
-) -> Result<(u32, usize, TabId, Vec<TabLruStepMetric>, TabRestoreMetrics), String> {
+) -> Result<TabLruPhaseOutcome, String> {
     let tab1_id = active_tab_of(win_work)?;
     let tab1_url = format!("{}/article/1", env.origin_a);
     execute_effects(
@@ -1414,33 +1753,13 @@ fn phase_verify_tab_lru_and_scroll(
     record_lru_step(win_work, "tab_5_opened", &mut lru_steps, &mut max_live)?;
 
     let mut extra_tabs = Vec::new();
-    for idx in 6..=16 {
-        let u = format!("{}/article/{idx}", env.origin_a);
-        execute_effects(
-            with_controller_mut(|c| c.open_new_tab(win_work, Some(&u))).unwrap_or_default(),
-        );
-        wait_until_loaded(win_work, 4_000);
-        extra_tabs.push(active_tab_of(win_work)?);
-        if idx == 16 {
-            record_lru_step(win_work, "tab_16_opened", &mut lru_steps, &mut max_live)?;
-        }
-    }
-
-    let many_tabs_ok = with_controller(|c| {
-        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
-        Some(
-            vm.tabs.len() == 16
-                && vm.tabs_content_width > vm.tabs_viewport_rect.width
-                && vm.tabs_viewport_rect.x + vm.tabs_viewport_rect.width + 4.0
-                    <= vm.new_tab_rect.x + 0.01,
-        )
-    })
-    .flatten()
-    .unwrap_or(false);
-    if !many_tabs_ok {
-        return Err("16-tab strip viewport overflowed or overlapped + button".into());
-    }
-    capture_png(win_work, env, "sumi-many-tabs-1280x800.png")?;
+    let (scroll_16_min, scroll_22_def) = verify_vertical_sidebar_scrolling_16_and_22(
+        win_work,
+        &mut extra_tabs,
+        &mut lru_steps,
+        &mut max_live,
+        env,
+    )?;
 
     for extra_id in extra_tabs {
         execute_effects(
@@ -1465,25 +1784,258 @@ fn phase_verify_tab_lru_and_scroll(
         ));
     }
 
-    Ok((
+    Ok(TabLruPhaseOutcome {
         max_live,
-        16,
+        many_tabs_count: 22,
+        scroll_16_min,
+        scroll_22_def,
+        tab1_id,
         tab5_id,
         lru_steps,
-        TabRestoreMetrics {
+        tab_restore: TabRestoreMetrics {
             restored_url,
             target_scroll_y,
             restored_scroll_y,
             scroll_restored_accurately: scroll_ok,
         },
-    ))
+    })
 }
 
-fn phase_capture_theme_and_size_matrix(
+fn invoke_tab_menu_item(win_id: WindowId, tab_id: TabId, title: &str) -> Result<(), String> {
+    sync_window_ui_now(win_id);
+    let tab_c = CString::new(tab_id.to_string()).map_err(|e| e.to_string())?;
+    let title_c = CString::new(title).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread invocation of real SSTabRowView context menu item.
+    let ok = unsafe {
+        ss_macos_window_invoke_tab_context_menu_title(win_id.0, tab_c.as_ptr(), title_c.as_ptr())
+    };
+    if !ok {
+        // SAFETY: Main thread query of SSTabRowView context menu titles for diagnostic reporting.
+        let diag = take_owned_cstring(unsafe {
+            ss_macos_window_tab_context_menu_titles_json(win_id.0, tab_c.as_ptr())
+        })
+        .unwrap_or_default();
+        return Err(format!(
+            "tab context menu item {title:?} not found on {tab_id}; menu={diag}"
+        ));
+    }
+    Ok(())
+}
+
+fn invoke_stack_menu_item(win_id: WindowId, stack_uuid: &str, title: &str) -> Result<(), String> {
+    sync_window_ui_now(win_id);
+    let sid_c = CString::new(stack_uuid).map_err(|e| e.to_string())?;
+    let title_c = CString::new(title).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread invocation of real SSStackHeaderView context menu item.
+    let ok = unsafe {
+        ss_macos_window_invoke_stack_context_menu_title(win_id.0, sid_c.as_ptr(), title_c.as_ptr())
+    };
+    if !ok {
+        // SAFETY: Main thread query of SSStackHeaderView context menu titles for diagnostic reporting.
+        let diag = take_owned_cstring(unsafe {
+            ss_macos_window_stack_context_menu_titles_json(win_id.0, sid_c.as_ptr())
+        })
+        .unwrap_or_default();
+        return Err(format!(
+            "stack context menu item {title:?} not found on {stack_uuid}; menu={diag}"
+        ));
+    }
+    Ok(())
+}
+
+fn dispatch_webview_right_click_and_inspect_menu(
+    win_id: WindowId,
+    tab_id: TabId,
+    target_js_expr: &str,
+    include_wk_open_link: bool,
+    invoke_title: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let fire_js = format!(
+        "(function(){{ const el = {target_js_expr}; \
+         if (!el) return 'missing'; \
+         const ev = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, composed: true, button: 2 }}); \
+         el.dispatchEvent(ev); return 'fired'; }})()"
+    );
+    let fired = eval_js(win_id, tab_id, &fire_js);
+    if fired != "fired" {
+        return Err(format!(
+            "failed to fire contextmenu on {target_js_expr}: {fired}"
+        ));
+    }
+    pump_ms(60);
+
+    let tab_c = CString::new(tab_id.to_string()).map_err(|e| e.to_string())?;
+    let invoke_c = match invoke_title {
+        Some(t) => Some(CString::new(t).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    // SAFETY: Main thread SSWebView `willOpenMenu:withEvent:` inspection & optional item invocation.
+    let raw_json = take_owned_cstring(unsafe {
+        ss_macos_webview_test_context_menu_json(
+            win_id.0,
+            tab_c.as_ptr(),
+            include_wk_open_link,
+            invoke_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        )
+    })
+    .ok_or("ss_macos_webview_test_context_menu_json returned NULL")?;
+    serde_json::from_str(&raw_json).map_err(|e| format!("bad webview menu json: {e}"))
+}
+
+fn verify_pinned_tab_guard_and_persistence(
     win_work: WindowId,
+    tab1_id: TabId,
+    env: &mut SmokeEnv,
+) -> Result<(bool, bool), String> {
+    invoke_tab_menu_item(win_work, tab1_id, "タブを固定")?;
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab1_id)).unwrap_or_default());
+
+    let before_count = with_controller(|c| {
+        c.build_window_view_model(win_work, 1280.0, 800.0)
+            .map(|vm| vm.tabs.len())
+    })
+    .flatten()
+    .unwrap_or(0);
+
+    execute_effects(
+        with_controller_mut(|c| c.dispatch_shortcut(win_work, ShortcutCommand::CloseTab))
+            .unwrap_or_default(),
+    );
+    let guarded = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        Some(
+            vm.tabs.len() == before_count
+                && vm.tabs.first().is_some_and(|t| t.is_pinned)
+                && vm.status_notice.as_ref().is_some_and(|n| {
+                    n.message == "固定タブは右クリックメニューから閉じるか固定を解除してください"
+                }),
+        )
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !guarded {
+        return Err("Cmd+W failed to protect active pinned tab with warning notice".into());
+    }
+    capture_png(win_work, env, "sumi-pinned-cmd-w-guard-1280x800.png")?;
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(win_work)).unwrap_or_default());
+
+    let disk_state =
+        load_state(&env.state_path).map_err(|e| format!("reload state.json failed: {e}"))?;
+    let persisted_pinned = disk_state
+        .registry
+        .workspaces()
+        .iter()
+        .find(|w| w.name() == "Work")
+        .and_then(|w| w.tabs().tab(tab1_id))
+        .is_some_and(|t| t.pinned);
+    if !persisted_pinned {
+        return Err("pinned tab state was not persisted to state.json".into());
+    }
+    Ok((guarded, persisted_pinned))
+}
+
+fn verify_webview_link_context_menu_and_build_stack(
+    win_work: WindowId,
+    env: &SmokeEnv,
+) -> Result<(TabId, String, bool, bool, bool), String> {
+    let hub_url = format!("{}/links-hub", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win_work, Some(&hub_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let hub_tab = active_tab_of(win_work)?;
+
+    // 1. Non-link paragraph right-click must NOT expose link items and must strip *InNewWindow.
+    let non_link_menu = dispatch_webview_right_click_and_inspect_menu(
+        win_work,
+        hub_tab,
+        "document.getElementById('plain-paragraph')",
+        false,
+        None,
+    )?;
+    let non_link_clean = !non_link_menu["titles"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|v| v == "タブスタックで開く" || v == "新しいタブで開く")
+    }) && !non_link_menu["identifiers"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|v| v.as_str().unwrap_or("").ends_with("InNewWindow"))
+    });
+
+    // 2. `javascript:` anchor right-click must NOT expose link items even if WKOpenLink is present.
+    let js_link_menu = dispatch_webview_right_click_and_inspect_menu(
+        win_work,
+        hub_tab,
+        "document.getElementById('js-link')",
+        true,
+        None,
+    )?;
+    let js_link_clean = !js_link_menu["titles"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|v| v == "タブスタックで開く" || v == "新しいタブで開く")
+    });
+    if !non_link_clean || !js_link_clean {
+        return Err(format!(
+            "non-link/javascript menu guard failed: non_link={non_link_menu}, js_link={js_link_menu}"
+        ));
+    }
+
+    // 3. Normal `<a href="/article/2">` right-click -> "タブスタックで開く".
+    let normal_menu = dispatch_webview_right_click_and_inspect_menu(
+        win_work,
+        hub_tab,
+        "document.getElementById('normal-link')",
+        true,
+        Some("タブスタックで開く"),
+    )?;
+    wait_until_loaded(win_work, 4_000);
+    let normal_ok = normal_menu["invoked"].as_bool() == Some(true)
+        && normal_menu["titles"].as_array().is_some_and(|a| {
+            a.first().and_then(|v| v.as_str()) == Some("新しいタブで開く")
+                && a.get(1).and_then(|v| v.as_str()) == Some("タブスタックで開く")
+        });
+    if !normal_ok {
+        return Err(format!("normal link stack menu failed: {normal_menu}"));
+    }
+
+    // 4. Shadow DOM `<a href="/article/3"><span id="shadow-inner">` right-click -> "タブスタックで開く".
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, hub_tab)).unwrap_or_default());
+    wait_until_loaded(win_work, 4_000);
+    let shadow_menu = dispatch_webview_right_click_and_inspect_menu(
+        win_work,
+        hub_tab,
+        "document.getElementById('shadow-host').shadowRoot.getElementById('shadow-inner')",
+        true,
+        Some("タブスタックで開く"),
+    )?;
+    wait_until_loaded(win_work, 4_000);
+    let shadow_ok = shadow_menu["invoked"].as_bool() == Some(true);
+    // SAFETY: Verify native live WebView count never exceeds 2 after stack openings.
+    let live_wv = unsafe { ss_macos_window_live_webview_count(win_work.0) };
+    if !shadow_ok || live_wv > 2 {
+        return Err(format!(
+            "Shadow DOM link stack menu or LRU failed: shadow_ok={shadow_ok}, live_wv={live_wv}"
+        ));
+    }
+
+    let stack_uuid = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let st = vm.stacks.first()?;
+        (st.tab_count == 3).then(|| st.id.clone())
+    })
+    .flatten()
+    .ok_or("expected 3-tab stack after normal + Shadow DOM link opens")?;
+
+    Ok((hub_tab, stack_uuid, normal_ok, shadow_ok, true))
+}
+
+fn capture_expanded_and_collapsed_matrix(
+    win_work: WindowId,
+    hub_tab: TabId,
     tab5_id: TabId,
+    stack_uuid: &str,
     env: &mut SmokeEnv,
 ) -> Result<(), String> {
+    // 1. Expanded stack matrix (`tab5_id` /login active so unlocked Bitwarden button is also visible).
     execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab5_id)).unwrap_or_default());
     wait_until_loaded(win_work, 4_000);
 
@@ -1497,7 +2049,7 @@ fn phase_capture_theme_and_size_matrix(
     execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Yuki)).unwrap_or_default());
     capture_png(win_work, env, "yuki-default-1280x800.png")?;
 
-    // SAFETY: Resize to minimum 800x560 content size.
+    // SAFETY: Resize to minimum 800x560 content size (narrow 188px sidebar).
     unsafe {
         ss_macos_window_set_content_size(win_work.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
     }
@@ -1506,11 +2058,145 @@ fn phase_capture_theme_and_size_matrix(
     execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
     capture_png(win_work, env, "sumi-min-800x560.png")?;
 
+    // 2. Activate a tab inside the stack and collapse the stack via SSStackHeaderView context menu
+    // so collapsed active-containment highlight is rendered in both themes and both window sizes!
+    // SAFETY: Restore 1280x800 content size before collapsing stack.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, hub_tab)).unwrap_or_default());
+    wait_until_loaded(win_work, 4_000);
+    invoke_stack_menu_item(win_work, stack_uuid, "タブスタックを折りたたむ")?;
+
+    let collapsed_active_ok = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        let st = vm.stacks.first()?;
+        Some(st.collapsed && st.contains_active_tab)
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !collapsed_active_ok {
+        return Err("collapsed stack did not report collapsed && contains_active_tab".into());
+    }
+    capture_png(win_work, env, "sumi-stack-collapsed-1280x800.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Yuki)).unwrap_or_default());
+    capture_png(win_work, env, "yuki-stack-collapsed-1280x800.png")?;
+
+    // SAFETY: Resize to minimum 800x560 content size for collapsed stack matrix.
+    unsafe {
+        ss_macos_window_set_content_size(win_work.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    }
+    capture_png(win_work, env, "yuki-min-stack-collapsed-800x560.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    capture_png(win_work, env, "sumi-min-stack-collapsed-800x560.png")?;
+
     // SAFETY: Restore 1280x800 content size.
     unsafe {
         ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     }
     Ok(())
+}
+
+fn phase_verify_pin_stacks_and_capture_matrix(
+    win_work: WindowId,
+    ws_outcome: &WorkspaceIsolationPhaseOutcome,
+    lru_outcome: &TabLruPhaseOutcome,
+    env: &mut SmokeEnv,
+) -> Result<VerticalTabsStacksMetrics, String> {
+    let tab1_id = lru_outcome.tab1_id;
+    let tab5_id = lru_outcome.tab5_id;
+    // Close temporary tabs 2, 3, 4 so the sidebar displays a clean, representative set of tabs.
+    let stale_ids: Vec<TabId> = with_controller(|c| {
+        let ws_id = c.persisted().registry.workspace_for_window(win_work)?;
+        let ws = c.persisted().registry.workspace(ws_id)?;
+        Some(
+            ws.virtual_tabs()
+                .iter()
+                .map(|t| t.id)
+                .filter(|&id| id != tab1_id && id != tab5_id)
+                .collect(),
+        )
+    })
+    .flatten()
+    .unwrap_or_default();
+    for id in stale_ids {
+        execute_effects(with_controller_mut(|c| c.close_tab(win_work, id)).unwrap_or_default());
+    }
+
+    let (pinned_guard_ok, pinned_persisted_ok) =
+        verify_pinned_tab_guard_and_persistence(win_work, tab1_id, env)?;
+    let (hub_tab, stack_uuid, normal_link_ok, shadow_link_ok, non_link_ok) =
+        verify_webview_link_context_menu_and_build_stack(win_work, env)?;
+
+    capture_expanded_and_collapsed_matrix(win_work, hub_tab, tab5_id, &stack_uuid, env)?;
+
+    // Expand stack via context menu, create a second stack, move a tab into it, ungroup, and close stack.
+    invoke_stack_menu_item(win_work, &stack_uuid, "タブスタックを展開")?;
+    let extra_url = format!("{}/article/4", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win_work, Some(&extra_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let extra_tab = active_tab_of(win_work)?;
+    invoke_tab_menu_item(win_work, extra_tab, "新しいタブスタックを作成")?;
+    let second_stack_uuid = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        vm.stacks
+            .iter()
+            .find(|s| s.id != stack_uuid)
+            .map(|s| s.id.clone())
+    })
+    .flatten()
+    .ok_or("failed to create second tab stack from tab context menu")?;
+    invoke_tab_menu_item(win_work, hub_tab, &second_stack_uuid)?;
+    invoke_stack_menu_item(
+        win_work,
+        &second_stack_uuid,
+        "スタック内のタブをすべて閉じる",
+    )?;
+    invoke_stack_menu_item(win_work, &stack_uuid, "タブスタックを解除")?;
+
+    let stacks_empty = with_controller(|c| {
+        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
+        Some(vm.stacks.is_empty())
+    })
+    .flatten()
+    .unwrap_or(false);
+    if !stacks_empty {
+        return Err("expected all test stacks to be closed/ungrouped cleanly".into());
+    }
+
+    // Reselect `tab5_id` (`/login`) for the subsequent autofill & origin-guard phase.
+    execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab5_id)).unwrap_or_default());
+    wait_until_loaded(win_work, 4_000);
+
+    Ok(VerticalTabsStacksMetrics {
+        workspace_header: WorkspaceHeaderSmokeMetrics {
+            shared_bitwarden_across_workspaces: ws_outcome
+                .header_metrics
+                .shared_bitwarden_across_workspaces,
+            workspace_select_menu_switched_window: ws_outcome
+                .header_metrics
+                .workspace_select_menu_switched_window,
+            workspace_plus_menu_create_and_manage_modes: ws_outcome
+                .header_metrics
+                .workspace_plus_menu_create_and_manage_modes,
+        },
+        pinned_and_scroll: PinnedTabSmokeMetrics {
+            vertical_scroll_offset_at_16_min_window: lru_outcome.scroll_16_min,
+            vertical_scroll_offset_at_22_default_window: lru_outcome.scroll_22_def,
+            pinned_tab_blocked_cmd_w_close: pinned_guard_ok,
+            pinned_state_persisted_to_disk: pinned_persisted_ok,
+        },
+        tab_stack_lifecycle_verified: stacks_empty,
+        link_context_menu: LinkStackContextMenuMetrics {
+            webview_link_opened_in_stack: normal_link_ok,
+            shadow_dom_link_opened_in_stack: shadow_link_ok,
+            non_link_and_javascript_link_omitted_stack_menu: non_link_ok,
+        },
+    })
 }
 
 fn phase_verify_autofill_and_origin_guard(

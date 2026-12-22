@@ -42,6 +42,25 @@ extern void ss_rust_on_vault_lock_clicked(uint64_t win_id);
 extern void ss_rust_on_candidate_selected(uint64_t win_id, const char *cipher_id);
 extern bool ss_rust_is_navigable_url_allowed(const char *url_utf8);
 extern void ss_rust_on_open_new_tab_url(uint64_t win_id, const char *url_utf8);
+extern void ss_rust_on_open_link_in_tab_stack(
+    uint64_t win_id,
+    const char *source_tab_uuid,
+    const char *url_utf8
+);
+extern void ss_rust_on_open_workspace_sheet(uint64_t win_id, bool focus_create);
+extern void ss_rust_on_tab_toggle_pin(uint64_t win_id, const char *tab_uuid);
+extern void ss_rust_on_tab_reload(uint64_t win_id, const char *tab_uuid);
+extern void ss_rust_on_tab_create_stack(uint64_t win_id, const char *tab_uuid);
+extern void ss_rust_on_tab_move_to_stack(
+    uint64_t win_id,
+    const char *tab_uuid,
+    const char *stack_uuid
+);
+extern void ss_rust_on_tab_remove_from_stack(uint64_t win_id, const char *tab_uuid);
+extern void ss_rust_on_stack_toggle_collapsed(uint64_t win_id, const char *stack_uuid);
+extern void ss_rust_on_stack_open_new_tab(uint64_t win_id, const char *stack_uuid);
+extern void ss_rust_on_stack_ungroup(uint64_t win_id, const char *stack_uuid);
+extern void ss_rust_on_stack_close_all_tabs(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_webview_state(
     uint64_t win_id,
     const char *tab_uuid,
@@ -83,6 +102,8 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconPlus,
     SSIconWorkspace,
     SSIconChevronDown,
+    SSIconChevronRight,
+    SSIconPin,
     SSIconVaultLocked,
     SSIconKey,
     SSIconShield,
@@ -120,6 +141,8 @@ typedef NS_ENUM(NSInteger, SSButtonTier) {
 @property (nonatomic, strong) NSColor *primarySubtle;
 @property (nonatomic, strong) NSColor *success;
 @property (nonatomic, strong) NSColor *successSubtle;
+@property (nonatomic, strong) NSColor *warning;
+@property (nonatomic, strong) NSColor *warningSubtle;
 @property (nonatomic, strong) NSColor *danger;
 @property (nonatomic, strong) NSColor *dangerSubtle;
 @property (nonatomic, strong) NSColor *onDanger;
@@ -159,6 +182,8 @@ static SSPalette *ssParsePalette(NSDictionary *dict) {
     p.primarySubtle = ssColorFromJsonArray(dict[@"primary_subtle"], [NSColor clearColor]);
     p.success = ssColorFromJsonArray(dict[@"success"], [NSColor systemGreenColor]);
     p.successSubtle = ssColorFromJsonArray(dict[@"success_subtle"], p.surfaceRaised);
+    p.warning = ssColorFromJsonArray(dict[@"warning"], [NSColor systemOrangeColor]);
+    p.warningSubtle = ssColorFromJsonArray(dict[@"warning_subtle"], p.surfaceRaised);
     p.danger = ssColorFromJsonArray(dict[@"danger"], [NSColor systemRedColor]);
     p.dangerSubtle = ssColorFromJsonArray(dict[@"danger_subtle"], p.surfaceRaised);
     p.onDanger = ssColorFromJsonArray(dict[@"on_danger"], [NSColor whiteColor]);
@@ -317,6 +342,27 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path moveToPoint:ssIconPt(rect, 7.0, 9.5)];
             [path lineToPoint:ssIconPt(rect, 12.0, 14.5)];
             [path lineToPoint:ssIconPt(rect, 17.0, 9.5)];
+            [path stroke];
+            break;
+        }
+        case SSIconChevronRight: {
+            [path moveToPoint:ssIconPt(rect, 9.5, 7.0)];
+            [path lineToPoint:ssIconPt(rect, 14.5, 12.0)];
+            [path lineToPoint:ssIconPt(rect, 9.5, 17.0)];
+            [path stroke];
+            break;
+        }
+        case SSIconPin: {
+            [path moveToPoint:ssIconPt(rect, 8.0, 4.0)];
+            [path lineToPoint:ssIconPt(rect, 16.0, 4.0)];
+            [path moveToPoint:ssIconPt(rect, 9.0, 4.0)];
+            [path lineToPoint:ssIconPt(rect, 9.0, 10.0)];
+            [path lineToPoint:ssIconPt(rect, 6.0, 13.5)];
+            [path lineToPoint:ssIconPt(rect, 18.0, 13.5)];
+            [path lineToPoint:ssIconPt(rect, 15.0, 10.0)];
+            [path lineToPoint:ssIconPt(rect, 15.0, 4.0)];
+            [path moveToPoint:ssIconPt(rect, 12.0, 13.5)];
+            [path lineToPoint:ssIconPt(rect, 12.0, 20.5)];
             [path stroke];
             break;
         }
@@ -984,6 +1030,8 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 }
 @end
 
+@class SSBrowserWindowController;
+
 @interface SSTabScrollView : NSScrollView
 @end
 
@@ -993,198 +1041,57 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     if (!doc) {
         return;
     }
-    CGFloat maxOffset = MAX(0.0, doc.frame.size.width - self.contentView.bounds.size.width);
+    CGFloat maxOffset = MAX(0.0, doc.frame.size.height - self.contentView.bounds.size.height);
     if (maxOffset <= 0.5) {
         return;
     }
-    CGFloat delta = fabs(event.scrollingDeltaX) >= fabs(event.scrollingDeltaY)
-        ? event.scrollingDeltaX
-        : event.scrollingDeltaY;
+    CGFloat delta = event.scrollingDeltaY;
     if (!event.hasPreciseScrollingDeltas) {
         delta *= 18.0;
     }
     NSPoint cur = self.contentView.bounds.origin;
-    CGFloat nextX = MIN(maxOffset, MAX(0.0, cur.x - delta));
-    [self.contentView scrollToPoint:NSMakePoint(nextX, 0.0)];
+    CGFloat nextY = MIN(maxOffset, MAX(0.0, cur.y - delta));
+    [self.contentView scrollToPoint:NSMakePoint(0.0, nextY)];
     [self reflectScrolledClipView:self.contentView];
 }
 @end
 
-// --- Single Virtual Tab Pill in the 36px Tab Strip ---
-@interface SSTabPillView : NSView
+// --- Single Vertical Tab Row in the Left Sidebar ---
+@interface SSTabRowView : NSView
+@property (nonatomic, weak) SSBrowserWindowController *ownerController;
 @property (nonatomic, copy) NSString *tabId;
+@property (nonatomic, copy) NSString *stackId;
 @property (nonatomic, copy) NSString *titleText;
 @property (nonatomic) BOOL isActiveTab;
 @property (nonatomic) BOOL isSuspendedTab;
+@property (nonatomic) BOOL isPinnedTab;
 @property (nonatomic, strong) SSPalette *palette;
 @property (nonatomic, copy) void (^onSelect)(NSString *tabId);
 @property (nonatomic, copy) void (^onClose)(NSString *tabId);
 @property (nonatomic) BOOL hovered;
 @property (nonatomic) BOOL closeHovered;
+- (NSMenu *)buildContextMenu;
 @end
 
-@implementation SSTabPillView {
-    NSTrackingArea *_trackingArea;
-}
-
-- (BOOL)isFlipped {
-    return YES;
-}
-
-- (BOOL)acceptsFirstResponder {
-    return YES;
-}
-
-- (BOOL)canBecomeKeyView {
-    return YES;
-}
-
-- (NSRect)closeHitRect {
-    CGFloat sz = 24.0;
-    return NSMakeRect(self.bounds.size.width - sz - 2.0, (self.bounds.size.height - sz) * 0.5, sz, sz);
-}
-
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    if (_trackingArea) {
-        [self removeTrackingArea:_trackingArea];
-    }
-    _trackingArea = [[NSTrackingArea alloc]
-        initWithRect:self.bounds
-             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:_trackingArea];
-}
-
-- (void)mouseEntered:(NSEvent *)event {
-    self.hovered = YES;
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    self.closeHovered = NSPointInRect(pt, [self closeHitRect]);
-    [self setNeedsDisplay:YES];
-}
-
-- (void)mouseMoved:(NSEvent *)event {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    BOOL overClose = NSPointInRect(pt, [self closeHitRect]);
-    if (overClose != self.closeHovered) {
-        self.closeHovered = overClose;
-        [self setNeedsDisplay:YES];
-    }
-}
-
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    self.hovered = NO;
-    self.closeHovered = NO;
-    [self setNeedsDisplay:YES];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!NSPointInRect(pt, self.bounds)) {
-        return;
-    }
-    if (NSPointInRect(pt, [self closeHitRect])) {
-        if (self.onClose && self.tabId) {
-            self.onClose(self.tabId);
-        }
-    } else if (self.onSelect && self.tabId) {
-        self.onSelect(self.tabId);
-    }
-}
-
-- (void)keyDown:(NSEvent *)event {
-    NSString *chars = event.charactersIgnoringModifiers ?: @"";
-    if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"]) {
-        if (self.onSelect && self.tabId) {
-            self.onSelect(self.tabId);
-        }
-        return;
-    }
-    [super keyDown:event];
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    SSPalette *p = self.palette;
-    if (!p) {
-        return;
-    }
-
-    NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
-    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:box xRadius:6.0 yRadius:6.0];
-    if (self.isActiveTab) {
-        [p.surfaceRaised setFill];
-        [pill fill];
-        [p.borderSubtle setStroke];
-        pill.lineWidth = 1.0;
-        [pill stroke];
-
-        // Subtle 2px primary active accent line at top of active tab pill.
-        NSBezierPath *accent = [NSBezierPath bezierPath];
-        accent.lineWidth = 2.0;
-        accent.lineCapStyle = NSLineCapStyleRound;
-        [accent moveToPoint:NSMakePoint(8.0, 1.5)];
-        [accent lineToPoint:NSMakePoint(MAX(8.0, self.bounds.size.width - 8.0), 1.5)];
-        [p.primary setStroke];
-        [accent stroke];
-    } else if (self.hovered) {
-        [p.hover setFill];
-        [pill fill];
-    }
-
-    if (self.window.firstResponder == self) {
-        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, -1.0, -1.0)
-                                                             xRadius:7.0
-                                                             yRadius:7.0];
-        ring.lineWidth = 2.0;
-        [p.primary setStroke];
-        [ring stroke];
-    }
-
-    CGFloat leftX = 9.0;
-    if (self.isSuspendedTab && !self.isActiveTab) {
-        NSRect dotRect = NSMakeRect(leftX, (self.bounds.size.height - 6.0) * 0.5, 6.0, 6.0);
-        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
-        dot.lineWidth = 1.4;
-        [p.muted setStroke];
-        [dot stroke];
-        leftX += 11.0;
-    }
-
-    NSRect closeBox = [self closeHitRect];
-    if (self.closeHovered) {
-        NSBezierPath *closeBg = [NSBezierPath bezierPathWithRoundedRect:closeBox xRadius:4.0 yRadius:4.0];
-        [p.hover setFill];
-        [closeBg fill];
-    }
-    NSRect closeIconRect = NSInsetRect(closeBox, 6.5, 6.5);
-    ssDrawVectorIcon(SSIconClose, closeIconRect, self.isActiveTab ? p.onSurface : p.muted);
-
-    CGFloat textRight = closeBox.origin.x - 4.0;
-    if (textRight > leftX && self.titleText.length > 0) {
-        NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-        para.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSFont *font = [NSFont systemFontOfSize:13.0
-                                         weight:self.isActiveTab ? NSFontWeightMedium : NSFontWeightRegular];
-        NSColor *fg = self.isActiveTab ? p.onSurface : p.muted;
-        NSDictionary *attrs = @{
-            NSFontAttributeName: font,
-            NSForegroundColorAttributeName: fg,
-            NSParagraphStyleAttributeName: para,
-        };
-        NSSize sz = [self.titleText sizeWithAttributes:attrs];
-        NSRect tr = NSMakeRect(leftX, (self.bounds.size.height - sz.height) * 0.5, textRight - leftX, sz.height);
-        [self.titleText drawInRect:tr withAttributes:attrs];
-    }
-}
+// --- Collapsible Tab Stack Header Row (30px) in the Left Sidebar ---
+@interface SSStackHeaderView : NSView
+@property (nonatomic, weak) SSBrowserWindowController *ownerController;
+@property (nonatomic, copy) NSString *stackId;
+@property (nonatomic, copy) NSString *titleText;
+@property (nonatomic) NSInteger tabCount;
+@property (nonatomic) BOOL isCollapsed;
+@property (nonatomic) BOOL containsActiveTab;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic) BOOL hovered;
+- (NSMenu *)buildContextMenu;
 @end
 
-// --- Colored Surface Band View (Toolbar 44px / Tab Strip 36px / Card / Banner) ---
+// --- Colored Surface Band View (Toolbar 44px / Sidebar / Header / Footer / Card / Banner) ---
 @interface SSSurfaceBandView : NSView
 @property (nonatomic, strong) NSColor *fillColor;
+@property (nonatomic, strong) NSColor *topBorderColor;
 @property (nonatomic, strong) NSColor *bottomBorderColor;
+@property (nonatomic, strong) NSColor *rightBorderColor;
 @property (nonatomic, strong) NSColor *boxBorderColor;
 @property (nonatomic) CGFloat cornerRadius;
 @property (nonatomic) BOOL castsFloatingShadow;
@@ -1228,9 +1135,19 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
             [self.fillColor setFill];
             NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
         }
+        if (self.topBorderColor) {
+            [self.topBorderColor setFill];
+            NSRect line = NSMakeRect(0.0, 0.0, self.bounds.size.width, 1.0);
+            NSRectFillUsingOperation(line, NSCompositingOperationSourceOver);
+        }
         if (self.bottomBorderColor) {
             [self.bottomBorderColor setFill];
             NSRect line = NSMakeRect(0.0, self.bounds.size.height - 1.0, self.bounds.size.width, 1.0);
+            NSRectFillUsingOperation(line, NSCompositingOperationSourceOver);
+        }
+        if (self.rightBorderColor) {
+            [self.rightBorderColor setFill];
+            NSRect line = NSMakeRect(MAX(0.0, self.bounds.size.width - 1.0), 0.0, 1.0, self.bounds.size.height);
             NSRectFillUsingOperation(line, NSCompositingOperationSourceOver);
         }
     }
@@ -1314,7 +1231,7 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 // --- Transient Floating Status Pill inside WebView top-right (0 extra chrome height) ---
 @interface SSToastBannerView : NSView
 @property (nonatomic, copy) NSString *message;
-@property (nonatomic) BOOL isDanger;
+@property (nonatomic, copy) NSString *tone;
 @property (nonatomic, strong) SSPalette *palette;
 @property (nonatomic, copy) void (^onDismiss)(void);
 @end
@@ -1335,8 +1252,10 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     if (!p || self.message.length == 0) {
         return;
     }
-    NSColor *bg = self.isDanger ? p.dangerSubtle : p.successSubtle;
-    NSColor *fg = self.isDanger ? p.danger : p.success;
+    BOOL isDanger = [self.tone isEqualToString:@"danger"];
+    BOOL isWarning = [self.tone isEqualToString:@"warning"];
+    NSColor *bg = isDanger ? p.dangerSubtle : (isWarning ? p.warningSubtle : p.successSubtle);
+    NSColor *fg = isDanger ? p.danger : (isWarning ? p.warning : p.success);
     NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:box xRadius:8.0 yRadius:8.0];
     [bg setFill];
@@ -1346,7 +1265,7 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     [path stroke];
 
     NSRect iconRect = NSMakeRect(10.0, (self.bounds.size.height - 15.0) * 0.5, 15.0, 15.0);
-    ssDrawVectorIcon(self.isDanger ? SSIconAlert : SSIconCheck, iconRect, fg);
+    ssDrawVectorIcon((isDanger || isWarning) ? SSIconAlert : SSIconCheck, iconRect, fg);
 
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1408,14 +1327,34 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
     return @[@"URL", @"title", @"canGoBack", @"canGoForward", @"loading"];
 }
 
-// --- Per-Tab Live WKWebView Wrapper ---
-@class SSBrowserWindowController;
+static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) {
+        return NO;
+    }
+    NSURL *parsed = [NSURL URLWithString:raw];
+    if (!parsed || !parsed.scheme || parsed.host.length == 0) {
+        return NO;
+    }
+    NSString *scheme = parsed.scheme.lowercaseString;
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
+// --- Per-Tab Live WKWebView Wrapper & Custom WKWebView Subclass ---
+@class SSTabWebViewEntry;
+
+@interface SSWebView : WKWebView
+@property (nonatomic, weak) SSTabWebViewEntry *ssEntry;
+- (void)customizeContextMenu:(NSMenu *)menu;
+@end
 
 @interface SSTabWebViewEntry : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
 @property (nonatomic, copy) NSString *tabId;
-@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, copy) NSString *committedURL;
+@property (nonatomic, copy) NSString *lastContextMenuLinkURL;
+@property (nonatomic) BOOL lastContextMenuWasLink;
+@property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
 @property (nonatomic) BOOL isProvisionalNavigation;
 @property (nonatomic) BOOL isObservingKVO;
 @property (nonatomic) BOOL kvoSyncScheduled;
@@ -1424,6 +1363,8 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
 @property (nonatomic) double restoreScrollY;
 - (void)attachKVOToWebView:(WKWebView *)wv;
 - (void)detachKVOFromWebView:(WKWebView *)wv;
+- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender;
+- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
 @end
 
 // Weak trampoline preventing WKUserContentController -> SSTabWebViewEntry -> WKWebView retain cycles.
@@ -1532,7 +1473,9 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
 @property (nonatomic, strong) SSBrowserWindow *window;
 @property (nonatomic, strong) SSRootContentView *rootView;
 @property (nonatomic, strong) SSSurfaceBandView *toolbarView;
-@property (nonatomic, strong) SSSurfaceBandView *tabStripView;
+@property (nonatomic, strong) SSSurfaceBandView *sidebarView;
+@property (nonatomic, strong) SSSurfaceBandView *sidebarHeaderView;
+@property (nonatomic, strong) SSSurfaceBandView *sidebarFooterView;
 @property (nonatomic, strong) SSTabScrollView *tabScrollView;
 @property (nonatomic, strong) SSFlippedView *tabDocumentView;
 @property (nonatomic, strong) NSView *webViewContainer;
@@ -1542,15 +1485,18 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
 @property (nonatomic, strong) SSButton *backButton;
 @property (nonatomic, strong) SSButton *forwardButton;
 @property (nonatomic, strong) SSButton *reloadStopButton;
-@property (nonatomic, strong) SSButton *workspaceButton;
 @property (nonatomic, strong) SSInputBoxView *addressBox;
 @property (nonatomic, strong) SSButton *vaultButton;
 @property (nonatomic, strong) SSButton *vaultManageButton;
 @property (nonatomic, strong) SSButton *themeButton;
+@property (nonatomic, strong) SSButton *workspaceSelectButton;
+@property (nonatomic, strong) SSButton *workspaceAddButton;
 @property (nonatomic, strong) SSButton *addTabButton;
 
-@property (nonatomic, strong) NSMutableArray<SSTabPillView *> *tabPillViews;
+@property (nonatomic, strong) NSMutableArray<NSView *> *sidebarItemViews;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, SSTabWebViewEntry *> *liveWebViews;
+@property (nonatomic, copy) NSArray<NSDictionary *> *syncedWorkspaces;
+@property (nonatomic, copy) NSArray<NSDictionary *> *syncedStacks;
 @property (nonatomic, copy) NSString *activeTabId;
 @property (nonatomic, copy) NSString *syncedActiveTabId;
 @property (nonatomic, copy) NSString *syncedAddressText;
@@ -1573,10 +1519,657 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
                             rect:(NSRect)contentRect;
 - (void)syncWithViewModel:(NSDictionary *)vm;
 - (void)destroyWebViewForTabId:(NSString *)tabUuid;
+- (NSMenu *)buildWorkspaceSelectMenu;
+- (NSMenu *)buildWorkspaceActionMenu;
 @end
 
 // Global map of live `WindowId -> SSBrowserWindowController`.
 static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
+
+@implementation SSTabRowView {
+    NSTrackingArea *_trackingArea;
+}
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (BOOL)canBecomeKeyView {
+    return YES;
+}
+
+- (NSRect)closeHitRect {
+    if (self.isPinnedTab) {
+        return NSZeroRect;
+    }
+    CGFloat sz = 24.0;
+    return NSMakeRect(self.bounds.size.width - sz - 3.0, (self.bounds.size.height - sz) * 0.5, sz, sz);
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+    }
+    _trackingArea = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovered = YES;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    self.closeHovered = !self.isPinnedTab && NSPointInRect(pt, [self closeHitRect]);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (self.isPinnedTab) {
+        return;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL overClose = NSPointInRect(pt, [self closeHitRect]);
+    if (overClose != self.closeHovered) {
+        self.closeHovered = overClose;
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    self.closeHovered = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagControl) != 0) {
+        return;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(pt, self.bounds)) {
+        return;
+    }
+    if (!self.isPinnedTab && NSPointInRect(pt, [self closeHitRect])) {
+        if (self.onClose && self.tabId) {
+            self.onClose(self.tabId);
+        }
+    } else if (self.onSelect && self.tabId) {
+        self.onSelect(self.tabId);
+    }
+}
+
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers ?: @"";
+    if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"]) {
+        if (self.onSelect && self.tabId) {
+            self.onSelect(self.tabId);
+        }
+        return;
+    }
+    [super keyDown:event];
+}
+
+- (void)ctxTogglePin:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.tabId.length > 0) {
+        ss_rust_on_tab_toggle_pin(owner.windowId, self.tabId.UTF8String);
+    }
+}
+
+- (void)ctxCreateOrMoveNewStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.tabId.length > 0) {
+        ss_rust_on_tab_create_stack(owner.windowId, self.tabId.UTF8String);
+    }
+}
+
+- (void)ctxMoveToExistingStack:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.ownerController;
+    NSString *targetStackId = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
+    if (owner && self.tabId.length > 0 && targetStackId.length > 0) {
+        ss_rust_on_tab_move_to_stack(owner.windowId, self.tabId.UTF8String, targetStackId.UTF8String);
+    }
+}
+
+- (void)ctxOpenNewTabInStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_open_new_tab(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)ctxRemoveFromStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.tabId.length > 0) {
+        ss_rust_on_tab_remove_from_stack(owner.windowId, self.tabId.UTF8String);
+    }
+}
+
+- (void)ctxUngroupStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_ungroup(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)ctxReloadTab:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.tabId.length > 0) {
+        ss_rust_on_tab_reload(owner.windowId, self.tabId.UTF8String);
+    }
+}
+
+- (void)ctxCloseTab:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.tabId.length > 0) {
+        ss_rust_on_tab_closed(owner.windowId, self.tabId.UTF8String);
+    }
+}
+
+- (NSMenu *)buildContextMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TabContextMenu"];
+    menu.autoenablesItems = NO;
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+
+    NSMenuItem *pinItem = [[NSMenuItem alloc] initWithTitle:(self.isPinnedTab ? @"タブの固定を解除" : @"タブを固定")
+                                                     action:@selector(ctxTogglePin:)
+                                              keyEquivalent:@""];
+    pinItem.target = self;
+    [menu addItem:pinItem];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    if (!self.isPinnedTab) {
+        BOOL inStack = (self.stackId.length > 0);
+        NSMenuItem *createStackItem = [[NSMenuItem alloc]
+            initWithTitle:(inStack ? @"新しいタブスタックへ移動" : @"新しいタブスタックを作成")
+                   action:@selector(ctxCreateOrMoveNewStack:)
+            keyEquivalent:@""];
+        createStackItem.target = self;
+        [menu addItem:createStackItem];
+
+        NSArray<NSDictionary *> *allStacks = self.ownerController.syncedStacks ?: @[];
+        NSMutableArray<NSDictionary *> *otherStacks = [NSMutableArray array];
+        for (NSDictionary *st in allStacks) {
+            NSString *sid = [st[@"id"] isKindOfClass:[NSString class]] ? st[@"id"] : @"";
+            if (sid.length > 0 && ![sid isEqualToString:(self.stackId ?: @"")]) {
+                [otherStacks addObject:st];
+            }
+        }
+        if (otherStacks.count > 0) {
+            NSMenuItem *moveRoot = [[NSMenuItem alloc] initWithTitle:@"既存のタブスタックへ移動"
+                                                              action:nil
+                                                       keyEquivalent:@""];
+            NSMenu *sub = [[NSMenu alloc] initWithTitle:@"既存のタブスタックへ移動"];
+            sub.autoenablesItems = NO;
+            for (NSDictionary *st in otherStacks) {
+                NSString *sid = st[@"id"] ?: @"";
+                NSString *stTitle = [st[@"title"] isKindOfClass:[NSString class]] ? st[@"title"] : @"タブスタック";
+                NSInteger stCount = [st[@"tab_count"] integerValue];
+                NSString *label = [NSString stringWithFormat:@"%@ (%ld)", stTitle, (long)stCount];
+                NSMenuItem *subItem = [[NSMenuItem alloc] initWithTitle:label
+                                                                 action:@selector(ctxMoveToExistingStack:)
+                                                          keyEquivalent:@""];
+                subItem.target = self;
+                subItem.representedObject = sid;
+                [sub addItem:subItem];
+            }
+            moveRoot.submenu = sub;
+            [menu addItem:moveRoot];
+        }
+
+        if (inStack) {
+            NSMenuItem *openInStackItem = [[NSMenuItem alloc] initWithTitle:@"スタック内に新規タブを開く"
+                                                                     action:@selector(ctxOpenNewTabInStack:)
+                                                              keyEquivalent:@""];
+            openInStackItem.target = self;
+            [menu addItem:openInStackItem];
+
+            NSMenuItem *detachItem = [[NSMenuItem alloc] initWithTitle:@"タブスタックから外す"
+                                                                action:@selector(ctxRemoveFromStack:)
+                                                         keyEquivalent:@""];
+            detachItem.target = self;
+            [menu addItem:detachItem];
+
+            NSMenuItem *ungroupItem = [[NSMenuItem alloc] initWithTitle:@"タブスタックを解除"
+                                                                 action:@selector(ctxUngroupStack:)
+                                                          keyEquivalent:@""];
+            ungroupItem.target = self;
+            [menu addItem:ungroupItem];
+        }
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+
+    NSMenuItem *reloadItem = [[NSMenuItem alloc] initWithTitle:@"タブを再読み込み"
+                                                        action:@selector(ctxReloadTab:)
+                                                 keyEquivalent:@""];
+    reloadItem.target = self;
+    [menu addItem:reloadItem];
+
+    NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"タブを閉じる"
+                                                       action:@selector(ctxCloseTab:)
+                                                keyEquivalent:@""];
+    closeItem.target = self;
+    [menu addItem:closeItem];
+    return menu;
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    (void)event;
+    return [self buildContextMenu];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    SSPalette *p = self.palette;
+    if (!p) {
+        return;
+    }
+
+    NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:box xRadius:6.0 yRadius:6.0];
+    if (self.isActiveTab) {
+        [p.surfaceRaised setFill];
+        [pill fill];
+        [p.borderSubtle setStroke];
+        pill.lineWidth = 1.0;
+        [pill stroke];
+
+        NSBezierPath *accent = [NSBezierPath bezierPath];
+        accent.lineWidth = 2.5;
+        accent.lineCapStyle = NSLineCapStyleRound;
+        [accent moveToPoint:NSMakePoint(2.0, 7.0)];
+        [accent lineToPoint:NSMakePoint(2.0, MAX(7.0, self.bounds.size.height - 7.0))];
+        [p.primary setStroke];
+        [accent stroke];
+    } else if (self.hovered) {
+        [p.hover setFill];
+        [pill fill];
+    }
+
+    if (self.window.firstResponder == self) {
+        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, -1.0, -1.0)
+                                                             xRadius:7.0
+                                                             yRadius:7.0];
+        ring.lineWidth = 2.0;
+        [p.primary setStroke];
+        [ring stroke];
+    }
+
+    CGFloat leftX = 9.0;
+    if (self.isPinnedTab) {
+        CGFloat pinSz = 14.0;
+        NSRect pinRect = NSMakeRect(leftX, (self.bounds.size.height - pinSz) * 0.5, pinSz, pinSz);
+        ssDrawVectorIcon(SSIconPin, pinRect, self.isActiveTab ? p.primary : p.muted);
+        leftX += pinSz + 6.0;
+    } else if (self.isSuspendedTab && !self.isActiveTab) {
+        NSRect dotRect = NSMakeRect(leftX, (self.bounds.size.height - 6.0) * 0.5, 6.0, 6.0);
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
+        dot.lineWidth = 1.4;
+        [p.muted setStroke];
+        [dot stroke];
+        leftX += 11.0;
+    }
+
+    CGFloat textRight = self.bounds.size.width - 8.0;
+    if (!self.isPinnedTab) {
+        NSRect closeBox = [self closeHitRect];
+        if (self.closeHovered) {
+            NSBezierPath *closeBg = [NSBezierPath bezierPathWithRoundedRect:closeBox xRadius:4.0 yRadius:4.0];
+            [p.hover setFill];
+            [closeBg fill];
+        }
+        NSRect closeIconRect = NSInsetRect(closeBox, 6.5, 6.5);
+        ssDrawVectorIcon(SSIconClose, closeIconRect, self.isActiveTab ? p.onSurface : p.muted);
+        textRight = closeBox.origin.x - 4.0;
+    }
+
+    if (textRight > leftX && self.titleText.length > 0) {
+        NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+        para.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSFont *font = [NSFont systemFontOfSize:13.0
+                                         weight:self.isActiveTab ? NSFontWeightMedium : NSFontWeightRegular];
+        NSColor *fg = self.isActiveTab ? p.onSurface : p.muted;
+        NSDictionary *attrs = @{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: fg,
+            NSParagraphStyleAttributeName: para,
+        };
+        NSSize sz = [self.titleText sizeWithAttributes:attrs];
+        NSRect tr = NSMakeRect(leftX, (self.bounds.size.height - sz.height) * 0.5, textRight - leftX, sz.height);
+        [self.titleText drawInRect:tr withAttributes:attrs];
+    }
+}
+@end
+
+@implementation SSStackHeaderView {
+    NSTrackingArea *_trackingArea;
+}
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (BOOL)canBecomeKeyView {
+    return YES;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+    }
+    _trackingArea = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagControl) != 0) {
+        return;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(pt, self.bounds)) {
+        return;
+    }
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_toggle_collapsed(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers ?: @"";
+    if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"]) {
+        SSBrowserWindowController *owner = self.ownerController;
+        if (owner && self.stackId.length > 0) {
+            ss_rust_on_stack_toggle_collapsed(owner.windowId, self.stackId.UTF8String);
+        }
+        return;
+    }
+    [super keyDown:event];
+}
+
+- (void)ctxToggleCollapsed:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_toggle_collapsed(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)ctxOpenNewTabInStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_open_new_tab(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)ctxUngroupStack:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_ungroup(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (void)ctxCloseAllStackTabs:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner && self.stackId.length > 0) {
+        ss_rust_on_stack_close_all_tabs(owner.windowId, self.stackId.UTF8String);
+    }
+}
+
+- (NSMenu *)buildContextMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"StackContextMenu"];
+    menu.autoenablesItems = NO;
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+
+    NSMenuItem *collapseItem = [[NSMenuItem alloc]
+        initWithTitle:(self.isCollapsed ? @"タブスタックを展開" : @"タブスタックを折りたたむ")
+               action:@selector(ctxToggleCollapsed:)
+        keyEquivalent:@""];
+    collapseItem.target = self;
+    [menu addItem:collapseItem];
+
+    NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"スタック内に新規タブを開く"
+                                                      action:@selector(ctxOpenNewTabInStack:)
+                                               keyEquivalent:@""];
+    openItem.target = self;
+    [menu addItem:openItem];
+
+    NSMenuItem *ungroupItem = [[NSMenuItem alloc] initWithTitle:@"タブスタックを解除"
+                                                         action:@selector(ctxUngroupStack:)
+                                                  keyEquivalent:@""];
+    ungroupItem.target = self;
+    [menu addItem:ungroupItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *closeAllItem = [[NSMenuItem alloc] initWithTitle:@"スタック内のタブをすべて閉じる"
+                                                          action:@selector(ctxCloseAllStackTabs:)
+                                                   keyEquivalent:@""];
+    closeAllItem.target = self;
+    [menu addItem:closeAllItem];
+    return menu;
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    (void)event;
+    return [self buildContextMenu];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    SSPalette *p = self.palette;
+    if (!p) {
+        return;
+    }
+    BOOL activeCollapsed = (self.isCollapsed && self.containsActiveTab);
+    NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:box xRadius:6.0 yRadius:6.0];
+    if (activeCollapsed) {
+        [p.primarySubtle setFill];
+        [bgPath fill];
+        if (self.hovered) {
+            [p.hover setFill];
+            [bgPath fill];
+        }
+        [p.primary setStroke];
+        bgPath.lineWidth = 1.0;
+        [bgPath stroke];
+
+        NSBezierPath *accent = [NSBezierPath bezierPath];
+        accent.lineWidth = 2.5;
+        accent.lineCapStyle = NSLineCapStyleRound;
+        [accent moveToPoint:NSMakePoint(2.0, 6.0)];
+        [accent lineToPoint:NSMakePoint(2.0, MAX(6.0, self.bounds.size.height - 6.0))];
+        [p.primary setStroke];
+        [accent stroke];
+    } else {
+        [p.surfaceSubtle setFill];
+        [bgPath fill];
+        if (self.hovered) {
+            [p.hover setFill];
+            [bgPath fill];
+        }
+        [p.borderSubtle setStroke];
+        bgPath.lineWidth = 1.0;
+        [bgPath stroke];
+    }
+
+    if (self.window.firstResponder == self) {
+        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, -1.0, -1.0)
+                                                             xRadius:7.0
+                                                             yRadius:7.0];
+        ring.lineWidth = 2.0;
+        [p.primary setStroke];
+        [ring stroke];
+    }
+
+    CGFloat chevSz = 13.0;
+    NSRect chevRect = NSMakeRect(7.0, (self.bounds.size.height - chevSz) * 0.5, chevSz, chevSz);
+    ssDrawVectorIcon(self.isCollapsed ? SSIconChevronRight : SSIconChevronDown,
+                     chevRect,
+                     self.containsActiveTab ? p.onSurface : p.muted);
+
+    NSString *countStr = [NSString stringWithFormat:@"%ld", (long)self.tabCount];
+    NSDictionary *badgeAttrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: activeCollapsed ? p.primary : p.muted,
+    };
+    NSSize countSz = [countStr sizeWithAttributes:badgeAttrs];
+    CGFloat badgeW = MAX(22.0, ceil(countSz.width) + 12.0);
+    CGFloat badgeH = 18.0;
+    NSRect badgeRect = NSMakeRect(
+        self.bounds.size.width - badgeW - 6.0,
+        (self.bounds.size.height - badgeH) * 0.5,
+        badgeW,
+        badgeH
+    );
+    NSBezierPath *badgePath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(badgeRect, 0.5, 0.5)
+                                                              xRadius:badgeH * 0.5
+                                                              yRadius:badgeH * 0.5];
+    [p.surfaceSunken setFill];
+    [badgePath fill];
+    [(activeCollapsed ? p.primary : p.borderSubtle) setStroke];
+    badgePath.lineWidth = 1.0;
+    [badgePath stroke];
+    NSRect countTextRect = NSMakeRect(
+        badgeRect.origin.x + (badgeW - countSz.width) * 0.5,
+        badgeRect.origin.y + (badgeH - countSz.height) * 0.5,
+        countSz.width,
+        countSz.height
+    );
+    [countStr drawInRect:countTextRect withAttributes:badgeAttrs];
+
+    CGFloat leftX = NSMaxX(chevRect) + 5.0;
+    CGFloat rightLimit = badgeRect.origin.x - 6.0;
+    if (rightLimit > leftX && self.titleText.length > 0) {
+        NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+        para.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: p.onSurface,
+            NSParagraphStyleAttributeName: para,
+        };
+        NSSize titleSz = [self.titleText sizeWithAttributes:titleAttrs];
+        NSRect titleRect = NSMakeRect(
+            leftX,
+            (self.bounds.size.height - titleSz.height) * 0.5,
+            rightLimit - leftX,
+            titleSz.height
+        );
+        [self.titleText drawInRect:titleRect withAttributes:titleAttrs];
+    }
+}
+@end
+
+@implementation SSWebView
+
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
+    [super willOpenMenu:menu withEvent:event];
+    [self customizeContextMenu:menu];
+}
+
+- (void)customizeContextMenu:(NSMenu *)menu {
+    if (!menu) {
+        return;
+    }
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+    BOOL hasWKOpenLink = NO;
+    NSMutableIndexSet *removeIndices = [NSMutableIndexSet indexSet];
+    NSArray<NSMenuItem *> *existingItems = [menu.itemArray copy];
+    for (NSUInteger idx = 0; idx < existingItems.count; idx++) {
+        NSMenuItem *item = existingItems[idx];
+        NSString *ident = item.identifier ?: @"";
+        if ([ident isEqualToString:@"WKMenuItemIdentifierOpenLink"]) {
+            hasWKOpenLink = YES;
+        }
+        if ([ident hasSuffix:@"InNewWindow"]) {
+            [removeIndices addIndex:idx];
+        }
+    }
+    [removeIndices enumerateIndexesWithOptions:NSEnumerationReverse usingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        [menu removeItemAtIndex:(NSInteger)idx];
+    }];
+
+    SSTabWebViewEntry *entry = self.ssEntry;
+    if (!entry || !entry.lastContextMenuWasLink || entry.lastContextMenuLinkURL.length == 0) {
+        return;
+    }
+    NSString *linkUrl = entry.lastContextMenuLinkURL;
+    BOOL freshCapture = (CFAbsoluteTimeGetCurrent() - entry.lastContextMenuTimestamp) < 3.0;
+    BOOL validHttpLink = ssIsHttpOrHttpsUrlString(linkUrl) &&
+                         ss_rust_is_navigable_url_allowed(linkUrl.UTF8String);
+    if (!validHttpLink || (!hasWKOpenLink && !freshCapture)) {
+        return;
+    }
+
+    NSMenuItem *openTabItem = [[NSMenuItem alloc] initWithTitle:@"新しいタブで開く"
+                                                         action:@selector(menuOpenCapturedLinkInNewTab:)
+                                                  keyEquivalent:@""];
+    openTabItem.identifier = @"SSMenuItemOpenLinkInNewTab";
+    openTabItem.target = entry;
+    openTabItem.representedObject = linkUrl;
+
+    NSMenuItem *openStackItem = [[NSMenuItem alloc] initWithTitle:@"タブスタックで開く"
+                                                           action:@selector(menuOpenCapturedLinkInTabStack:)
+                                                    keyEquivalent:@""];
+    openStackItem.identifier = @"SSMenuItemOpenLinkInTabStack";
+    openStackItem.target = entry;
+    openStackItem.representedObject = linkUrl;
+
+    [menu insertItem:openTabItem atIndex:0];
+    [menu insertItem:openStackItem atIndex:1];
+    if (menu.numberOfItems > 2 && ![menu itemAtIndex:2].isSeparatorItem) {
+        [menu insertItem:[NSMenuItem separatorItem] atIndex:2];
+    }
+}
+
+@end
 
 @implementation SSTabWebViewEntry
 
@@ -1798,9 +2391,47 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [self reportStateToRustWithWebView:webView];
 }
 
+- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    NSString *url = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
+    if (owner && url.length > 0 && ssIsHttpOrHttpsUrlString(url)) {
+        ss_rust_on_open_new_tab_url(owner.windowId, url.UTF8String);
+    }
+}
+
+- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    NSString *url = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
+    if (owner && self.tabId.length > 0 && url.length > 0 && ssIsHttpOrHttpsUrlString(url)) {
+        ss_rust_on_open_link_in_tab_stack(owner.windowId, self.tabId.UTF8String, url.UTF8String);
+    }
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
+    if ([message.name isEqualToString:@"ssContextMenu"]) {
+        NSString *captured = nil;
+        if ([message.body isKindOfClass:[NSDictionary class]]) {
+            id raw = ((NSDictionary *)message.body)[@"url"];
+            if ([raw isKindOfClass:[NSString class]]) {
+                captured = (NSString *)raw;
+            }
+        } else if ([message.body isKindOfClass:[NSString class]]) {
+            captured = (NSString *)message.body;
+        }
+        if (captured.length > 0 && ssIsHttpOrHttpsUrlString(captured) &&
+            ss_rust_is_navigable_url_allowed(captured.UTF8String)) {
+            self.lastContextMenuLinkURL = captured;
+            self.lastContextMenuWasLink = YES;
+            self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
+        } else {
+            self.lastContextMenuLinkURL = nil;
+            self.lastContextMenuWasLink = NO;
+            self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
+        }
+        return;
+    }
     if (self.hasPendingRestoreScroll) {
         return;
     }
@@ -1828,8 +2459,10 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     if (self) {
         _windowId = winId;
         _workspaceUuid = [wsUuid copy];
-        _tabPillViews = [NSMutableArray array];
+        _sidebarItemViews = [NSMutableArray array];
         _liveWebViews = [NSMutableDictionary dictionary];
+        _syncedWorkspaces = @[];
+        _syncedStacks = @[];
 
         NSWindowStyleMask mask = NSWindowStyleMaskTitled |
                                  NSWindowStyleMaskClosable |
@@ -1856,9 +2489,15 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         };
         _window.contentView = _rootView;
 
+        CGFloat initSidebarW = bounds.size.width >= 960.0 ? 224.0 : 188.0;
         _toolbarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bounds.size.width, 44.0)];
-        _tabStripView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 44.0, bounds.size.width, 36.0)];
-        _webViewContainer = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 80.0, bounds.size.width, bounds.size.height - 80.0)];
+        _sidebarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 44.0, initSidebarW, MAX(0.0, bounds.size.height - 44.0))];
+        _sidebarHeaderView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, initSidebarW, 42.0)];
+        _sidebarFooterView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, MAX(0.0, bounds.size.height - 44.0 - 36.0), initSidebarW, 36.0)];
+        [_sidebarView addSubview:_sidebarHeaderView];
+        [_sidebarView addSubview:_sidebarFooterView];
+
+        _webViewContainer = [[NSView alloc] initWithFrame:NSMakeRect(initSidebarW, 44.0, MAX(0.0, bounds.size.width - initSidebarW), MAX(0.0, bounds.size.height - 44.0))];
         _toastView = [[SSToastBannerView alloc] initWithFrame:NSZeroRect];
         _toastView.hidden = YES;
         _toastView.onDismiss = ^{
@@ -1874,19 +2513,80 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         };
 
         [_rootView addSubview:_toolbarView];
-        [_rootView addSubview:_tabStripView];
+        [_rootView addSubview:_sidebarView];
         [_rootView addSubview:_webViewContainer];
         [_rootView addSubview:_toastView];
         [_rootView addSubview:_overlayBackdrop];
 
-        [self setupToolbarControls];
+        [self setupToolbarAndSidebarControls];
         [_window setContentSize:contentRect.size];
         [_window makeKeyAndOrderFront:nil];
     }
     return self;
 }
 
-- (void)setupToolbarControls {
+- (void)onWorkspacePopupSelect:(NSMenuItem *)sender {
+    NSString *wsId = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
+    if (wsId.length > 0) {
+        ss_rust_on_workspace_select(self.windowId, wsId.UTF8String);
+    }
+}
+
+- (void)onWorkspaceMenuCreateNew:(NSMenuItem *)sender {
+    (void)sender;
+    ss_rust_on_open_workspace_sheet(self.windowId, true);
+}
+
+- (void)onWorkspaceMenuManage:(NSMenuItem *)sender {
+    (void)sender;
+    ss_rust_on_open_workspace_sheet(self.windowId, false);
+}
+
+- (NSMenu *)buildWorkspaceSelectMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Workspaces"];
+    menu.autoenablesItems = NO;
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+    for (NSDictionary *ws in self.syncedWorkspaces) {
+        NSString *wsId = [ws[@"id"] isKindOfClass:[NSString class]] ? ws[@"id"] : @"";
+        NSString *wsName = [ws[@"name"] isKindOfClass:[NSString class]] ? ws[@"name"] : @"Default";
+        BOOL isCurrent = [ws[@"is_current_window"] boolValue];
+        if (wsId.length == 0) {
+            continue;
+        }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wsName
+                                                      action:@selector(onWorkspacePopupSelect:)
+                                               keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = wsId;
+        item.state = isCurrent ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:item];
+    }
+    return menu;
+}
+
+- (NSMenu *)buildWorkspaceActionMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"WorkspaceActions"];
+    menu.autoenablesItems = NO;
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+    NSMenuItem *createItem = [[NSMenuItem alloc] initWithTitle:@"新規 Workspace を作成…"
+                                                        action:@selector(onWorkspaceMenuCreateNew:)
+                                                 keyEquivalent:@""];
+    createItem.target = self;
+    [menu addItem:createItem];
+
+    NSMenuItem *manageItem = [[NSMenuItem alloc] initWithTitle:@"Workspace を管理・削除…"
+                                                        action:@selector(onWorkspaceMenuManage:)
+                                                 keyEquivalent:@""];
+    manageItem.target = self;
+    [menu addItem:manageItem];
+    return menu;
+}
+
+- (void)setupToolbarAndSidebarControls {
     __weak SSBrowserWindowController *weakSelf = self;
 
     _backButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -1914,16 +2614,6 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     _reloadStopButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionReloadStop);
-    };
-
-    _workspaceButton = [[SSButton alloc] initWithFrame:NSZeroRect];
-    _workspaceButton.tier = SSButtonTierSecondary;
-    _workspaceButton.leadingIcon = SSIconWorkspace;
-    _workspaceButton.trailingIcon = SSIconChevronDown;
-    _workspaceButton.toolTip = @"Workspace を切り替え (Cmd+Shift+N)";
-    _workspaceButton.onClick = ^{
-        SSBrowserWindowController *s = weakSelf;
-        if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionWorkspace);
     };
 
     _addressBox = [[SSInputBoxView alloc] initWithFrame:NSZeroRect secure:NO];
@@ -1981,30 +2671,63 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [_toolbarView addSubview:_backButton];
     [_toolbarView addSubview:_forwardButton];
     [_toolbarView addSubview:_reloadStopButton];
-    [_toolbarView addSubview:_workspaceButton];
     [_toolbarView addSubview:_addressBox];
     [_toolbarView addSubview:_vaultButton];
     [_toolbarView addSubview:_vaultManageButton];
     [_toolbarView addSubview:_themeButton];
+
+    _workspaceSelectButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _workspaceSelectButton.tier = SSButtonTierSecondary;
+    _workspaceSelectButton.leadingIcon = SSIconWorkspace;
+    _workspaceSelectButton.trailingIcon = SSIconChevronDown;
+    _workspaceSelectButton.toolTip = @"Workspace を切り替え";
+    _workspaceSelectButton.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (!s) return;
+        NSMenu *menu = [s buildWorkspaceSelectMenu];
+        if (menu.numberOfItems > 0) {
+            [menu popUpMenuPositioningItem:nil
+                                atLocation:NSMakePoint(0.0, s.workspaceSelectButton.bounds.size.height + 4.0)
+                                    inView:s.workspaceSelectButton];
+        }
+    };
+
+    _workspaceAddButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _workspaceAddButton.tier = SSButtonTierQuiet;
+    _workspaceAddButton.leadingIcon = SSIconPlus;
+    _workspaceAddButton.toolTip = @"新規 Workspace 作成・管理 (Cmd+Shift+N)";
+    _workspaceAddButton.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (!s) return;
+        NSMenu *menu = [s buildWorkspaceActionMenu];
+        [menu popUpMenuPositioningItem:nil
+                            atLocation:NSMakePoint(0.0, s.workspaceAddButton.bounds.size.height + 4.0)
+                                inView:s.workspaceAddButton];
+    };
+    [_sidebarHeaderView addSubview:_workspaceSelectButton];
+    [_sidebarHeaderView addSubview:_workspaceAddButton];
 
     _tabScrollView = [[SSTabScrollView alloc] initWithFrame:NSZeroRect];
     _tabScrollView.drawsBackground = NO;
     _tabScrollView.borderType = NSNoBorder;
     _tabScrollView.hasHorizontalScroller = NO;
     _tabScrollView.hasVerticalScroller = NO;
+    _tabScrollView.autohidesScrollers = YES;
+    _tabScrollView.scrollerStyle = NSScrollerStyleOverlay;
     _tabDocumentView = [[SSFlippedView alloc] initWithFrame:NSZeroRect];
     _tabScrollView.documentView = _tabDocumentView;
-    [_tabStripView addSubview:_tabScrollView];
+    [_sidebarView addSubview:_tabScrollView];
 
     _addTabButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _addTabButton.tier = SSButtonTierQuiet;
     _addTabButton.leadingIcon = SSIconPlus;
+    _addTabButton.title = @"新しいタブ";
     _addTabButton.toolTip = @"新規タブ (Cmd+T)";
     _addTabButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionNewTab);
     };
-    [_tabStripView addSubview:_addTabButton];
+    [_sidebarFooterView addSubview:_addTabButton];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -2085,6 +2808,61 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [cfg.userContentController addScriptMessageHandler:proxy
                                           contentWorld:WKContentWorld.defaultClientWorld
                                                   name:@"ssScroll"];
+    [cfg.userContentController addScriptMessageHandler:proxy
+                                          contentWorld:WKContentWorld.defaultClientWorld
+                                                  name:@"ssContextMenu"];
+
+    NSString *contextMenuHookJS =
+        @"(function(){"
+         "  function extractHrefString(node){"
+         "    if (!node) return '';"
+         "    if (typeof node.href === 'string') return node.href;"
+         "    if (node.href && typeof node.href.baseVal === 'string') return node.href.baseVal;"
+         "    if (typeof node.getAttribute === 'function') return node.getAttribute('href') || '';"
+         "    return '';"
+         "  }"
+         "  function resolveHttpLink(ev){"
+         "    const path = (typeof ev.composedPath === 'function') ? ev.composedPath() : [];"
+         "    const nodes = path.length > 0 ? path : (ev.target ? [ev.target] : []);"
+         "    for (let i = 0; i < nodes.length; i++) {"
+         "      const node = nodes[i];"
+         "      if (!node || typeof node.tagName !== 'string') continue;"
+         "      const tag = node.tagName.toUpperCase();"
+         "      if (tag === 'A' || tag === 'AREA') {"
+         "        const rawHref = extractHrefString(node);"
+         "        if (!rawHref) return '';"
+         "        try {"
+         "          const parsed = new URL(rawHref, document.baseURI);"
+         "          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {"
+         "            return parsed.href;"
+         "          }"
+         "        } catch (_) {}"
+         "        return '';"
+         "      }"
+         "    }"
+         "    return '';"
+         "  }"
+         "  function reportContextTarget(ev){"
+         "    const url = resolveHttpLink(ev);"
+         "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
+         "      window.webkit.messageHandlers.ssContextMenu.postMessage({url: url});"
+         "    }"
+         "  }"
+         "  window.addEventListener('mousedown', function(ev){"
+         "    if (ev.button === 2 || (ev.button === 0 && ev.ctrlKey)) {"
+         "      reportContextTarget(ev);"
+         "    }"
+         "  }, true);"
+         "  window.addEventListener('contextmenu', function(ev){"
+         "    reportContextTarget(ev);"
+         "  }, true);"
+         "})();";
+    WKUserScript *ctxScript = [[WKUserScript alloc]
+          initWithSource:contextMenuHookJS
+           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:NO
+          inContentWorld:WKContentWorld.defaultClientWorld];
+    [cfg.userContentController addUserScript:ctxScript];
 
     NSString *scrollHookJS =
         @"(function(){"
@@ -2109,7 +2887,8 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
           inContentWorld:WKContentWorld.defaultClientWorld];
     [cfg.userContentController addUserScript:userScript];
 
-    WKWebView *wv = [[WKWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:cfg];
+    SSWebView *wv = [[SSWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:cfg];
+    wv.ssEntry = entry;
     wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     wv.navigationDelegate = entry;
     wv.UIDelegate = entry;
@@ -2159,8 +2938,13 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         self.window.title = winTitle;
     }
 
+    self.syncedWorkspaces = [vm[@"workspaces"] isKindOfClass:[NSArray class]] ? vm[@"workspaces"] : @[];
+    self.syncedStacks = [vm[@"stacks"] isKindOfClass:[NSArray class]] ? vm[@"stacks"] : @[];
+
     NSRect toolbarRect = ssRectFromDict(vm[@"toolbar_rect"]);
-    NSRect stripRect = ssRectFromDict(vm[@"tab_strip_rect"]);
+    NSRect sidebarRect = ssRectFromDict(vm[@"sidebar_rect"]);
+    NSRect sidebarHeaderGlobal = ssRectFromDict(vm[@"sidebar_header_rect"]);
+    NSRect sidebarFooterGlobal = ssRectFromDict(vm[@"sidebar_footer_rect"]);
     NSRect webRect = ssRectFromDict(vm[@"webview_rect"]);
 
     self.toolbarView.frame = toolbarRect;
@@ -2168,10 +2952,32 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     self.toolbarView.bottomBorderColor = p.borderSubtle;
     [self.toolbarView setNeedsDisplay:YES];
 
-    self.tabStripView.frame = stripRect;
-    self.tabStripView.fillColor = p.surface;
-    self.tabStripView.bottomBorderColor = p.borderSubtle;
-    [self.tabStripView setNeedsDisplay:YES];
+    self.sidebarView.frame = sidebarRect;
+    self.sidebarView.fillColor = p.surface;
+    self.sidebarView.rightBorderColor = p.borderSubtle;
+    [self.sidebarView setNeedsDisplay:YES];
+
+    self.sidebarHeaderView.frame = NSMakeRect(
+        sidebarHeaderGlobal.origin.x - sidebarRect.origin.x,
+        sidebarHeaderGlobal.origin.y - sidebarRect.origin.y,
+        sidebarHeaderGlobal.size.width,
+        sidebarHeaderGlobal.size.height
+    );
+    self.sidebarHeaderView.fillColor = p.surface;
+    self.sidebarHeaderView.bottomBorderColor = p.borderSubtle;
+    self.sidebarHeaderView.rightBorderColor = p.borderSubtle;
+    [self.sidebarHeaderView setNeedsDisplay:YES];
+
+    self.sidebarFooterView.frame = NSMakeRect(
+        sidebarFooterGlobal.origin.x - sidebarRect.origin.x,
+        sidebarFooterGlobal.origin.y - sidebarRect.origin.y,
+        sidebarFooterGlobal.size.width,
+        sidebarFooterGlobal.size.height
+    );
+    self.sidebarFooterView.fillColor = p.surface;
+    self.sidebarFooterView.topBorderColor = p.borderSubtle;
+    self.sidebarFooterView.rightBorderColor = p.borderSubtle;
+    [self.sidebarFooterView setNeedsDisplay:YES];
 
     self.webViewContainer.frame = webRect;
     for (NSString *key in self.liveWebViews) {
@@ -2196,10 +3002,26 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     self.reloadStopButton.leadingIcon = [nav[@"reload_shows_stop"] boolValue] ? SSIconStop : SSIconReload;
     [self.reloadStopButton setNeedsDisplay:YES];
 
-    self.workspaceButton.frame = ssRectFromDict(vm[@"workspace_rect"]);
-    self.workspaceButton.palette = p;
-    self.workspaceButton.title = [vm[@"workspace_name"] isKindOfClass:[NSString class]] ? vm[@"workspace_name"] : @"Default";
-    [self.workspaceButton setNeedsDisplay:YES];
+    NSRect wsSelectGlobal = ssRectFromDict(vm[@"workspace_select_rect"]);
+    self.workspaceSelectButton.frame = NSMakeRect(
+        wsSelectGlobal.origin.x - sidebarHeaderGlobal.origin.x,
+        wsSelectGlobal.origin.y - sidebarHeaderGlobal.origin.y,
+        wsSelectGlobal.size.width,
+        wsSelectGlobal.size.height
+    );
+    self.workspaceSelectButton.palette = p;
+    self.workspaceSelectButton.title = [vm[@"workspace_name"] isKindOfClass:[NSString class]] ? vm[@"workspace_name"] : @"Default";
+    [self.workspaceSelectButton setNeedsDisplay:YES];
+
+    NSRect wsAddGlobal = ssRectFromDict(vm[@"workspace_add_rect"]);
+    self.workspaceAddButton.frame = NSMakeRect(
+        wsAddGlobal.origin.x - sidebarHeaderGlobal.origin.x,
+        wsAddGlobal.origin.y - sidebarHeaderGlobal.origin.y,
+        wsAddGlobal.size.width,
+        wsAddGlobal.size.height
+    );
+    self.workspaceAddButton.palette = p;
+    [self.workspaceAddButton setNeedsDisplay:YES];
 
     NSString *overlayKind = [vm[@"active_overlay"] isKindOfClass:[NSString class]] ? vm[@"active_overlay"] : @"none";
     self.window.hasActiveModalSheet =
@@ -2253,84 +3075,130 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [self.themeButton setNeedsDisplay:YES];
 
     NSRect tabsViewportGlobal = ssRectFromDict(vm[@"tabs_viewport_rect"]);
-    CGFloat tabsContentWidth = (CGFloat)[vm[@"tabs_content_width"] doubleValue];
-    [self syncTabsFromArray:vm[@"tabs"]
-               viewportRect:tabsViewportGlobal
-               contentWidth:tabsContentWidth
-                 newTabRect:ssRectFromDict(vm[@"new_tab_rect"])
-               stripOffsetY:stripRect.origin.y
-           activeTabChanged:activeTabChanged];
+    CGFloat tabsContentHeight = (CGFloat)[vm[@"tabs_content_height"] doubleValue];
+    [self syncSidebarRowsFromViewModel:vm
+                          viewportRect:tabsViewportGlobal
+                         contentHeight:tabsContentHeight
+                            newTabRect:ssRectFromDict(vm[@"new_tab_rect"])
+                           sidebarRect:sidebarRect
+                     sidebarFooterRect:sidebarFooterGlobal
+                      activeTabChanged:activeTabChanged];
     [self syncToastFromDict:vm[@"status_notice"] webRect:webRect];
     [self syncOverlayFromViewModel:vm];
 }
 
-- (void)syncTabsFromArray:(NSArray<NSDictionary *> *)tabs
-             viewportRect:(NSRect)viewportGlobalRect
-             contentWidth:(CGFloat)contentWidth
-               newTabRect:(NSRect)newTabGlobalRect
-             stripOffsetY:(CGFloat)stripOffsetY
-         activeTabChanged:(BOOL)activeTabChanged {
-    CGFloat prevScrollX = self.tabScrollView.contentView.bounds.origin.x;
+- (void)syncSidebarRowsFromViewModel:(NSDictionary *)vm
+                        viewportRect:(NSRect)viewportGlobalRect
+                       contentHeight:(CGFloat)contentHeight
+                          newTabRect:(NSRect)newTabGlobalRect
+                         sidebarRect:(NSRect)sidebarRect
+                   sidebarFooterRect:(NSRect)sidebarFooterGlobalRect
+                    activeTabChanged:(BOOL)activeTabChanged {
+    CGFloat prevScrollY = self.tabScrollView.contentView.bounds.origin.y;
 
-    for (SSTabPillView *pill in self.tabPillViews) {
-        [pill removeFromSuperview];
+    for (NSView *sub in self.sidebarItemViews) {
+        [sub removeFromSuperview];
     }
-    [self.tabPillViews removeAllObjects];
+    [self.sidebarItemViews removeAllObjects];
 
     NSRect localViewport = NSMakeRect(
-        viewportGlobalRect.origin.x,
-        viewportGlobalRect.origin.y - stripOffsetY,
+        viewportGlobalRect.origin.x - sidebarRect.origin.x,
+        viewportGlobalRect.origin.y - sidebarRect.origin.y,
         viewportGlobalRect.size.width,
         viewportGlobalRect.size.height
     );
     self.tabScrollView.frame = localViewport;
-    CGFloat docW = MAX(localViewport.size.width, contentWidth);
-    self.tabDocumentView.frame = NSMakeRect(0.0, 0.0, docW, localViewport.size.height);
+    CGFloat docH = MAX(localViewport.size.height, contentHeight);
+    BOOL scrollsVertically = (contentHeight > localViewport.size.height + 0.5);
+    self.tabScrollView.hasVerticalScroller = scrollsVertically;
+    self.tabDocumentView.frame = NSMakeRect(0.0, 0.0, localViewport.size.width, docH);
 
-    SSTabPillView *activePill = nil;
+    id divVal = vm[@"pinned_divider_rect"];
+    if ([divVal isKindOfClass:[NSDictionary class]]) {
+        SSSurfaceBandView *divView = [[SSSurfaceBandView alloc] initWithFrame:ssRectFromDict(divVal)];
+        divView.fillColor = self.palette.borderSubtle;
+        [self.tabDocumentView addSubview:divView];
+        [self.sidebarItemViews addObject:divView];
+    }
+
+    NSArray<NSDictionary *> *rails = vm[@"stack_rails"];
+    if ([rails isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *railDict in rails) {
+            NSRect rRect = ssRectFromDict(railDict[@"rect"]);
+            BOOL railActive = [railDict[@"contains_active_tab"] boolValue];
+            SSSurfaceBandView *railView = [[SSSurfaceBandView alloc] initWithFrame:rRect];
+            railView.fillColor = railActive ? self.palette.primary : self.palette.borderSubtle;
+            railView.cornerRadius = 1.0;
+            [self.tabDocumentView addSubview:railView];
+            [self.sidebarItemViews addObject:railView];
+        }
+    }
+
+    NSView *activeRowView = nil;
     __weak SSBrowserWindowController *weakSelf = self;
-    if ([tabs isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *t in tabs) {
-            NSRect docRect = ssRectFromDict(t[@"rect"]);
-            SSTabPillView *pill = [[SSTabPillView alloc] initWithFrame:docRect];
-            pill.tabId = t[@"id"];
-            pill.titleText = t[@"title"];
-            pill.isActiveTab = [t[@"is_active"] boolValue];
-            pill.isSuspendedTab = [t[@"is_suspended"] boolValue];
-            pill.palette = self.palette;
-            pill.onSelect = ^(NSString *tid) {
-                SSBrowserWindowController *s = weakSelf;
-                if (s) ss_rust_on_tab_selected(s.windowId, tid.UTF8String);
-            };
-            pill.onClose = ^(NSString *tid) {
-                SSBrowserWindowController *s = weakSelf;
-                if (s) ss_rust_on_tab_closed(s.windowId, tid.UTF8String);
-            };
-            [self.tabDocumentView addSubview:pill];
-            [self.tabPillViews addObject:pill];
-            if (pill.isActiveTab) {
-                activePill = pill;
+    NSArray<NSDictionary *> *rows = vm[@"sidebar_rows"];
+    if ([rows isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *row in rows) {
+            NSString *kind = [row[@"kind"] isKindOfClass:[NSString class]] ? row[@"kind"] : @"";
+            NSRect docRect = ssRectFromDict(row[@"rect"]);
+            if ([kind isEqualToString:@"stack_header"]) {
+                SSStackHeaderView *hdr = [[SSStackHeaderView alloc] initWithFrame:docRect];
+                hdr.ownerController = self;
+                hdr.stackId = row[@"stack_id"];
+                hdr.titleText = row[@"title"];
+                hdr.tabCount = [row[@"tab_count"] integerValue];
+                hdr.isCollapsed = [row[@"collapsed"] boolValue];
+                hdr.containsActiveTab = [row[@"contains_active_tab"] boolValue];
+                hdr.palette = self.palette;
+                [self.tabDocumentView addSubview:hdr];
+                [self.sidebarItemViews addObject:hdr];
+                if (hdr.isCollapsed && hdr.containsActiveTab && activeRowView == nil) {
+                    activeRowView = hdr;
+                }
+            } else if ([kind isEqualToString:@"tab"]) {
+                SSTabRowView *tabRow = [[SSTabRowView alloc] initWithFrame:docRect];
+                tabRow.ownerController = self;
+                tabRow.tabId = row[@"tab_id"];
+                tabRow.stackId = [row[@"stack_id"] isKindOfClass:[NSString class]] ? row[@"stack_id"] : nil;
+                tabRow.titleText = row[@"title"];
+                tabRow.isActiveTab = [row[@"is_active"] boolValue];
+                tabRow.isSuspendedTab = [row[@"is_suspended"] boolValue];
+                tabRow.isPinnedTab = [row[@"is_pinned"] boolValue];
+                tabRow.palette = self.palette;
+                tabRow.onSelect = ^(NSString *tid) {
+                    SSBrowserWindowController *s = weakSelf;
+                    if (s) ss_rust_on_tab_selected(s.windowId, tid.UTF8String);
+                };
+                tabRow.onClose = ^(NSString *tid) {
+                    SSBrowserWindowController *s = weakSelf;
+                    if (s) ss_rust_on_tab_closed(s.windowId, tid.UTF8String);
+                };
+                [self.tabDocumentView addSubview:tabRow];
+                [self.sidebarItemViews addObject:tabRow];
+                if (tabRow.isActiveTab) {
+                    activeRowView = tabRow;
+                }
             }
         }
     }
 
-    CGFloat maxOffset = MAX(0.0, docW - localViewport.size.width);
-    CGFloat targetScrollX = MIN(maxOffset, MAX(0.0, prevScrollX));
-    if (activeTabChanged && activePill != nil && localViewport.size.width > 0.0) {
-        CGFloat pillLeft = activePill.frame.origin.x;
-        CGFloat pillRight = NSMaxX(activePill.frame);
-        if (pillLeft < targetScrollX) {
-            targetScrollX = pillLeft;
-        } else if (pillRight > targetScrollX + localViewport.size.width) {
-            targetScrollX = MIN(maxOffset, pillRight - localViewport.size.width);
+    CGFloat maxOffset = MAX(0.0, docH - localViewport.size.height);
+    CGFloat targetScrollY = MIN(maxOffset, MAX(0.0, prevScrollY));
+    if (activeTabChanged && activeRowView != nil && localViewport.size.height > 0.0) {
+        CGFloat rowTop = activeRowView.frame.origin.y;
+        CGFloat rowBottom = NSMaxY(activeRowView.frame);
+        if (rowTop < targetScrollY) {
+            targetScrollY = MAX(0.0, rowTop - 8.0);
+        } else if (rowBottom > targetScrollY + localViewport.size.height) {
+            targetScrollY = MIN(maxOffset, rowBottom + 8.0 - localViewport.size.height);
         }
     }
-    [self.tabScrollView.contentView scrollToPoint:NSMakePoint(targetScrollX, 0.0)];
+    [self.tabScrollView.contentView scrollToPoint:NSMakePoint(0.0, targetScrollY)];
     [self.tabScrollView reflectScrolledClipView:self.tabScrollView.contentView];
 
     self.addTabButton.frame = NSMakeRect(
-        newTabGlobalRect.origin.x,
-        newTabGlobalRect.origin.y - stripOffsetY,
+        newTabGlobalRect.origin.x - sidebarFooterGlobalRect.origin.x,
+        newTabGlobalRect.origin.y - sidebarFooterGlobalRect.origin.y,
         newTabGlobalRect.size.width,
         newTabGlobalRect.size.height
     );
@@ -2352,16 +3220,17 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium],
     };
     CGFloat textW = ceil([msg sizeWithAttributes:attrs].width);
-    CGFloat toastW = MIN(MAX(180.0, textW + 48.0), webRect.size.width - 24.0);
+    CGFloat toastW = MIN(MAX(180.0, textW + 48.0), MAX(180.0, webRect.size.width - 24.0));
     CGFloat toastH = 34.0;
+    CGFloat toastX = MAX(webRect.origin.x + 12.0, NSMaxX(webRect) - toastW - 14.0);
     self.toastView.frame = NSMakeRect(
-        webRect.size.width - toastW - 14.0,
+        toastX,
         webRect.origin.y + 12.0,
         toastW,
         toastH
     );
     self.toastView.message = msg;
-    self.toastView.isDanger = [notice[@"tone"] isEqualToString:@"danger"];
+    self.toastView.tone = [notice[@"tone"] isKindOfClass:[NSString class]] ? notice[@"tone"] : @"success";
     self.toastView.palette = self.palette;
     self.toastView.hidden = NO;
     [self.toastView setNeedsDisplay:YES];
@@ -2382,6 +3251,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     sigObj[@"err"] = errText;
 
     if ([overlay isEqualToString:@"workspace_sheet"]) {
+        sigObj[@"focus_create"] = vm[@"workspace_sheet_focus_create"] ?: @YES;
         sigObj[@"pending_del"] = vm[@"pending_delete_workspace_id"] ?: [NSNull null];
         sigObj[@"workspaces"] = vm[@"workspaces"] ?: @[];
     } else if ([overlay isEqualToString:@"vault_unlock_sheet"]) {
@@ -2768,8 +3638,16 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [keyLoopViews addObject:createBtn];
     ssWireClosedKeyViewLoop(keyLoopViews);
 
+    BOOL focusCreate = vm[@"workspace_sheet_focus_create"] ? [vm[@"workspace_sheet_focus_create"] boolValue] : YES;
     if (cancelDelBtn != nil) {
         [self.window makeFirstResponder:cancelDelBtn];
+    } else if (priorFocusKey.length > 0) {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
+    } else if (isInitialOpen && !focusCreate) {
+        NSView *manageTarget = (keyLoopViews.count > 0 && keyLoopViews.firstObject != nameInput.textField)
+            ? keyLoopViews.firstObject
+            : closeBtn;
+        [self.window makeFirstResponder:manageTarget];
     } else {
         [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:isInitialOpen];
     }
@@ -4445,5 +5323,297 @@ bool ss_macos_terminate_and_wait_pid(int32_t pid, uint32_t timeout_ms) {
                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
         }
         return false;
+    }
+}
+
+static char *ssCopyJsonFromObject(id obj) {
+    if (!obj) {
+        return NULL;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    if (!data) {
+        return NULL;
+    }
+    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return ssCopyUTF8StringOrNull(str);
+}
+
+static NSArray<NSString *> *ssCollectMenuTitles(NSMenu *menu) {
+    if (!menu) {
+        return @[];
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.isSeparatorItem) {
+            [out addObject:@"---"];
+        } else {
+            [out addObject:(item.title ?: @"")];
+            if (item.submenu) {
+                for (NSMenuItem *sub in item.submenu.itemArray) {
+                    if (!sub.isSeparatorItem) {
+                        [out addObject:[NSString stringWithFormat:@"%@ > %@", item.title ?: @"", sub.title ?: @""]];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static bool ssInvokeMenuByTitleOrRep(NSMenu *menu, NSString *target) {
+    if (!menu || target.length == 0) {
+        return false;
+    }
+    NSInteger count = menu.numberOfItems;
+    for (NSInteger idx = 0; idx < count; idx++) {
+        NSMenuItem *item = [menu itemAtIndex:idx];
+        if (item.isSeparatorItem) {
+            continue;
+        }
+        if (item.action != NULL && [item.title isEqualToString:target]) {
+            [menu performActionForItemAtIndex:idx];
+            return true;
+        }
+        if (item.submenu) {
+            NSInteger subCount = item.submenu.numberOfItems;
+            for (NSInteger sIdx = 0; sIdx < subCount; sIdx++) {
+                NSMenuItem *sub = [item.submenu itemAtIndex:sIdx];
+                NSString *rep = [sub.representedObject isKindOfClass:[NSString class]] ? sub.representedObject : @"";
+                if (sub.action != NULL &&
+                    ([sub.title isEqualToString:target] || [rep isEqualToString:target])) {
+                    [item.submenu performActionForItemAtIndex:sIdx];
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+double ss_macos_window_sidebar_scroll_offset_y(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !ctrl.tabScrollView) {
+            return 0.0;
+        }
+        return (double)ctrl.tabScrollView.contentView.bounds.origin.y;
+    }
+}
+
+char *ss_macos_window_workspace_select_menu_titles_json(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) {
+            return NULL;
+        }
+        NSMenu *menu = [ctrl buildWorkspaceSelectMenu];
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        for (NSMenuItem *item in menu.itemArray) {
+            [items addObject:@{
+                @"title": item.title ?: @"",
+                @"checked": (item.state == NSControlStateValueOn) ? @YES : @NO,
+                @"workspace_id": [item.representedObject isKindOfClass:[NSString class]] ? item.representedObject : @"",
+            }];
+        }
+        return ssCopyJsonFromObject(items);
+    }
+}
+
+bool ss_macos_window_invoke_workspace_select_menu_item(uint64_t win_id, const char *workspace_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !workspace_uuid) {
+            return false;
+        }
+        NSString *targetWs = [NSString stringWithUTF8String:workspace_uuid];
+        NSMenu *menu = [ctrl buildWorkspaceSelectMenu];
+        for (NSInteger idx = 0; idx < menu.numberOfItems; idx++) {
+            NSMenuItem *item = [menu itemAtIndex:idx];
+            if ([item.representedObject isKindOfClass:[NSString class]] &&
+                [(NSString *)item.representedObject isEqualToString:targetWs]) {
+                [menu performActionForItemAtIndex:idx];
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+bool ss_macos_window_invoke_workspace_plus_menu_item(uint64_t win_id, uint32_t item_index) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) {
+            return false;
+        }
+        NSMenu *menu = [ctrl buildWorkspaceActionMenu];
+        if ((NSInteger)item_index < 0 || (NSInteger)item_index >= menu.numberOfItems) {
+            return false;
+        }
+        [menu performActionForItemAtIndex:(NSInteger)item_index];
+        return true;
+    }
+}
+
+static SSTabRowView *ssFindTabRowView(SSBrowserWindowController *ctrl, NSString *tabId) {
+    if (!ctrl || tabId.length == 0) {
+        return nil;
+    }
+    for (NSView *sub in ctrl.sidebarItemViews) {
+        if ([sub isKindOfClass:[SSTabRowView class]]) {
+            SSTabRowView *row = (SSTabRowView *)sub;
+            if ([row.tabId isEqualToString:tabId]) {
+                return row;
+            }
+        }
+    }
+    return nil;
+}
+
+static SSStackHeaderView *ssFindStackHeaderView(SSBrowserWindowController *ctrl, NSString *stackId) {
+    if (!ctrl || stackId.length == 0) {
+        return nil;
+    }
+    for (NSView *sub in ctrl.sidebarItemViews) {
+        if ([sub isKindOfClass:[SSStackHeaderView class]]) {
+            SSStackHeaderView *hdr = (SSStackHeaderView *)sub;
+            if ([hdr.stackId isEqualToString:stackId]) {
+                return hdr;
+            }
+        }
+    }
+    return nil;
+}
+
+char *ss_macos_window_tab_context_menu_titles_json(uint64_t win_id, const char *tab_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        NSString *tid = tab_uuid ? [NSString stringWithUTF8String:tab_uuid] : @"";
+        SSTabRowView *row = ssFindTabRowView(ctrl, tid);
+        if (!row) {
+            return NULL;
+        }
+        return ssCopyJsonFromObject(ssCollectMenuTitles([row buildContextMenu]));
+    }
+}
+
+bool ss_macos_window_invoke_tab_context_menu_title(
+    uint64_t win_id,
+    const char *tab_uuid,
+    const char *item_title_utf8
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        NSString *tid = tab_uuid ? [NSString stringWithUTF8String:tab_uuid] : @"";
+        NSString *title = item_title_utf8 ? [NSString stringWithUTF8String:item_title_utf8] : @"";
+        SSTabRowView *row = ssFindTabRowView(ctrl, tid);
+        if (!row) {
+            return false;
+        }
+        return ssInvokeMenuByTitleOrRep([row buildContextMenu], title);
+    }
+}
+
+char *ss_macos_window_stack_context_menu_titles_json(uint64_t win_id, const char *stack_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        NSString *sid = stack_uuid ? [NSString stringWithUTF8String:stack_uuid] : @"";
+        SSStackHeaderView *hdr = ssFindStackHeaderView(ctrl, sid);
+        if (!hdr) {
+            return NULL;
+        }
+        return ssCopyJsonFromObject(ssCollectMenuTitles([hdr buildContextMenu]));
+    }
+}
+
+bool ss_macos_window_invoke_stack_context_menu_title(
+    uint64_t win_id,
+    const char *stack_uuid,
+    const char *item_title_utf8
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        NSString *sid = stack_uuid ? [NSString stringWithUTF8String:stack_uuid] : @"";
+        NSString *title = item_title_utf8 ? [NSString stringWithUTF8String:item_title_utf8] : @"";
+        SSStackHeaderView *hdr = ssFindStackHeaderView(ctrl, sid);
+        if (!hdr) {
+            return false;
+        }
+        return ssInvokeMenuByTitleOrRep([hdr buildContextMenu], title);
+    }
+}
+
+char *ss_macos_webview_test_context_menu_json(
+    uint64_t win_id,
+    const char *tab_uuid,
+    bool include_wk_open_link_item,
+    const char *invoke_title_or_null
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid) {
+            return NULL;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry || !entry.webView) {
+            return NULL;
+        }
+
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"WKContextMenu"];
+        menu.autoenablesItems = NO;
+        if (include_wk_open_link_item) {
+            NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"リンクを開く" action:nil keyEquivalent:@""];
+            openItem.identifier = @"WKMenuItemIdentifierOpenLink";
+            [menu addItem:openItem];
+
+            NSMenuItem *newWinItem = [[NSMenuItem alloc] initWithTitle:@"リンクを新規ウインドウで開く" action:nil keyEquivalent:@""];
+            newWinItem.identifier = @"WKMenuItemIdentifierOpenLinkInNewWindow";
+            [menu addItem:newWinItem];
+
+            NSMenuItem *copyItem = [[NSMenuItem alloc] initWithTitle:@"リンクをコピー" action:nil keyEquivalent:@""];
+            copyItem.identifier = @"WKMenuItemIdentifierCopyLink";
+            [menu addItem:copyItem];
+        } else {
+            NSMenuItem *reloadItem = [[NSMenuItem alloc] initWithTitle:@"再読み込み" action:nil keyEquivalent:@""];
+            reloadItem.identifier = @"WKMenuItemIdentifierReload";
+            [menu addItem:reloadItem];
+
+            NSMenuItem *frameNewWin = [[NSMenuItem alloc] initWithTitle:@"フレームを新規ウインドウで開く" action:nil keyEquivalent:@""];
+            frameNewWin.identifier = @"WKMenuItemIdentifierOpenFrameInNewWindow";
+            [menu addItem:frameNewWin];
+        }
+
+        NSEvent *rightEv = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+                                              location:NSMakePoint(260.0, 200.0)
+                                         modifierFlags:0
+                                             timestamp:[NSProcessInfo processInfo].systemUptime
+                                          windowNumber:ctrl.window.windowNumber
+                                               context:nil
+                                           eventNumber:1
+                                            clickCount:1
+                                              pressure:1.0];
+        [entry.webView willOpenMenu:menu withEvent:rightEv];
+
+        NSMutableArray<NSString *> *titles = [NSMutableArray array];
+        NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+        for (NSMenuItem *item in menu.itemArray) {
+            if (item.isSeparatorItem) {
+                [titles addObject:@"---"];
+                [identifiers addObject:@"---"];
+            } else {
+                [titles addObject:(item.title ?: @"")];
+                [identifiers addObject:(item.identifier ?: @"")];
+            }
+        }
+
+        BOOL invoked = NO;
+        if (invoke_title_or_null && invoke_title_or_null[0] != '\0') {
+            NSString *want = [NSString stringWithUTF8String:invoke_title_or_null];
+            invoked = ssInvokeMenuByTitleOrRep(menu, want) ? YES : NO;
+        }
+        return ssCopyJsonFromObject(@{
+            @"titles": titles,
+            @"identifiers": identifiers,
+            @"invoked": invoked ? @YES : @NO,
+        });
     }
 }

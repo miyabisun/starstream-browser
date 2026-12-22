@@ -3,13 +3,28 @@
 use serde::{Deserialize, Serialize};
 
 pub const TOOLBAR_HEIGHT_PX: u32 = 44;
-pub const TAB_STRIP_HEIGHT_PX: u32 = 36;
-pub const MAX_CHROME_HEIGHT_PX: u32 = TOOLBAR_HEIGHT_PX + TAB_STRIP_HEIGHT_PX;
+pub const MAX_CHROME_HEIGHT_PX: u32 = TOOLBAR_HEIGHT_PX;
+
+pub const SIDEBAR_WIDTH_WIDE_PX: f64 = 224.0;
+pub const SIDEBAR_WIDTH_NARROW_PX: f64 = 188.0;
+pub const SIDEBAR_WIDE_BREAKPOINT_PX: f64 = 960.0;
+pub const SIDEBAR_HEADER_HEIGHT_PX: u32 = 42;
+pub const SIDEBAR_FOOTER_HEIGHT_PX: u32 = 36;
+pub const SIDEBAR_TAB_ROW_HEIGHT_PX: u32 = 32;
+pub const SIDEBAR_STACK_HEADER_HEIGHT_PX: u32 = 30;
 
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
 pub const MIN_WINDOW_WIDTH: f64 = 800.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 560.0;
+
+pub const fn sidebar_width_for_window(window_width: f64) -> f64 {
+    if window_width >= SIDEBAR_WIDE_BREAKPOINT_PX {
+        SIDEBAR_WIDTH_WIDE_PX
+    } else {
+        SIDEBAR_WIDTH_NARROW_PX
+    }
+}
 
 pub const RADIUS_SM_PX: u32 = 6;
 pub const RADIUS_MD_PX: u32 = 8;
@@ -415,10 +430,10 @@ mod tests {
     }
 
     #[test]
-    fn chrome_height_stays_within_spatial_budget() {
+    fn chrome_height_stays_within_spatial_budget_and_sidebar_switches_at_960px() {
         assert_eq!(
-            MAX_CHROME_HEIGHT_PX, 80,
-            "fixed chrome height budget is 44px toolbar + 36px tab strip"
+            MAX_CHROME_HEIGHT_PX, 44,
+            "fixed top chrome height budget is single 44px toolbar row"
         );
         let normal_ratio = f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT;
         let min_ratio = f64::from(MAX_CHROME_HEIGHT_PX) / MIN_WINDOW_HEIGHT;
@@ -430,5 +445,20 @@ mod tests {
             min_ratio <= 0.25,
             "fixed chrome must stay <= 25% of minimum window height"
         );
+
+        assert_eq!(sidebar_width_for_window(1280.0), 224.0);
+        assert_eq!(sidebar_width_for_window(960.0), 224.0);
+        assert_eq!(sidebar_width_for_window(959.5), 188.0);
+        assert_eq!(sidebar_width_for_window(800.0), 188.0);
+
+        for (name, variant) in [("Sumi", ThemeVariant::Sumi), ("Yuki", ThemeVariant::Yuki)] {
+            let p = variant.palette();
+            let collapsed_active_bg = p.primary_subtle.composite_over(p.surface);
+            let stack_title_ratio = p.on_surface.contrast_ratio(collapsed_active_bg);
+            assert!(
+                stack_title_ratio >= 4.5,
+                "{name}: on_surface on collapsed active stack header contrast {stack_title_ratio:.2} must be >= 4.5"
+            );
+        }
     }
 }

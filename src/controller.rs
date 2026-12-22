@@ -12,11 +12,13 @@ use crate::{
         prepare_autofill_for_webview,
     },
     storage::{PersistedBrowserState, load_state_or_recover, save_state_atomic},
-    tabs::{BLANK_TAB_URL, RestorePlan, ScrollPosition, TabId, TabResidency, TabTransition},
+    tabs::{
+        BLANK_TAB_URL, RestorePlan, ScrollPosition, TabId, TabResidency, TabStackId, TabTransition,
+    },
     theme::{Rgba, SystemAppearance, ThemeMode, ThemePalette, ThemeVariant},
     ui_state::{
         ActiveOverlay, ButtonTier, ChromeLayout, RectF, ReloadStopSlot, ShortcutCommand,
-        resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
+        SidebarEntrySpec, resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
     },
     url_input::normalize_user_input,
     vaultwarden::{
@@ -145,6 +147,7 @@ pub struct WebViewStateUpdate<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum StatusTone {
     Success,
+    Warning,
     Danger,
 }
 
@@ -176,6 +179,7 @@ impl Drop for ActiveUnlockJob {
 #[derive(Default)]
 struct WindowUiSession {
     overlay: ActiveOverlay,
+    workspace_sheet_focus_create: bool,
     pending_delete_workspace_id: Option<Uuid>,
     overlay_error: Option<String>,
     vault_connection_mode: Option<VaultConnectionMode>,
@@ -277,6 +281,8 @@ pub struct SerializedPalette {
     pub primary_subtle: ColorF,
     pub success: ColorF,
     pub success_subtle: ColorF,
+    pub warning: ColorF,
+    pub warning_subtle: ColorF,
     pub danger: ColorF,
     pub danger_subtle: ColorF,
     pub on_danger: ColorF,
@@ -304,6 +310,8 @@ impl SerializedPalette {
             primary_subtle: p.primary_subtle.into(),
             success: p.success.into(),
             success_subtle: p.success_subtle.into(),
+            warning: p.warning.into(),
+            warning_subtle: p.warning_subtle.into(),
             danger: p.danger.into(),
             danger_subtle: p.danger_subtle.into(),
             on_danger: p.on_danger.into(),
@@ -358,8 +366,46 @@ pub struct TabViewModel {
     pub url: String,
     pub is_active: bool,
     pub is_suspended: bool,
-    pub is_loading: bool,
+    pub is_pinned: bool,
+    pub stack_id: Option<String>,
+    pub rect: Option<SerializedRect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStackViewModel {
+    pub id: String,
+    pub title: String,
+    pub tab_count: usize,
+    pub collapsed: bool,
+    pub contains_active_tab: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StackRailViewModel {
     pub rect: SerializedRect,
+    pub contains_active_tab: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SidebarRowViewModel {
+    Tab {
+        tab_id: String,
+        stack_id: Option<String>,
+        title: String,
+        is_active: bool,
+        is_suspended: bool,
+        is_pinned: bool,
+        rect: SerializedRect,
+    },
+    StackHeader {
+        stack_id: String,
+        title: String,
+        tab_count: usize,
+        collapsed: bool,
+        contains_active_tab: bool,
+        rect: SerializedRect,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,28 +439,36 @@ pub struct WindowViewModel {
     pub theme_mode: String,
     pub palette: SerializedPalette,
     pub toolbar_rect: SerializedRect,
-    pub tab_strip_rect: SerializedRect,
+    pub sidebar_rect: SerializedRect,
+    pub sidebar_header_rect: SerializedRect,
+    pub sidebar_footer_rect: SerializedRect,
     pub webview_rect: SerializedRect,
     pub back_rect: SerializedRect,
     pub forward_rect: SerializedRect,
     pub reload_stop_rect: SerializedRect,
-    pub workspace_rect: SerializedRect,
     pub address_rect: SerializedRect,
     pub vault_rect: SerializedRect,
     pub vault_manage_rect: Option<SerializedRect>,
     pub theme_rect: SerializedRect,
+    pub workspace_select_rect: SerializedRect,
+    pub workspace_add_rect: SerializedRect,
     pub tabs_viewport_rect: SerializedRect,
-    pub tabs_content_width: f64,
+    pub tabs_content_height: f64,
+    pub pinned_divider_rect: Option<SerializedRect>,
+    pub stack_rails: Vec<StackRailViewModel>,
     pub new_tab_rect: SerializedRect,
     pub active_tab_id: String,
     pub navigation: NavStateViewModel,
     pub address_text: String,
     pub vault: VaultStatusViewModel,
     pub active_overlay: String,
+    pub workspace_sheet_focus_create: bool,
     pub pending_delete_workspace_id: Option<String>,
     pub pending_delete_workspace_name: Option<String>,
     pub overlay_error: Option<String>,
     pub status_notice: Option<StatusNotice>,
+    pub sidebar_rows: Vec<SidebarRowViewModel>,
+    pub stacks: Vec<TabStackViewModel>,
     pub tabs: Vec<TabViewModel>,
     pub workspaces: Vec<WorkspaceItemViewModel>,
     pub candidates: Vec<VaultCandidateViewModel>,
@@ -782,15 +836,295 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
-        let Some(active_id) = self
+        let Some((active_id, is_pinned)) = self.persisted.registry.workspace(ws_id).map(|ws| {
+            let active = ws.tabs().active_tab();
+            (active.id, active.pinned)
+        }) else {
+            return Vec::new();
+        };
+        if is_pinned {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Warning,
+                "固定タブは右クリックメニューから閉じるか固定を解除してください".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        self.close_tab(window_id, active_id)
+    }
+
+    pub fn reload_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let Some(residency) = self
             .persisted
             .registry
             .workspace(ws_id)
-            .map(crate::workspace::Workspace::active_tab_id)
+            .and_then(|ws| ws.tabs().tab(tab_id))
+            .map(|t| t.residency)
         else {
             return Vec::new();
         };
-        self.close_tab(window_id, active_id)
+        match residency {
+            TabResidency::Live => vec![PlatformEffect::WebViewReload { window_id, tab_id }],
+            TabResidency::Suspended => self.select_tab(window_id, tab_id),
+        }
+    }
+
+    pub fn pin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().pin_tab(tab_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn unpin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().unpin_tab(tab_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn toggle_pin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().toggle_pin_tab(tab_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn create_stack_from_tab(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().create_stack_from_tab(tab_id, None).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn move_tab_to_stack(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        stack_id: TabStackId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().move_tab_to_stack(tab_id, stack_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn remove_tab_from_stack(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().remove_tab_from_stack(tab_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn ungroup_stack(
+        &mut self,
+        window_id: WindowId,
+        stack_id: TabStackId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().ungroup_stack(stack_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn toggle_stack_collapsed(
+        &mut self,
+        window_id: WindowId,
+        stack_id: TabStackId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let ok = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .is_some_and(|ws| ws.tabs_mut().toggle_stack_collapsed(stack_id).is_ok());
+        if !ok {
+            return Vec::new();
+        }
+        self.persist();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn open_new_tab_in_stack(
+        &mut self,
+        window_id: WindowId,
+        stack_id: TabStackId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let Ok(transition) = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .ok_or(())
+            .and_then(|ws| {
+                ws.tabs_mut()
+                    .open_blank_tab_in_stack(stack_id)
+                    .map_err(|_| ())
+            })
+        else {
+            return Vec::new();
+        };
+        self.persist();
+        let mut effects = Self::apply_tab_transition(window_id, ws_id, transition);
+        effects.push(PlatformEffect::FocusAddressBar { window_id });
+        effects
+    }
+
+    pub fn close_stack_tabs(
+        &mut self,
+        window_id: WindowId,
+        stack_id: TabStackId,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let Ok(transition) = self
+            .persisted
+            .registry
+            .workspace_mut(ws_id)
+            .ok_or(())
+            .and_then(|ws| ws.tabs_mut().close_stack_tabs(stack_id).map_err(|_| ()))
+        else {
+            return Vec::new();
+        };
+        self.persist();
+        Self::apply_tab_transition(window_id, ws_id, transition)
+    }
+
+    pub fn open_link_in_tab_stack(
+        &mut self,
+        window_id: WindowId,
+        source_tab_id: TabId,
+        raw_url: &str,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.status_notice = None;
+            if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                session.overlay = ActiveOverlay::None;
+            }
+        }
+        let transition_res = {
+            let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
+                return Vec::new();
+            };
+            ws.tabs_mut().open_link_in_tab_stack(source_tab_id, raw_url)
+        };
+        match transition_res {
+            Ok(transition) => {
+                self.persist();
+                Self::apply_tab_transition(window_id, ws_id, transition)
+            }
+            Err(err) => {
+                self.set_window_notice(
+                    window_id,
+                    StatusTone::Danger,
+                    format!("タブスタックで開けませんでした: {err}"),
+                );
+                vec![PlatformEffect::SyncWindowUi { window_id }]
+            }
+        }
     }
 
     pub fn submit_address_bar(
@@ -888,7 +1222,12 @@ impl AppController {
         let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
         let ws = self.persisted.registry.workspace(ws_id)?;
         let tab = ws.tabs().active_tab();
-        Some((tab.id, tab.can_go_back, tab.can_go_forward, tab.is_loading))
+        Some((
+            tab.id,
+            tab.history.can_go_back,
+            tab.history.can_go_forward,
+            tab.is_loading,
+        ))
     }
 
     pub fn on_webview_state_changed(
@@ -965,10 +1304,25 @@ impl AppController {
         {
             session.vault_connection_mode = Some(default_mode);
         }
+        if overlay == ActiveOverlay::WorkspaceSheet {
+            session.workspace_sheet_focus_create = true;
+        }
         session.overlay = overlay;
         session.pending_delete_workspace_id = None;
         session.overlay_error = None;
         vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn open_workspace_sheet(
+        &mut self,
+        window_id: WindowId,
+        focus_create: bool,
+    ) -> Vec<PlatformEffect> {
+        let fx = self.open_overlay(window_id, ActiveOverlay::WorkspaceSheet);
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.workspace_sheet_focus_create = focus_create;
+        }
+        fx
     }
 
     pub fn dismiss_overlay(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
@@ -1363,9 +1717,14 @@ impl AppController {
         self.persisted.bitwarden_email = Some(email.trim().to_owned());
         self.persist();
 
-        if let Some(existing) = self.sessions.get_mut(&window_id) {
-            existing.clear_pending_two_factor();
-            existing.vault_needs_two_factor = false;
+        for (&other_win, other_session) in &mut self.sessions {
+            other_session.clear_pending_two_factor();
+            other_session.vault_needs_two_factor = false;
+            other_session.vault_connection_mode = Some(mode);
+            if other_win != window_id && other_session.overlay == ActiveOverlay::VaultUnlockSheet {
+                other_session.overlay = ActiveOverlay::None;
+                other_session.overlay_error = None;
+            }
         }
         if self
             .persisted
@@ -1715,10 +2074,10 @@ impl AppController {
 
         let vault_ctrl =
             resolve_vault_toolbar_control(self.vault.is_unlocked(), matched.len(), session.overlay);
-        let layout = ChromeLayout::compute(
+        let (layout, stacks, stack_rails, sidebar_rows, tabs) = Self::build_sidebar_projection(
+            ws,
             content_width,
             content_height,
-            ws.virtual_tabs().len(),
             vault_ctrl.show_manage_quiet_button,
         );
 
@@ -1729,7 +2088,6 @@ impl AppController {
             session.vault_needs_two_factor,
         );
         let candidates = Self::build_candidate_view_models(&matched);
-        let tabs = Self::build_tab_view_models(ws, &layout);
         let workspaces = self.build_workspace_item_view_models(ws_id);
 
         let active_title = if !active_tab.title.trim().is_empty() {
@@ -1757,35 +2115,43 @@ impl AppController {
             theme_mode: Self::theme_mode_name(self.persisted.theme_mode).into(),
             palette: SerializedPalette::from_variant(self.resolved_theme()),
             toolbar_rect: layout.toolbar_rect.into(),
-            tab_strip_rect: layout.tab_strip_rect.into(),
+            sidebar_rect: layout.sidebar_rect.into(),
+            sidebar_header_rect: layout.sidebar_header_rect.into(),
+            sidebar_footer_rect: layout.sidebar_footer_rect.into(),
             webview_rect: layout.webview_rect.into(),
             back_rect: layout.back_button.into(),
             forward_rect: layout.forward_button.into(),
             reload_stop_rect: layout.reload_stop_button.into(),
-            workspace_rect: layout.workspace_button.into(),
             address_rect: layout.address_bar.into(),
             vault_rect: layout.vault_button.into(),
             vault_manage_rect: layout.vault_manage_button.map(Into::into),
             theme_rect: layout.theme_button.into(),
+            workspace_select_rect: layout.workspace_select_button.into(),
+            workspace_add_rect: layout.workspace_add_button.into(),
             tabs_viewport_rect: layout.tabs_viewport_rect.into(),
-            tabs_content_width: layout.tabs_content_width,
+            tabs_content_height: layout.tabs_content_height,
+            pinned_divider_rect: layout.pinned_divider_rect.map(Into::into),
+            stack_rails,
             new_tab_rect: layout.new_tab_button.into(),
             active_tab_id: active_tab.id.to_string(),
             navigation: NavStateViewModel {
-                can_go_back: active_tab.can_go_back,
-                can_go_forward: active_tab.can_go_forward,
+                can_go_back: active_tab.history.can_go_back,
+                can_go_forward: active_tab.history.can_go_forward,
                 reload_shows_stop: ReloadStopSlot::from_loading(active_tab.is_loading)
                     == ReloadStopSlot::Stop,
             },
             address_text,
             vault: vault_vm,
             active_overlay: Self::overlay_name(session.overlay).into(),
+            workspace_sheet_focus_create: session.workspace_sheet_focus_create,
             pending_delete_workspace_id: session
                 .pending_delete_workspace_id
                 .map(|id| id.to_string()),
             pending_delete_workspace_name,
             overlay_error: session.overlay_error.clone(),
             status_notice: session.status_notice.clone(),
+            sidebar_rows,
+            stacks,
             tabs,
             workspaces,
             candidates,
@@ -1877,37 +2243,147 @@ impl AppController {
             .collect()
     }
 
-    fn build_tab_view_models(
-        ws: &crate::workspace::Workspace,
-        layout: &ChromeLayout,
-    ) -> Vec<TabViewModel> {
-        let active_id = ws.active_tab_id();
-        ws.virtual_tabs()
+    fn format_tab_display_title(tab: &crate::tabs::VirtualTab) -> String {
+        if !tab.title.trim().is_empty() {
+            tab.title.trim().to_owned()
+        } else if tab.url == BLANK_TAB_URL {
+            "新規タブ".to_owned()
+        } else {
+            tab.url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_owned()
+        }
+    }
+
+    fn build_stack_view_models(mgr: &crate::tabs::TabManager) -> Vec<TabStackViewModel> {
+        mgr.stacks()
             .iter()
-            .zip(layout.tab_rects.iter().copied())
-            .map(|(tab, rect)| {
-                let display_title = if !tab.title.trim().is_empty() {
-                    tab.title.trim().to_owned()
-                } else if tab.url == BLANK_TAB_URL {
-                    "新規タブ".to_owned()
-                } else {
-                    tab.url
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_owned()
-                };
-                TabViewModel {
-                    id: tab.id.to_string(),
-                    title: display_title,
-                    url: tab.url.clone(),
-                    is_active: tab.id == active_id,
-                    is_suspended: tab.residency == TabResidency::Suspended,
-                    is_loading: tab.is_loading,
-                    rect: rect.into(),
-                }
+            .map(|s| TabStackViewModel {
+                id: s.id.to_string(),
+                title: mgr
+                    .stack_display_title(s.id)
+                    .unwrap_or_else(|| "タブスタック".to_owned()),
+                tab_count: mgr.stack_member_count(s.id),
+                collapsed: s.collapsed,
+                contains_active_tab: mgr.stack_contains_active_tab(s.id),
             })
             .collect()
+    }
+
+    fn build_sidebar_projection(
+        ws: &crate::workspace::Workspace,
+        content_width: f64,
+        content_height: f64,
+        show_manage_quiet_button: bool,
+    ) -> (
+        ChromeLayout,
+        Vec<TabStackViewModel>,
+        Vec<StackRailViewModel>,
+        Vec<SidebarRowViewModel>,
+        Vec<TabViewModel>,
+    ) {
+        enum RowProto<'a> {
+            Tab(&'a crate::tabs::VirtualTab),
+            StackHeader(TabStackId),
+        }
+
+        let mgr = ws.tabs();
+        let active_id = ws.active_tab_id();
+        let stacks = Self::build_stack_view_models(mgr);
+
+        let mut entry_specs = Vec::new();
+        let mut protos = Vec::new();
+        let mut emitted_stacks = std::collections::BTreeSet::new();
+
+        for tab in mgr.tabs() {
+            if tab.pinned {
+                entry_specs.push(SidebarEntrySpec::PinnedTab);
+                protos.push(RowProto::Tab(tab));
+            } else if let Some(sid) = tab.stack_id {
+                let collapsed = mgr.stack(sid).is_some_and(|s| s.collapsed);
+                if emitted_stacks.insert(sid) {
+                    entry_specs.push(SidebarEntrySpec::StackHeader { collapsed });
+                    protos.push(RowProto::StackHeader(sid));
+                }
+                if !collapsed {
+                    entry_specs.push(SidebarEntrySpec::StackedTab);
+                    protos.push(RowProto::Tab(tab));
+                }
+            } else {
+                entry_specs.push(SidebarEntrySpec::UnpinnedTab);
+                protos.push(RowProto::Tab(tab));
+            }
+        }
+
+        let layout = ChromeLayout::compute_with_sidebar(
+            content_width,
+            content_height,
+            &entry_specs,
+            show_manage_quiet_button,
+        );
+
+        let mut visible_tab_rects = BTreeMap::new();
+        let mut sidebar_rows = Vec::with_capacity(protos.len());
+        for (proto, rect) in protos.iter().zip(layout.entry_rects.iter().copied()) {
+            let srect = SerializedRect::from(rect);
+            match *proto {
+                RowProto::Tab(tab) => {
+                    visible_tab_rects.insert(tab.id, srect);
+                    sidebar_rows.push(SidebarRowViewModel::Tab {
+                        tab_id: tab.id.to_string(),
+                        stack_id: tab.stack_id.map(|s| s.to_string()),
+                        title: Self::format_tab_display_title(tab),
+                        is_active: tab.id == active_id,
+                        is_suspended: tab.residency == TabResidency::Suspended,
+                        is_pinned: tab.pinned,
+                        rect: srect,
+                    });
+                }
+                RowProto::StackHeader(sid) => {
+                    sidebar_rows.push(SidebarRowViewModel::StackHeader {
+                        stack_id: sid.to_string(),
+                        title: mgr
+                            .stack_display_title(sid)
+                            .unwrap_or_else(|| "タブスタック".to_owned()),
+                        tab_count: mgr.stack_member_count(sid),
+                        collapsed: mgr.stack(sid).is_some_and(|s| s.collapsed),
+                        contains_active_tab: mgr.stack_contains_active_tab(sid),
+                        rect: srect,
+                    });
+                }
+            }
+        }
+
+        let stack_rails: Vec<StackRailViewModel> = layout
+            .stack_rail_rects
+            .iter()
+            .map(|&(header_idx, rail_rect)| StackRailViewModel {
+                rect: rail_rect.into(),
+                contains_active_tab: matches!(
+                    protos.get(header_idx),
+                    Some(RowProto::StackHeader(sid)) if mgr.stack_contains_active_tab(*sid)
+                ),
+            })
+            .collect();
+
+        let tabs: Vec<TabViewModel> = mgr
+            .tabs()
+            .iter()
+            .map(|tab| TabViewModel {
+                id: tab.id.to_string(),
+                title: Self::format_tab_display_title(tab),
+                url: tab.url.clone(),
+                is_active: tab.id == active_id,
+                is_suspended: tab.residency == TabResidency::Suspended,
+                is_pinned: tab.pinned,
+                stack_id: tab.stack_id.map(|s| s.to_string()),
+                rect: visible_tab_rects.get(&tab.id).copied(),
+            })
+            .collect();
+
+        (layout, stacks, stack_rails, sidebar_rows, tabs)
     }
 
     fn build_workspace_item_view_models(
@@ -2692,5 +3168,249 @@ mod tests {
             !ctrl.sessions.contains_key(&win),
             "handle_window_closed drops session and zeroizes pending_two_factor_password"
         );
+    }
+
+    fn build_shared_two_folder_test_vault(email: &str, pw: &str) -> VaultwardenVault {
+        use crate::vaultwarden::{
+            KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
+            SyncUri, derive_master_key, stretch_master_key,
+        };
+
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+        let master_key = derive_master_key(pw, email, kdf).unwrap();
+        let stretched = stretch_master_key(&master_key);
+        let user_key = SymmetricKey::xaes256_gcm([0x11; 16], [0x22; 32]);
+        let enc_user_key = crate::vaultwarden::encrypt_type2(
+            &user_key.to_encoded_bytes(),
+            &[0x01; 16],
+            &stretched,
+        )
+        .unwrap();
+        let enc = |s: &str, iv: u8| {
+            crate::vaultwarden::encrypt_cose_type7_utf8(s, &[iv; 24], &user_key).unwrap()
+        };
+        let make_cipher =
+            |id: &str, folder_id: &str, title: &str, user: &str, base_iv: u8| SyncCipher {
+                id: id.into(),
+                cipher_type: 1,
+                folder_id: Some(folder_id.into()),
+                name: Some(enc(title, base_iv)),
+                key: None,
+                organization_id: None,
+                deleted_date: None,
+                login: Some(SyncLogin {
+                    username: Some(enc(user, base_iv + 1)),
+                    password: Some(enc("pw-shared", base_iv + 2)),
+                    totp: None,
+                    uris: Some(vec![SyncUri {
+                        uri: Some(enc("https://portal.example.com/login", base_iv + 3)),
+                        match_mode: None,
+                    }]),
+                }),
+            };
+        let payload = SyncPayload {
+            profile: SyncProfile {
+                id: Some("u-1".into()),
+                email: email.into(),
+                key: Some(enc_user_key),
+                private_key: None,
+                account_keys: None,
+                organizations: Vec::new(),
+                kdf: Some(0),
+                kdf_iterations: Some(2_000),
+                kdf_memory: None,
+                kdf_parallelism: None,
+            },
+            folders: vec![
+                SyncFolder {
+                    id: "f-work".into(),
+                    name: Some(enc("Work", 0x02)),
+                },
+                SyncFolder {
+                    id: "f-personal".into(),
+                    name: Some(enc("Personal", 0x03)),
+                },
+            ],
+            ciphers: vec![
+                make_cipher("c-work", "f-work", "Work Account", "work@example.com", 0x10),
+                make_cipher(
+                    "c-personal",
+                    "f-personal",
+                    "Personal Account",
+                    "personal@example.com",
+                    0x20,
+                ),
+            ],
+        };
+        let mut vault = VaultwardenVault::new();
+        vault
+            .unlock_from_sync_payload(
+                "https://vault.bitwarden.com",
+                &payload,
+                None,
+                pw.to_owned(),
+                kdf,
+            )
+            .unwrap();
+        vault
+    }
+
+    #[test]
+    fn shares_bitwarden_unlock_and_lock_state_immediately_across_multiple_workspace_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win_work = WindowId(1);
+        let ws_work = ctrl.persisted().registry.workspaces()[0].id();
+        ctrl.configure_workspace(ws_work, "Work", Some("Work".into()))
+            .unwrap();
+
+        ctrl.create_and_open_workspace(win_work, "Personal", Some("Personal".into()));
+        let win_personal = WindowId(2);
+
+        ctrl.submit_address_bar(win_work, "https://portal.example.com/login");
+        ctrl.submit_address_bar(win_personal, "https://portal.example.com/login");
+        ctrl.open_overlay(win_personal, ActiveOverlay::VaultUnlockSheet);
+
+        let email = "shared@example.com";
+        let pw = "shared-master-secret";
+        let unlocked_vault = build_shared_two_folder_test_vault(email, pw);
+
+        let (job_id, _, _, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win_work,
+                VaultConnectionMode::Us,
+                "",
+                email,
+                pw.to_owned(),
+            )
+            .unwrap();
+        let unlock_fx = ctrl.complete_vault_unlock(
+            job_id,
+            email,
+            Ok((unlocked_vault, "https://vault.bitwarden.com".into(), 2)),
+        );
+        assert!(
+            unlock_fx.contains(&PlatformEffect::SyncWindowUi {
+                window_id: win_work
+            }) && unlock_fx.contains(&PlatformEffect::SyncWindowUi {
+                window_id: win_personal
+            }),
+            "unlocking in Work window immediately syncs both Work and Personal windows"
+        );
+
+        let work_vm = ctrl
+            .build_window_view_model(win_work, 1280.0, 800.0)
+            .unwrap();
+        let personal_vm = ctrl
+            .build_window_view_model(win_personal, 1280.0, 800.0)
+            .unwrap();
+        assert!(work_vm.vault.is_unlocked && personal_vm.vault.is_unlocked);
+        assert_eq!(
+            personal_vm.active_overlay, "none",
+            "Personal window unlock sheet dismissed"
+        );
+        assert_eq!(work_vm.vault.label, "自動入力 (2)");
+        assert_eq!(personal_vm.vault.label, "自動入力 (2)");
+        assert_eq!(work_vm.candidates[0].cipher_id, "c-work");
+        assert_eq!(personal_vm.candidates[0].cipher_id, "c-personal");
+
+        let lock_fx = ctrl.lock_vault(Some(win_personal));
+        assert!(
+            lock_fx.contains(&PlatformEffect::SyncWindowUi {
+                window_id: win_work
+            }) && lock_fx.contains(&PlatformEffect::SyncWindowUi {
+                window_id: win_personal
+            }),
+            "locking in Personal window immediately syncs both windows"
+        );
+        let work_after_lock = ctrl
+            .build_window_view_model(win_work, 1280.0, 800.0)
+            .unwrap();
+        let personal_after_lock = ctrl
+            .build_window_view_model(win_personal, 1280.0, 800.0)
+            .unwrap();
+        assert!(!work_after_lock.vault.is_unlocked && !personal_after_lock.vault.is_unlocked);
+        assert_eq!(work_after_lock.vault.label, "Bitwarden 解錠");
+        assert!(work_after_lock.candidates.is_empty() && personal_after_lock.candidates.is_empty());
+    }
+
+    #[test]
+    fn protects_pinned_tab_from_cmd_w_allows_explicit_close_and_projects_stack_sidebar_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted().registry.workspaces()[0].id();
+        let t_pin = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .unwrap()
+            .active_tab_id();
+        ctrl.submit_address_bar(win, "https://mail.example.com/");
+        ctrl.toggle_pin_tab(win, t_pin);
+
+        // Cmd+W (`CloseTab` -> `close_active_tab`) on pinned tab must refuse and show protective toast.
+        let cmd_w_fx = ctrl.dispatch_shortcut(win, ShortcutCommand::CloseTab);
+        assert_eq!(
+            cmd_w_fx,
+            vec![PlatformEffect::SyncWindowUi { window_id: win }]
+        );
+        let vm_after_cmd_w = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(
+            vm_after_cmd_w.tabs.len(),
+            1,
+            "pinned tab not closed by Cmd+W"
+        );
+        assert_eq!(
+            vm_after_cmd_w
+                .status_notice
+                .as_ref()
+                .map(|n| n.message.as_str()),
+            Some("固定タブは右クリックメニューから閉じるか固定を解除してください")
+        );
+
+        // Open an unpinned tab and open a link in a tab stack from it.
+        ctrl.open_new_tab(win, Some("https://docs.example.com/start"));
+        let t_doc1 = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .unwrap()
+            .active_tab_id();
+        ctrl.open_link_in_tab_stack(win, t_doc1, "https://docs.example.com/next");
+
+        let vm_expanded = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert!(vm_expanded.pinned_divider_rect.is_some());
+        assert_eq!(vm_expanded.stacks.len(), 1);
+        assert_eq!(
+            vm_expanded.sidebar_rows.len(),
+            4,
+            "1 pinned tab + 1 stack header + 2 expanded stack tabs"
+        );
+
+        let stack_id = crate::tabs::TabStackId(
+            Uuid::parse_str(&vm_expanded.stacks[0].id).expect("valid stack uuid"),
+        );
+        ctrl.toggle_stack_collapsed(win, stack_id);
+        let vm_collapsed = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(
+            vm_collapsed.sidebar_rows.len(),
+            2,
+            "collapsed stack hides its 2 member tab rows, leaving 1 pinned tab + 1 stack header"
+        );
+        assert!(
+            vm_collapsed.stacks[0].collapsed && vm_collapsed.stacks[0].contains_active_tab,
+            "collapsed stack header marks active tab containment"
+        );
+
+        // Explicit context-menu `close_tab` on pinned tab DOES close it.
+        ctrl.close_tab(win, t_pin);
+        let vm_after_explicit_close = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(vm_after_explicit_close.tabs.len(), 2);
+        assert!(vm_after_explicit_close.pinned_divider_rect.is_none());
     }
 }
