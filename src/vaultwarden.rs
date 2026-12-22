@@ -3,7 +3,12 @@
 //! Master passwords, derived keys, access tokens, usernames, passwords, and TOTP seeds are
 //! protected with `Zeroize` / `ZeroizeOnDrop`, redacted from `Debug`, and never persisted.
 
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use aes::{Aes256, cipher::BlockCipherEncrypt};
 use aes_gcm::{
@@ -22,8 +27,9 @@ use cbc::{
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value as CborValue;
 use coset::{
-    Algorithm as CoseAlgorithm, CborSerializable, ContentType, CoseEncrypt0, CoseEncrypt0Builder,
-    CoseKey, CoseKeyBuilder, HeaderBuilder, Label, RegisteredLabel, RegisteredLabelWithPrivate,
+    Algorithm as CoseAlgorithm, AsCborValue, CborSerializable, ContentType, CoseEncrypt0,
+    CoseEncrypt0Builder, CoseKey, CoseKeyBuilder, HeaderBuilder, Label, RegisteredLabel,
+    RegisteredLabelWithPrivate,
     iana::{self, CoapContentFormat, EnumI64, KeyOperation},
 };
 use hkdf::Hkdf;
@@ -379,6 +385,11 @@ impl SymmetricKey {
     }
 
     pub fn to_cose_bytes(&self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let mut cose_key = self.build_raw_cose_key()?;
+        serialize_and_zeroize_cose_key(&mut cose_key)
+    }
+
+    fn build_raw_cose_key(&self) -> Result<CoseKey, VaultError> {
         let (key_bytes, key_id, alg): (Zeroizing<Vec<u8>>, [u8; KEY_ID_LEN], CoseAlgorithm) =
             match &self.inner {
                 SymmetricKeyInner::Aes256Cbc { .. } => {
@@ -425,10 +436,7 @@ impl SymmetricKey {
             .add_key_op(KeyOperation::UnwrapKey)
             .build();
         cose_key.alg = Some(alg);
-        cose_key
-            .to_vec()
-            .map(Zeroizing::new)
-            .map_err(|_| VaultError::Crypto("COSE_Key CBOR serialization failed".into()))
+        Ok(cose_key)
     }
 
     pub fn to_encoded_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -538,6 +546,41 @@ fn zeroize_cose_key_params(cose_key: &mut CoseKey) {
             bytes.zeroize();
         }
     }
+}
+
+fn zeroize_cbor_value(val: &mut CborValue) {
+    match val {
+        CborValue::Bytes(bytes) => bytes.zeroize(),
+        CborValue::Text(text) => text.zeroize(),
+        CborValue::Array(items) => {
+            for item in items {
+                zeroize_cbor_value(item);
+            }
+        }
+        CborValue::Map(entries) => {
+            for (k, v) in entries {
+                zeroize_cbor_value(k);
+                zeroize_cbor_value(v);
+            }
+        }
+        CborValue::Tag(_, inner) => zeroize_cbor_value(inner),
+        _ => {}
+    }
+}
+
+fn serialize_and_zeroize_cose_key(
+    cose_key: &mut CoseKey,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let owned = std::mem::take(cose_key);
+    zeroize_cose_key_params(cose_key);
+    let mut cbor_val = owned
+        .to_cbor_value()
+        .map_err(|_| VaultError::Crypto("COSE_Key CBOR conversion failed".into()))?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(128));
+    let write_res = ciborium::into_writer(&cbor_val, &mut *buf);
+    zeroize_cbor_value(&mut cbor_val);
+    write_res.map_err(|_| VaultError::Crypto("COSE_Key CBOR serialization failed".into()))?;
+    Ok(buf)
 }
 
 fn rfc9679_symmetric_key_id(key_bytes: &[u8]) -> [u8; KEY_ID_LEN] {
@@ -1047,6 +1090,59 @@ fn extract_json_str<'a>(val: &'a serde_json::Value, keys: &[&str]) -> Option<&'a
     })
 }
 
+const CODE_TWO_FACTOR_PROVIDER_PRIORITY: &[&str] = &["0", "1", "3", "2", "6"];
+const NON_CODE_TWO_FACTOR_PROVIDERS: &[&str] = &["4", "5", "7"];
+
+fn collect_two_factor_provider_ids(val: &serde_json::Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for key in ["TwoFactorProviders", "twoFactorProviders"] {
+        if let Some(serde_json::Value::Array(arr)) = val.get(key) {
+            for entry in arr {
+                let candidate = match entry {
+                    serde_json::Value::String(s) => Some(s.trim().to_owned()),
+                    serde_json::Value::Number(n) => n.as_u64().map(|u| u.to_string()),
+                    _ => None,
+                };
+                if let Some(id) = candidate.filter(|s| !s.is_empty())
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    for key in ["TwoFactorProviders2", "twoFactorProviders2"] {
+        if let Some(serde_json::Value::Object(map)) = val.get(key) {
+            for raw_id in map.keys() {
+                let trimmed = raw_id.trim();
+                if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+                    ids.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub fn select_two_factor_provider(body_text: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_text) else {
+        return "0".into();
+    };
+    let available = collect_two_factor_provider_ids(&parsed);
+    for preferred in CODE_TWO_FACTOR_PROVIDER_PRIORITY {
+        if available.iter().any(|id| id == preferred) {
+            return (*preferred).to_owned();
+        }
+    }
+    if let Some(other_code_id) = available.into_iter().find(|id| {
+        id.bytes().all(|b| b.is_ascii_digit())
+            && !NON_CODE_TWO_FACTOR_PROVIDERS.contains(&id.as_str())
+    }) {
+        return other_code_id;
+    }
+    "0".into()
+}
+
 pub fn parse_token_error_response(
     status: u16,
     body_text: &str,
@@ -1078,10 +1174,10 @@ pub fn parse_token_error_response(
         .and_then(|v| extract_json_str(v, &["message", "Message"]))
         .unwrap_or("");
 
-    let has_tfa = parsed
-        .as_ref()
-        .is_some_and(has_non_empty_two_factor_providers)
-        || body_text.contains("TwoFactorProviders");
+    let has_tfa = parsed.as_ref().map_or_else(
+        || body_text.contains("TwoFactorProviders"),
+        has_non_empty_two_factor_providers,
+    );
     if has_tfa && !had_two_factor_code {
         return VaultError::TwoFactorRequired;
     }
@@ -1102,6 +1198,10 @@ pub fn parse_token_error_response(
 
     if err_code.eq_ignore_ascii_case("version_header_missing")
         || err_code.eq_ignore_ascii_case("invalid_client_version")
+        || err_desc.eq_ignore_ascii_case("version_header_missing")
+        || err_desc.eq_ignore_ascii_case("invalid_client_version")
+        || combined_lower.contains("version_header_missing")
+        || combined_lower.contains("invalid_client_version")
         || combined_lower.contains("bitwarden-client-version")
         || combined_lower.contains("client version")
         || combined_lower.contains("update your app")
@@ -1110,6 +1210,8 @@ pub fn parse_token_error_response(
     }
 
     if err_code.eq_ignore_ascii_case("device_error")
+        || err_desc.eq_ignore_ascii_case("device_error")
+        || combined_lower.contains("device_error")
         || combined_lower.contains("new device verification")
         || combined_lower.contains("new_device_verification")
         || combined_lower.contains("device verification")
@@ -1967,6 +2069,7 @@ pub struct VaultwardenClient {
     server_url: String,
     device_id: String,
     agent: ureq::Agent,
+    two_factor_providers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl fmt::Debug for VaultwardenClient {
@@ -1985,10 +2088,23 @@ impl VaultwardenClient {
                 "Bitwarden server URL cannot be empty".into(),
             ));
         }
+        // Check userinfo on raw input before normalization so embedded credentials are never echoed.
+        if let Ok(raw_parsed) = Url::parse(trimmed)
+            && (!raw_parsed.username().is_empty() || raw_parsed.password().is_some())
+        {
+            return Err(VaultError::InvalidInput(
+                "Bitwarden server URL cannot include userinfo credentials".into(),
+            ));
+        }
         let clean = sanitize_external_http_url(trimmed)
             .map_err(|e| VaultError::InvalidInput(e.to_string()))?;
         let parsed = Url::parse(&clean)
             .map_err(|e| VaultError::InvalidInput(format!("invalid URL: {e}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(VaultError::InvalidInput(
+                "Bitwarden server URL cannot include userinfo credentials".into(),
+            ));
+        }
         if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(VaultError::InvalidInput(
                 "Bitwarden server URL cannot include query or fragment".into(),
@@ -2018,6 +2134,7 @@ impl VaultwardenClient {
             server_url: clean_url,
             device_id: device_id.to_string(),
             agent: config.into(),
+            two_factor_providers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -2027,6 +2144,26 @@ impl VaultwardenClient {
 
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    pub fn two_factor_provider_for(&self, email: &str) -> Option<String> {
+        let key = email.trim().to_lowercase();
+        self.two_factor_providers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+    }
+
+    pub fn set_two_factor_provider(&self, email: &str, provider: impl Into<String>) {
+        let key = email.trim().to_lowercase();
+        let prov = provider.into();
+        let trimmed_prov = prov.trim();
+        if !key.is_empty()
+            && !trimmed_prov.is_empty()
+            && let Ok(mut map) = self.two_factor_providers.lock()
+        {
+            map.insert(key, trimmed_prov.to_owned());
+        }
     }
 
     pub fn prelogin(&self, email: &str) -> Result<KdfConfig, VaultError> {
@@ -2092,9 +2229,12 @@ impl VaultwardenClient {
             ("deviceName", "Starstream Browser"),
         ];
         let clean_two_factor = two_factor_code.map(str::trim).filter(|c| !c.is_empty());
+        let selected_provider = self
+            .two_factor_provider_for(email_lower)
+            .unwrap_or_else(|| "0".to_owned());
         if let Some(code) = clean_two_factor {
             form.push(("twoFactorToken", code));
-            form.push(("twoFactorProvider", "0"));
+            form.push(("twoFactorProvider", selected_provider.as_str()));
             form.push(("twoFactorRemember", "0"));
         }
 
@@ -2106,16 +2246,20 @@ impl VaultwardenClient {
         let status = resp.status().as_u16();
         if matches!(status, 400 | 401 | 403 | 429) {
             let body_text = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(parse_token_error_response(
-                status,
-                &body_text,
-                clean_two_factor.is_some(),
-            ));
+            let err = parse_token_error_response(status, &body_text, clean_two_factor.is_some());
+            if err == VaultError::TwoFactorRequired {
+                self.set_two_factor_provider(email_lower, select_two_factor_provider(&body_text));
+            }
+            return Err(err);
         }
         if !(200..300).contains(&status) {
             return Err(VaultError::Network(format!(
                 "token endpoint returned HTTP {status}"
             )));
+        }
+
+        if let Ok(mut map) = self.two_factor_providers.lock() {
+            map.remove(email_lower);
         }
 
         resp.body_mut()
@@ -3076,6 +3220,135 @@ mod tests {
                 iterations: 250_000
             },
             "present token.kdf takes precedence as an atomic tuple over profile.kdf"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_null_two_factor_providers_and_classifies_error_description_codes() {
+        for body in [
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","TwoFactorProviders":null}"#,
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","TwoFactorProviders":[]}"#,
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","TwoFactorProviders2":{}}"#,
+        ] {
+            let err = parse_token_error_response(400, body, false);
+            assert_eq!(
+                err,
+                VaultError::Unauthorized("invalid email or master password".into()),
+                "valid JSON with null/empty TwoFactorProviders must not misfire as TwoFactorRequired: {body}"
+            );
+        }
+
+        for (body, kind) in [
+            (
+                r#"{"error":"invalid_grant","error_description":"device_error"}"#,
+                "device",
+            ),
+            (
+                r#"{"error":"invalid_request","error_description":"version_header_missing"}"#,
+                "version",
+            ),
+            (
+                r#"{"error":"invalid_request","error_description":"invalid_client_version"}"#,
+                "version",
+            ),
+        ] {
+            let err = parse_token_error_response(400, body, false);
+            match kind {
+                "device" => assert!(
+                    matches!(err, VaultError::DeviceVerificationRequired(_)),
+                    "expected DeviceVerificationRequired for {body}, got {err:?}"
+                ),
+                "version" => assert!(
+                    matches!(err, VaultError::ClientVersionRejected(_)),
+                    "expected ClientVersionRejected for {body}, got {err:?}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn selects_best_code_capable_two_factor_provider_with_zero_default() {
+        assert_eq!(
+            select_two_factor_provider(
+                r#"{"TwoFactorProviders":["3","1","0"],"TwoFactorProviders2":{"0":null,"1":{"Email":"a***@example.com"},"3":{"Nfc":true}}}"#
+            ),
+            "0",
+            "Authenticator TOTP (0) takes highest priority"
+        );
+        assert_eq!(
+            select_two_factor_provider(
+                r#"{"TwoFactorProviders":["3","1"],"TwoFactorProviders2":{"1":{"Email":"a***@example.com"},"3":{"Nfc":true}}}"#
+            ),
+            "1",
+            "Email OTP (1) is chosen when Authenticator TOTP (0) is absent"
+        );
+        assert_eq!(
+            select_two_factor_provider(r#"{"TwoFactorProviders":[1]}"#),
+            "1",
+            "integer TwoFactorProviders array is supported"
+        );
+        assert_eq!(
+            select_two_factor_provider(r#"{"twoFactorProviders2":{"3":{"Nfc":true},"7":{}}}"#),
+            "3",
+            "YubiKey OTP (3) is chosen ahead of non-code WebAuthn (7)"
+        );
+        assert_eq!(
+            select_two_factor_provider(r#"{"TwoFactorProviders":["7","5"]}"#),
+            "0",
+            "falls back to default provider 0 when only non-code providers are listed"
+        );
+        assert_eq!(
+            select_two_factor_provider("non-json TwoFactorProviders"),
+            "0",
+            "falls back to default provider 0 on non-JSON body"
+        );
+    }
+
+    #[test]
+    fn rejects_server_urls_containing_userinfo_credentials() {
+        for raw in [
+            "https://user:secret-token@vault.example.com",
+            "https://user@vault.example.com/",
+            "https://:secret-token@vault.example.com",
+            "http://admin:secret-token@127.0.0.1:8080",
+        ] {
+            let err = VaultwardenClient::validate_server_url(raw).unwrap_err();
+            assert!(
+                matches!(err, VaultError::InvalidInput(_)),
+                "URL with userinfo must fail with InvalidInput: {raw} -> {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret-token")
+                    && !err.user_facing_message().contains("secret-token"),
+                "error message must never echo embedded userinfo secrets"
+            );
+        }
+    }
+
+    #[test]
+    fn to_cose_bytes_zeroizes_temporary_cose_key_buffers() {
+        let key = SymmetricKey::xaes256_gcm([0x5c; 16], [0xa7; 32]);
+        let mut cose_key = key.build_raw_cose_key().unwrap();
+        let encoded = serialize_and_zeroize_cose_key(&mut cose_key).unwrap();
+        assert!(
+            cose_key.key_id.iter().all(|&b| b == 0),
+            "temporary CoseKey key_id must be zeroized immediately after serialization"
+        );
+        for (_, val) in &cose_key.params {
+            if let CborValue::Bytes(bytes) = val {
+                assert!(
+                    bytes.iter().all(|&b| b == 0),
+                    "temporary CoseKey raw key parameter k must be zeroized immediately after serialization"
+                );
+            }
+        }
+        let round_trip = SymmetricKey::from_cose_bytes(&encoded).unwrap();
+        let ct = encrypt_cose_type7_utf8("cose-zeroize-check", &[0x11; 24], &key).unwrap();
+        assert_eq!(
+            &*decrypt_cipher_string(&ct, &round_trip).unwrap(),
+            b"cose-zeroize-check",
+            "serialized COSE_Key bytes remain valid after temporary CoseKey is zeroized"
         );
     }
 }

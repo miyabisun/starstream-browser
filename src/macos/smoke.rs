@@ -36,9 +36,10 @@ use crate::{
         ss_macos_terminate_and_wait_pid, ss_macos_webview_eval_js_sync,
         ss_macos_webview_live_url_copy, ss_macos_webview_show_active,
         ss_macos_webview_spawn_or_restore, ss_macos_window_active_webview_is_loading,
-        ss_macos_window_close, ss_macos_window_create, ss_macos_window_focus,
-        ss_macos_window_live_webview_count, ss_macos_window_perform_close,
-        ss_macos_window_set_content_size, ss_rust_on_vault_unlock_submit, sync_window_ui_now,
+        ss_macos_window_close, ss_macos_window_create,
+        ss_macos_window_fill_and_submit_vault_unlock, ss_macos_window_focus,
+        ss_macos_window_focused_overlay_field_copy, ss_macos_window_live_webview_count,
+        ss_macos_window_perform_close, ss_macos_window_set_content_size, sync_window_ui_now,
         take_owned_cstring, with_controller, with_controller_mut,
     },
     storage::{PersistedBrowserState, save_state_atomic},
@@ -603,7 +604,21 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
                 if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
                     && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
                 {
-                    ("200 OK", data.token_json.clone())
+                    let tfa_tok = form.get("twoFactorToken").map(String::as_str);
+                    let tfa_prov = form.get("twoFactorProvider").map(String::as_str);
+                    if tfa_tok.is_none() {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["7","1"],"TwoFactorProviders2":{"1":{"Email":"m***@example.com"},"7":{}}}"#.to_owned(),
+                        )
+                    } else if tfa_tok == Some("654321") && tfa_prov == Some("1") {
+                        ("200 OK", data.token_json.clone())
+                    } else {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Invalid token.","Object":"error"}}"#.to_owned(),
+                        )
+                    }
                 } else {
                     ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#.to_owned())
                 }
@@ -921,6 +936,101 @@ fn execute_smoke_phases(
     Ok(())
 }
 
+fn focused_overlay_field(win_id: WindowId) -> Option<String> {
+    // SAFETY: Main thread query of active AppKit overlay firstResponder key.
+    take_owned_cstring(unsafe { ss_macos_window_focused_overlay_field_copy(win_id.0) })
+}
+
+fn wait_for_vault_job_idle() {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if with_controller(AppController::is_vault_unlock_in_progress) != Some(true) {
+            pump_ms(30);
+            return;
+        }
+        pump_ms(20);
+    }
+}
+
+fn verify_native_two_factor_unlock_and_focus(
+    win_work: WindowId,
+    env: &SmokeEnv,
+) -> Result<bool, String> {
+    let srv_c = CString::new(env.vault_url.as_str()).map_err(|e| e.to_string())?;
+    let email_c = CString::new(env.vault_email.as_str()).map_err(|e| e.to_string())?;
+    let other_email_c = CString::new("other@example.com").map_err(|e| e.to_string())?;
+    let pw_c = CString::new(env.vault_pw.as_str()).map_err(|e| e.to_string())?;
+    let tfa_c = CString::new("654321").map_err(|e| e.to_string())?;
+
+    // 1. Real Objective-C `submitUnlock` clears `vaultPasswordInput` and triggers 2FA challenge.
+    // SAFETY: Main thread AppKit unlock sheet field population and submission.
+    unsafe {
+        ss_macos_window_fill_and_submit_vault_unlock(
+            win_work.0,
+            srv_c.as_ptr(),
+            email_c.as_ptr(),
+            pw_c.as_ptr(),
+            std::ptr::null(),
+        );
+    }
+    let saw_in_progress = with_controller(AppController::is_vault_unlock_in_progress) == Some(true);
+    wait_for_vault_job_idle();
+    if focused_overlay_field(win_work).as_deref() != Some("vault_2fa") {
+        return Err(format!(
+            "expected focus on vault_2fa after TwoFactorRequired, got {:?}",
+            focused_overlay_field(win_work)
+        ));
+    }
+
+    // 2. Changing email while `vaultPasswordInput` is empty must reject and move focus to `vault_pw`.
+    // SAFETY: Main thread AppKit unlock sheet submission with changed email and untouched empty password.
+    unsafe {
+        ss_macos_window_fill_and_submit_vault_unlock(
+            win_work.0,
+            std::ptr::null(),
+            other_email_c.as_ptr(),
+            std::ptr::null(),
+            tfa_c.as_ptr(),
+        );
+    }
+    if focused_overlay_field(win_work).as_deref() != Some("vault_pw") {
+        return Err(format!(
+            "expected focus to move to vault_pw on missing-password error, got {:?}",
+            focused_overlay_field(win_work)
+        ));
+    }
+
+    // 3. Full 2FA continuation: 1st submit (password filled, 2FA empty) -> `bridge.m` clears password
+    // -> 2nd submit (password untouched/empty, 6-digit 2FA entered) -> unlock succeeds.
+    // SAFETY: Main thread AppKit unlock sheet 1st step submission.
+    unsafe {
+        ss_macos_window_fill_and_submit_vault_unlock(
+            win_work.0,
+            srv_c.as_ptr(),
+            email_c.as_ptr(),
+            pw_c.as_ptr(),
+            std::ptr::null(),
+        );
+    }
+    wait_for_vault_job_idle();
+    if focused_overlay_field(win_work).as_deref() != Some("vault_2fa") {
+        return Err("expected focus on vault_2fa on second 2FA challenge".into());
+    }
+
+    // SAFETY: Main thread AppKit unlock sheet 2nd step submission with untouched empty password field.
+    unsafe {
+        ss_macos_window_fill_and_submit_vault_unlock(
+            win_work.0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            tfa_c.as_ptr(),
+        );
+    }
+    wait_for_vault_job_idle();
+    Ok(saw_in_progress)
+}
+
 fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, bool), String> {
     let login_url = format!("{}/login", env.origin_a);
     let fx =
@@ -948,29 +1058,8 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
     capture_png(win_work, env, "sumi-bitwarden-unlock-custom.png")?;
 
-    let srv_c = CString::new(env.vault_url.as_str()).map_err(|e| e.to_string())?;
-    let email_c = CString::new(env.vault_email.as_str()).map_err(|e| e.to_string())?;
-    let pw_c = CString::new(env.vault_pw.as_str()).map_err(|e| e.to_string())?;
-    let empty_c = CString::new("").map_err(|e| e.to_string())?;
-
-    // Exercise real asynchronous background-thread unlock + `dispatch_async(dispatch_get_main_queue(), ...)`.
-    ss_rust_on_vault_unlock_submit(
-        win_work.0,
-        2,
-        srv_c.as_ptr(),
-        email_c.as_ptr(),
-        pw_c.as_ptr(),
-        empty_c.as_ptr(),
-    );
-    let saw_in_progress = with_controller(AppController::is_vault_unlock_in_progress) == Some(true);
-
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if with_controller(|c| c.vault().is_unlocked()) == Some(true) {
-            break;
-        }
-        pump_ms(25);
-    }
+    // Exercise real asynchronous background-thread 2FA unlock + focus transitions in `bridge.m`.
+    let saw_in_progress = verify_native_two_factor_unlock_and_focus(win_work, env)?;
 
     let unlocked_count = with_controller(|c| c.vault().item_count()).unwrap_or(0);
     if unlocked_count != 3 {

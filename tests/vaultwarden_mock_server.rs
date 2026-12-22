@@ -682,3 +682,188 @@ fn sends_desktop_client_version_headers_and_stable_device_id_against_vaultwarden
         "connect/token must send persisted vault_device_id"
     );
 }
+
+fn spawn_two_factor_mock_server(
+    fixture: Arc<MockAccountFixture>,
+) -> (
+    String,
+    thread::JoinHandle<Vec<std::collections::HashMap<String, String>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let mut token_attempts: Vec<std::collections::HashMap<String, String>> = Vec::new();
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            let (method, path) = (parts[0].to_owned(), parts[1].to_owned());
+            let mut content_len = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = val.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0_u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).expect("read body");
+            }
+            let body_str = String::from_utf8_lossy(&body);
+
+            let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                ("POST", "/identity/accounts/prelogin") => {
+                    ("200 OK", fixture.prelogin_json.clone())
+                }
+                ("POST", "/identity/connect/token") => {
+                    let params: std::collections::HashMap<String, String> =
+                        url::form_urlencoded::parse(body_str.as_bytes())
+                            .into_owned()
+                            .collect();
+                    let user_ok =
+                        params.get("username").map(String::as_str) == Some(fixture.email.as_str());
+                    let pw_ok = params.get("password").map(String::as_str)
+                        == Some(fixture.expected_password_hash.as_str());
+                    let tfa_tok = params.get("twoFactorToken").map(String::as_str);
+                    let tfa_prov = params.get("twoFactorProvider").map(String::as_str);
+                    token_attempts.push(params.clone());
+
+                    if !user_ok || !pw_ok {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#.to_owned(),
+                        )
+                    } else if tfa_tok.is_none() {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["7","1"],"TwoFactorProviders2":{"1":{"Email":"t***@example.com"},"7":{}}}"#.to_owned(),
+                        )
+                    } else if tfa_tok == Some("482910") && tfa_prov == Some("1") {
+                        ("200 OK", fixture.token_json.clone())
+                    } else {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Invalid token.","Object":"error"}}"#.to_owned(),
+                        )
+                    }
+                }
+                ("GET", "/api/sync") => ("200 OK", fixture.sync_json.clone()),
+                _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        token_attempts
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn unlocks_across_two_factor_challenge_when_ui_clears_password_and_selects_email_provider() {
+    use starstream_browser::{
+        controller::{AppController, VaultConnectionMode},
+        theme::SystemAppearance,
+        ui_state::ActiveOverlay,
+        workspace::WindowId,
+    };
+
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let fixture = Arc::new(build_fixture(
+        "TwoFactor@Example.com",
+        "two-factor-master-secret",
+        kdf,
+    ));
+    let (base_url, server_handle) = spawn_two_factor_mock_server(fixture);
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state.json");
+    let mut ctrl = AppController::load_from_disk(state_path.clone(), SystemAppearance::Dark);
+    ctrl.bootstrap_initial_window();
+    let win = WindowId(1);
+    ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
+
+    // 1st submission: master password entered, 2FA empty -> server challenges with TwoFactorRequired.
+    ctrl.submit_vault_unlock_with_mode(
+        win,
+        VaultConnectionMode::Custom,
+        &base_url,
+        "TwoFactor@Example.com",
+        Zeroizing::new("two-factor-master-secret".into()),
+        None,
+    );
+    let vm_tfa = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+    assert!(
+        !vm_tfa.vault.is_unlocked,
+        "vault must remain locked until 2FA code is verified"
+    );
+    assert!(
+        vm_tfa.vault.needs_two_factor,
+        "view model exposes needs_two_factor after TwoFactorRequired"
+    );
+    let disk_during_tfa = std::fs::read_to_string(&state_path).unwrap_or_default();
+    assert!(
+        !disk_during_tfa.contains("two-factor-master-secret"),
+        "master password must never be written to state.json during 2FA wait"
+    );
+
+    // 2nd submission: UI cleared password field (`""`), user enters only 6-digit 2FA code.
+    ctrl.submit_vault_unlock_with_mode(
+        win,
+        VaultConnectionMode::Custom,
+        &base_url,
+        "TwoFactor@Example.com",
+        Zeroizing::new(String::new()),
+        Some("482910"),
+    );
+    let vm_unlocked = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+    assert!(
+        vm_unlocked.vault.is_unlocked,
+        "2nd submission with empty password field and 6-digit 2FA code must unlock vault, overlay_error={:?}",
+        vm_unlocked.overlay_error
+    );
+    assert_eq!(
+        vm_unlocked.vault.item_count, 2,
+        "2 active Login items decrypted after 2FA continuation"
+    );
+    assert!(
+        !vm_unlocked.vault.needs_two_factor,
+        "needs_two_factor cleared upon successful unlock"
+    );
+    assert_eq!(
+        vm_unlocked.active_overlay, "none",
+        "unlock sheet closes upon successful 2FA unlock"
+    );
+
+    let attempts = server_handle.join().expect("join mock 2fa server");
+    assert_eq!(attempts.len(), 2, "2 connect/token requests issued");
+    assert_eq!(
+        attempts[0].get("deviceIdentifier"),
+        attempts[1].get("deviceIdentifier"),
+        "both 2FA requests must carry identical deviceIdentifier"
+    );
+    assert_eq!(
+        attempts[1].get("twoFactorProvider").map(String::as_str),
+        Some("1"),
+        "2nd request must send extracted Email OTP twoFactorProvider=1"
+    );
+    assert_eq!(
+        attempts[1].get("twoFactorToken").map(String::as_str),
+        Some("482910"),
+        "2nd request must send submitted 6-digit twoFactorToken"
+    );
+}

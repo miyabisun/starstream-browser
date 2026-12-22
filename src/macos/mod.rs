@@ -61,6 +61,14 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_window_set_content_size(win_id: u64, w: f64, h: f64);
     pub(crate) fn ss_macos_window_get_content_size(win_id: u64, out_w: *mut f64, out_h: *mut f64);
     pub(crate) fn ss_macos_window_focus_address_bar(win_id: u64);
+    pub(crate) fn ss_macos_window_focused_overlay_field_copy(win_id: u64) -> *mut c_char;
+    pub(crate) fn ss_macos_window_fill_and_submit_vault_unlock(
+        win_id: u64,
+        server_or_null: *const c_char,
+        email_or_null: *const c_char,
+        password_or_null: *const c_char,
+        two_factor_or_null: *const c_char,
+    );
     pub(crate) fn ss_macos_window_sync_ui(win_id: u64, view_model_json: *const c_char);
 
     pub(crate) fn ss_macos_webview_spawn_or_restore(
@@ -791,12 +799,12 @@ pub extern "C" fn ss_rust_on_vault_unlock_submit(
         .map(|s| Zeroizing::new(s.to_owned()));
 
     let Some(begin_res) = with_controller_mut(|ctrl| {
-        ctrl.begin_vault_unlock_with_mode(WindowId(win_id), mode, &srv, &em, pw.is_empty())
+        ctrl.begin_vault_unlock_with_mode(WindowId(win_id), mode, &srv, &em, pw)
     }) else {
         return;
     };
 
-    let (job_id, client, start_effects) = match begin_res {
+    let (job_id, client, effective_pw, start_effects) = match begin_res {
         Ok(started) => started,
         Err(err_effects) => {
             execute_effects(err_effects);
@@ -810,7 +818,7 @@ pub extern "C" fn ss_rust_on_vault_unlock_submit(
         let result = AppController::execute_vault_unlock_work(
             &client,
             &em,
-            pw,
+            effective_pw,
             tfa.as_deref().map(String::as_str),
         );
         if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {

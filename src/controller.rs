@@ -1,10 +1,10 @@
 //! Platform-independent multi-window browser controller, view-model builder, and effect planner.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     autofill::{
@@ -155,15 +155,96 @@ pub struct StatusNotice {
     pub message: String,
 }
 
-#[derive(Clone, Debug, Default)]
+struct ActiveUnlockJob {
+    job_id: u64,
+    window_id: WindowId,
+    mode: VaultConnectionMode,
+    server_url: String,
+    email_lower: String,
+    master_password: Zeroizing<String>,
+    client: VaultwardenClient,
+}
+
+impl Drop for ActiveUnlockJob {
+    fn drop(&mut self) {
+        self.server_url.zeroize();
+        self.email_lower.zeroize();
+        self.master_password.zeroize();
+    }
+}
+
+#[derive(Default)]
 struct WindowUiSession {
     overlay: ActiveOverlay,
     pending_delete_workspace_id: Option<Uuid>,
     overlay_error: Option<String>,
     vault_connection_mode: Option<VaultConnectionMode>,
     vault_needs_two_factor: bool,
+    pending_two_factor_password: Option<Zeroizing<String>>,
+    pending_two_factor_email: Option<String>,
+    pending_two_factor_mode: Option<VaultConnectionMode>,
+    pending_two_factor_server_url: Option<String>,
+    pending_two_factor_provider: Option<String>,
     status_notice: Option<StatusNotice>,
 }
+
+impl WindowUiSession {
+    fn clear_pending_two_factor(&mut self) {
+        if let Some(mut pw) = self.pending_two_factor_password.take() {
+            pw.zeroize();
+        }
+        if let Some(mut em) = self.pending_two_factor_email.take() {
+            em.zeroize();
+        }
+        self.pending_two_factor_mode = None;
+        if let Some(mut srv) = self.pending_two_factor_server_url.take() {
+            srv.zeroize();
+        }
+        if let Some(mut prov) = self.pending_two_factor_provider.take() {
+            prov.zeroize();
+        }
+    }
+}
+
+impl Drop for WindowUiSession {
+    fn drop(&mut self) {
+        self.clear_pending_two_factor();
+    }
+}
+
+impl fmt::Debug for WindowUiSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowUiSession")
+            .field("overlay", &self.overlay)
+            .field(
+                "pending_delete_workspace_id",
+                &self.pending_delete_workspace_id,
+            )
+            .field("overlay_error", &self.overlay_error)
+            .field("vault_connection_mode", &self.vault_connection_mode)
+            .field("vault_needs_two_factor", &self.vault_needs_two_factor)
+            .field(
+                "pending_two_factor_password",
+                &self
+                    .pending_two_factor_password
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("status_notice", &self.status_notice)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome returned when starting an asynchronous or synchronous Bitwarden unlock job.
+pub type BeginVaultUnlockOutcome = Result<
+    (
+        u64,
+        VaultwardenClient,
+        Zeroizing<String>,
+        Vec<PlatformEffect>,
+    ),
+    Vec<PlatformEffect>,
+>;
 
 /// Serializable RGBA color array `[r, g, b, a]` in `0.0..=1.0` sRGB floats for native drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -347,7 +428,7 @@ pub struct AppController {
     system_appearance: SystemAppearance,
     vault: VaultwardenVault,
     vault_unlock_seq: u64,
-    active_vault_unlock_job: Option<(u64, WindowId, VaultConnectionMode)>,
+    active_vault_unlock_job: Option<ActiveUnlockJob>,
     next_window_seq: u64,
     sessions: BTreeMap<WindowId, WindowUiSession>,
 }
@@ -357,16 +438,12 @@ impl AppController {
         let recovered = load_state_or_recover(&state_path);
         let mut sessions = BTreeMap::new();
         if let Some(err) = recovered.recovery_error {
-            sessions.insert(
-                WindowId(1),
-                WindowUiSession {
-                    status_notice: Some(StatusNotice {
-                        tone: StatusTone::Danger,
-                        message: format!("保存状態の復元に失敗したため初期化しました ({err})"),
-                    }),
-                    ..WindowUiSession::default()
-                },
-            );
+            let mut initial_session = WindowUiSession::default();
+            initial_session.status_notice = Some(StatusNotice {
+                tone: StatusTone::Danger,
+                message: format!("保存状態の復元に失敗したため初期化しました ({err})"),
+            });
+            sessions.insert(WindowId(1), initial_session);
         }
         Self {
             state_path,
@@ -527,11 +604,14 @@ impl AppController {
     pub fn handle_window_closed(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
         if self
             .active_vault_unlock_job
-            .is_some_and(|(_, wid, _)| wid == window_id)
+            .as_ref()
+            .is_some_and(|job| job.window_id == window_id)
         {
             self.active_vault_unlock_job = None;
         }
-        self.sessions.remove(&window_id);
+        if let Some(mut removed) = self.sessions.remove(&window_id) {
+            removed.clear_pending_two_factor();
+        }
         let _ = self.persisted.registry.unbind_window(window_id);
         self.persist();
         self.sync_all_windows_effects()
@@ -872,6 +952,12 @@ impl AppController {
         overlay: ActiveOverlay,
     ) -> Vec<PlatformEffect> {
         let default_mode = VaultConnectionMode::from_persisted(&self.persisted);
+        if let Some(session) = self.sessions.get_mut(&window_id)
+            && overlay != ActiveOverlay::VaultUnlockSheet
+        {
+            session.clear_pending_two_factor();
+            session.vault_needs_two_factor = false;
+        }
         let session = self.sessions.entry(window_id).or_default();
         if overlay == ActiveOverlay::VaultUnlockSheet
             && (session.overlay != ActiveOverlay::VaultUnlockSheet
@@ -890,12 +976,16 @@ impl AppController {
             if session.pending_delete_workspace_id.is_some() {
                 session.pending_delete_workspace_id = None;
             } else {
-                if session.overlay == ActiveOverlay::VaultUnlockSheet
-                    && self
+                if session.overlay == ActiveOverlay::VaultUnlockSheet {
+                    if self
                         .active_vault_unlock_job
-                        .is_some_and(|(_, wid, _)| wid == window_id)
-                {
-                    self.active_vault_unlock_job = None;
+                        .as_ref()
+                        .is_some_and(|job| job.window_id == window_id)
+                    {
+                        self.active_vault_unlock_job = None;
+                    }
+                    session.clear_pending_two_factor();
+                    session.vault_needs_two_factor = false;
                 }
                 session.overlay = ActiveOverlay::None;
                 session.overlay_error = None;
@@ -996,7 +1086,16 @@ impl AppController {
         }];
 
         if let Some(closed_win) = outcome.closed_window_id {
-            self.sessions.remove(&closed_win);
+            if self
+                .active_vault_unlock_job
+                .as_ref()
+                .is_some_and(|job| job.window_id == closed_win)
+            {
+                self.active_vault_unlock_job = None;
+            }
+            if let Some(mut removed) = self.sessions.remove(&closed_win) {
+                removed.clear_pending_two_factor();
+            }
             effects.push(PlatformEffect::CloseWindow {
                 window_id: closed_win,
             });
@@ -1068,10 +1167,45 @@ impl AppController {
             return Vec::new();
         }
         let session = self.sessions.entry(window_id).or_default();
+        session.clear_pending_two_factor();
         session.vault_connection_mode = Some(mode);
         session.overlay_error = None;
         session.vault_needs_two_factor = false;
         vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    fn resolve_unlock_credentials(
+        &mut self,
+        window_id: WindowId,
+        mode: VaultConnectionMode,
+        server_url: &str,
+        email_lower: &str,
+        submitted_password: Zeroizing<String>,
+    ) -> (Zeroizing<String>, Option<String>) {
+        let session = self.sessions.entry(window_id).or_default();
+        let matches_pending_target = !email_lower.is_empty()
+            && session.vault_needs_two_factor
+            && session.pending_two_factor_mode == Some(mode)
+            && session.pending_two_factor_server_url.as_deref() == Some(server_url)
+            && session.pending_two_factor_email.as_deref() == Some(email_lower);
+
+        if matches_pending_target {
+            let prov = session.pending_two_factor_provider.clone();
+            let pw = if !submitted_password.is_empty() {
+                session.clear_pending_two_factor();
+                submitted_password
+            } else if let Some(cached_pw) = session.pending_two_factor_password.take() {
+                session.clear_pending_two_factor();
+                cached_pw
+            } else {
+                Zeroizing::new(String::new())
+            };
+            (pw, prov)
+        } else {
+            session.clear_pending_two_factor();
+            session.vault_needs_two_factor = false;
+            (submitted_password, None)
+        }
     }
 
     pub fn begin_vault_unlock_with_mode(
@@ -1080,8 +1214,9 @@ impl AppController {
         mode: VaultConnectionMode,
         custom_server_url: &str,
         email: &str,
-        master_password_is_empty: bool,
-    ) -> Result<(u64, VaultwardenClient, Vec<PlatformEffect>), Vec<PlatformEffect>> {
+        master_password: impl Into<Zeroizing<String>>,
+    ) -> BeginVaultUnlockOutcome {
+        let submitted_password = master_password.into();
         if self.active_vault_unlock_job.is_some() {
             return Err(Vec::new());
         }
@@ -1092,6 +1227,8 @@ impl AppController {
                 let trimmed = custom_server_url.trim();
                 if trimmed.is_empty() {
                     let session = self.sessions.entry(window_id).or_default();
+                    session.clear_pending_two_factor();
+                    session.vault_needs_two_factor = false;
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
                     session.vault_connection_mode = Some(mode);
                     session.overlay_error = Some(
@@ -1110,13 +1247,25 @@ impl AppController {
                 Ok(c) => c,
                 Err(err) => {
                     let session = self.sessions.entry(window_id).or_default();
+                    session.clear_pending_two_factor();
+                    session.vault_needs_two_factor = false;
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
                     session.vault_connection_mode = Some(mode);
                     session.overlay_error = Some(err.user_facing_message());
                     return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
                 }
             };
-        if email.trim().is_empty() || master_password_is_empty {
+
+        let email_lower = email.trim().to_lowercase();
+        let (effective_password, inherited_provider) = self.resolve_unlock_credentials(
+            window_id,
+            mode,
+            client.server_url(),
+            &email_lower,
+            submitted_password,
+        );
+
+        if email_lower.is_empty() || effective_password.is_empty() {
             let session = self.sessions.entry(window_id).or_default();
             session.overlay = ActiveOverlay::VaultUnlockSheet;
             session.vault_connection_mode = Some(mode);
@@ -1125,15 +1274,36 @@ impl AppController {
             return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
         }
 
+        if let Some(prov) = inherited_provider {
+            client.set_two_factor_provider(&email_lower, prov);
+        }
+
+        // Persist `vault_device_id` before any network request so fresh or v1-migrated states
+        // keep a stable `deviceIdentifier` across failed unlock attempts and app restarts.
+        self.persist();
+
         self.vault_unlock_seq = self.vault_unlock_seq.saturating_add(1);
         let job_id = self.vault_unlock_seq;
-        self.active_vault_unlock_job = Some((job_id, window_id, mode));
+        self.active_vault_unlock_job = Some(ActiveUnlockJob {
+            job_id,
+            window_id,
+            mode,
+            server_url: client.server_url().to_owned(),
+            email_lower,
+            master_password: Zeroizing::new((*effective_password).clone()),
+            client: client.clone(),
+        });
 
         let session = self.sessions.entry(window_id).or_default();
         session.overlay = ActiveOverlay::VaultUnlockSheet;
         session.vault_connection_mode = Some(mode);
         session.overlay_error = None;
-        Ok((job_id, client, self.sync_all_windows_effects()))
+        Ok((
+            job_id,
+            client,
+            effective_password,
+            self.sync_all_windows_effects(),
+        ))
     }
 
     pub fn begin_vault_unlock(
@@ -1141,8 +1311,8 @@ impl AppController {
         window_id: WindowId,
         server_url: &str,
         email: &str,
-        master_password_is_empty: bool,
-    ) -> Result<(u64, VaultwardenClient, Vec<PlatformEffect>), Vec<PlatformEffect>> {
+        master_password: impl Into<Zeroizing<String>>,
+    ) -> BeginVaultUnlockOutcome {
         let normalized = server_url.trim().trim_end_matches('/');
         let mode = if normalized.eq_ignore_ascii_case(BITWARDEN_US_VAULT_URL) {
             VaultConnectionMode::Us
@@ -1151,13 +1321,7 @@ impl AppController {
         } else {
             VaultConnectionMode::Custom
         };
-        self.begin_vault_unlock_with_mode(
-            window_id,
-            mode,
-            server_url,
-            email,
-            master_password_is_empty,
-        )
+        self.begin_vault_unlock_with_mode(window_id, mode, server_url, email, master_password)
     }
 
     pub fn execute_vault_unlock_work(
@@ -1171,57 +1335,87 @@ impl AppController {
         Ok((vault, client.server_url().to_owned(), count))
     }
 
+    fn finish_successful_vault_unlock(
+        &mut self,
+        window_id: WindowId,
+        mode: VaultConnectionMode,
+        email: &str,
+        unlocked_vault: VaultwardenVault,
+        clean_server_url: String,
+        count: usize,
+    ) {
+        self.vault.lock();
+        self.vault = unlocked_vault;
+        match mode {
+            VaultConnectionMode::Us => {
+                self.persisted.bitwarden_region = BitwardenRegion::Us;
+                self.persisted.use_custom_server = false;
+            }
+            VaultConnectionMode::Eu => {
+                self.persisted.bitwarden_region = BitwardenRegion::Eu;
+                self.persisted.use_custom_server = false;
+            }
+            VaultConnectionMode::Custom => {
+                self.persisted.use_custom_server = true;
+                self.persisted.custom_server_url = Some(clean_server_url);
+            }
+        }
+        self.persisted.bitwarden_email = Some(email.trim().to_owned());
+        self.persist();
+
+        if let Some(existing) = self.sessions.get_mut(&window_id) {
+            existing.clear_pending_two_factor();
+            existing.vault_needs_two_factor = false;
+        }
+        if self
+            .persisted
+            .registry
+            .workspace_for_window(window_id)
+            .is_some()
+        {
+            let session = self.sessions.entry(window_id).or_default();
+            session.clear_pending_two_factor();
+            session.overlay = ActiveOverlay::None;
+            session.overlay_error = None;
+            session.vault_connection_mode = Some(mode);
+            session.vault_needs_two_factor = false;
+            session.status_notice = Some(StatusNotice {
+                tone: StatusTone::Success,
+                message: format!("Bitwarden を解錠しました ({count} 件のログイン項目)"),
+            });
+        }
+    }
+
     pub fn complete_vault_unlock(
         &mut self,
         job_id: u64,
         email: &str,
         result: Result<(VaultwardenVault, String, usize), VaultError>,
     ) -> Vec<PlatformEffect> {
-        let Some((active_id, window_id, mode)) = self.active_vault_unlock_job else {
-            return Vec::new();
-        };
-        if active_id != job_id {
+        if self
+            .active_vault_unlock_job
+            .as_ref()
+            .is_none_or(|job| job.job_id != job_id)
+        {
             return Vec::new();
         }
-        self.active_vault_unlock_job = None;
+        let Some(mut job) = self.active_vault_unlock_job.take() else {
+            return Vec::new();
+        };
+        let window_id = job.window_id;
+        let mode = job.mode;
 
         match result {
             Ok((unlocked_vault, clean_server_url, count)) => {
-                self.vault.lock();
-                self.vault = unlocked_vault;
-                match mode {
-                    VaultConnectionMode::Us => {
-                        self.persisted.bitwarden_region = BitwardenRegion::Us;
-                        self.persisted.use_custom_server = false;
-                    }
-                    VaultConnectionMode::Eu => {
-                        self.persisted.bitwarden_region = BitwardenRegion::Eu;
-                        self.persisted.use_custom_server = false;
-                    }
-                    VaultConnectionMode::Custom => {
-                        self.persisted.use_custom_server = true;
-                        self.persisted.custom_server_url = Some(clean_server_url);
-                    }
-                }
-                self.persisted.bitwarden_email = Some(email.trim().to_owned());
-                self.persist();
-
-                if self
-                    .persisted
-                    .registry
-                    .workspace_for_window(window_id)
-                    .is_some()
-                {
-                    let session = self.sessions.entry(window_id).or_default();
-                    session.overlay = ActiveOverlay::None;
-                    session.overlay_error = None;
-                    session.vault_connection_mode = Some(mode);
-                    session.vault_needs_two_factor = false;
-                    session.status_notice = Some(StatusNotice {
-                        tone: StatusTone::Success,
-                        message: format!("Bitwarden を解錠しました ({count} 件のログイン項目)"),
-                    });
-                }
+                drop(job);
+                self.finish_successful_vault_unlock(
+                    window_id,
+                    mode,
+                    email,
+                    unlocked_vault,
+                    clean_server_url,
+                    count,
+                );
                 self.sync_all_windows_effects()
             }
             Err(VaultError::TwoFactorRequired) => {
@@ -1231,15 +1425,37 @@ impl AppController {
                     .workspace_for_window(window_id)
                     .is_some()
                 {
+                    let provider = job
+                        .client
+                        .two_factor_provider_for(&job.email_lower)
+                        .or_else(|| Some("0".to_owned()));
+                    let retained_pw = std::mem::take(&mut job.master_password);
                     let session = self.sessions.entry(window_id).or_default();
+                    session.clear_pending_two_factor();
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
                     session.vault_needs_two_factor = true;
+                    session.pending_two_factor_password = Some(retained_pw);
+                    session.pending_two_factor_email = Some(job.email_lower.clone());
+                    session.pending_two_factor_mode = Some(mode);
+                    session.pending_two_factor_server_url = Some(job.server_url.clone());
+                    session.pending_two_factor_provider = provider;
                     session.overlay_error =
                         Some(VaultError::TwoFactorRequired.user_facing_message());
                 }
                 self.sync_all_windows_effects()
             }
             Err(err) => {
+                let is_two_factor_token_err = matches!(&err, VaultError::Unauthorized(detail) if {
+                    let lower = detail.to_ascii_lowercase();
+                    lower.contains("two-factor") || lower.contains("invalid token")
+                });
+                drop(job);
+                if let Some(existing) = self.sessions.get_mut(&window_id) {
+                    existing.clear_pending_two_factor();
+                    if !is_two_factor_token_err {
+                        existing.vault_needs_two_factor = false;
+                    }
+                }
                 if self
                     .persisted
                     .registry
@@ -1247,6 +1463,10 @@ impl AppController {
                     .is_some()
                 {
                     let session = self.sessions.entry(window_id).or_default();
+                    session.clear_pending_two_factor();
+                    if !is_two_factor_token_err {
+                        session.vault_needs_two_factor = false;
+                    }
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
                     session.overlay_error = Some(format!(
                         "解錠できませんでした: {}",
@@ -1267,18 +1487,18 @@ impl AppController {
         master_password: Zeroizing<String>,
         two_factor_code: Option<&str>,
     ) -> Vec<PlatformEffect> {
-        let (job_id, client, _) = match self.begin_vault_unlock_with_mode(
+        let (job_id, client, effective_password, _) = match self.begin_vault_unlock_with_mode(
             window_id,
             mode,
             custom_server_url,
             email,
-            master_password.is_empty(),
+            master_password,
         ) {
             Ok(started) => started,
             Err(fx) => return fx,
         };
         let work_res =
-            Self::execute_vault_unlock_work(&client, email, master_password, two_factor_code);
+            Self::execute_vault_unlock_work(&client, email, effective_password, two_factor_code);
         self.complete_vault_unlock(job_id, email, work_res)
     }
 
@@ -1290,14 +1510,13 @@ impl AppController {
         master_password: Zeroizing<String>,
         two_factor_code: Option<&str>,
     ) -> Vec<PlatformEffect> {
-        let (job_id, client, _) =
-            match self.begin_vault_unlock(window_id, server_url, email, master_password.is_empty())
-            {
+        let (job_id, client, effective_password, _) =
+            match self.begin_vault_unlock(window_id, server_url, email, master_password) {
                 Ok(started) => started,
                 Err(fx) => return fx,
             };
         let work_res =
-            Self::execute_vault_unlock_work(&client, email, master_password, two_factor_code);
+            Self::execute_vault_unlock_work(&client, email, effective_password, two_factor_code);
         self.complete_vault_unlock(job_id, email, work_res)
     }
 
@@ -1305,6 +1524,8 @@ impl AppController {
         self.active_vault_unlock_job = None;
         self.vault.lock();
         for session in self.sessions.values_mut() {
+            session.clear_pending_two_factor();
+            session.vault_needs_two_factor = false;
             if matches!(
                 session.overlay,
                 ActiveOverlay::VaultManageSheet | ActiveOverlay::VaultCandidatePopover
@@ -1483,7 +1704,8 @@ impl AppController {
     ) -> Option<WindowViewModel> {
         let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
         let ws = self.persisted.registry.workspace(ws_id)?;
-        let session = self.sessions.get(&window_id).cloned().unwrap_or_default();
+        let default_session = WindowUiSession::default();
+        let session = self.sessions.get(&window_id).unwrap_or(&default_session);
 
         let active_tab = ws.tabs().active_tab();
         let matched = self
@@ -1562,8 +1784,8 @@ impl AppController {
                 .pending_delete_workspace_id
                 .map(|id| id.to_string()),
             pending_delete_workspace_name,
-            overlay_error: session.overlay_error,
-            status_notice: session.status_notice,
+            overlay_error: session.overlay_error.clone(),
+            status_notice: session.status_notice.clone(),
             tabs,
             workspaces,
             candidates,
@@ -2054,8 +2276,13 @@ mod tests {
         let win = WindowId(1);
         ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
 
-        let (job1, _client, _fx) = ctrl
-            .begin_vault_unlock(win, "http://127.0.0.1:9123", "alice@example.com", false)
+        let (job1, _client, _pw, _fx) = ctrl
+            .begin_vault_unlock(
+                win,
+                "http://127.0.0.1:9123",
+                "alice@example.com",
+                "master-pw".to_owned(),
+            )
             .expect("first unlock job starts");
         let vm = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
         assert!(
@@ -2063,8 +2290,13 @@ mod tests {
             "view model marks vault unlock as in progress"
         );
         assert!(
-            ctrl.begin_vault_unlock(win, "http://127.0.0.1:9123", "alice@example.com", false)
-                .is_err(),
+            ctrl.begin_vault_unlock(
+                win,
+                "http://127.0.0.1:9123",
+                "alice@example.com",
+                "master-pw".to_owned(),
+            )
+            .is_err(),
             "duplicate unlock submission while job1 is running must be rejected"
         );
 
@@ -2098,6 +2330,7 @@ mod tests {
         for (bad_url, expected_keyword) in [
             ("   ", "独自サーバー"),
             ("http://vault.example.com", "HTTPS"),
+            ("https://user:secret@vault.example.com", "入力内容を確認"),
         ] {
             assert!(
                 ctrl.begin_vault_unlock_with_mode(
@@ -2105,7 +2338,7 @@ mod tests {
                     VaultConnectionMode::Custom,
                     bad_url,
                     "selfhost@example.com",
-                    false
+                    "master-pw".to_owned(),
                 )
                 .is_err(),
                 "invalid custom server URL {bad_url:?} must be rejected"
@@ -2143,8 +2376,14 @@ mod tests {
         assert_eq!(vm_eu.vault.connection_mode, "eu");
         assert_eq!(vm_eu.vault.server_url, "https://vault.bitwarden.eu");
 
-        let (eu_job, eu_client, _) = ctrl
-            .begin_vault_unlock_with_mode(win, VaultConnectionMode::Eu, "", "eu@example.com", false)
+        let (eu_job, eu_client, _, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Eu,
+                "",
+                "eu@example.com",
+                "master-pw".to_owned(),
+            )
             .expect("EU cloud mode must not require custom server URL");
         assert_eq!(eu_client.server_url(), "https://vault.bitwarden.eu");
         assert_eq!(eu_client.device_id(), initial_device_id.to_string());
@@ -2167,13 +2406,13 @@ mod tests {
 
         assert_custom_server_url_validation(&mut ctrl, win);
 
-        let (cust_job, cust_client, _) = ctrl
+        let (cust_job, cust_client, _, _) = ctrl
             .begin_vault_unlock_with_mode(
                 win,
                 VaultConnectionMode::Custom,
                 "https://vault.example.com/",
                 "selfhost@example.com",
-                false,
+                "master-pw".to_owned(),
             )
             .expect("HTTPS custom server starts unlock");
         assert_eq!(cust_client.server_url(), "https://vault.example.com");
@@ -2189,11 +2428,269 @@ mod tests {
         );
 
         let reloaded = AppController::load_from_disk(state_path, SystemAppearance::Dark);
-        assert!(reloaded.persisted().use_custom_server);
+        assert!(
+            reloaded.persisted().use_custom_server,
+            "custom server mode persisted"
+        );
         assert_eq!(
             reloaded.persisted().custom_server_url.as_deref(),
-            Some("https://vault.example.com")
+            Some("https://vault.example.com"),
+            "custom server URL persisted"
         );
-        assert_eq!(reloaded.persisted().vault_device_id, initial_device_id);
+        assert_eq!(
+            reloaded.persisted().vault_device_id,
+            initial_device_id,
+            "vault_device_id persisted"
+        );
+    }
+
+    #[test]
+    fn persists_vault_device_id_on_unlock_start_for_fresh_and_v1_migrated_states_even_on_auth_failure()
+     {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Fresh first launch (`state.json` does not exist on disk yet).
+        let fresh_path = dir.path().join("fresh-state.json");
+        let first_device_id = {
+            let mut ctrl =
+                AppController::load_from_disk(fresh_path.clone(), SystemAppearance::Dark);
+            ctrl.bootstrap_initial_window();
+            let win = WindowId(1);
+            let dev_id = ctrl.persisted().vault_device_id;
+            let (job_id, client, _, _) = ctrl
+                .begin_vault_unlock_with_mode(
+                    win,
+                    VaultConnectionMode::Us,
+                    "",
+                    "alice@example.com",
+                    "master-pw".to_owned(),
+                )
+                .expect("unlock starts");
+            assert_eq!(
+                client.device_id(),
+                dev_id.to_string(),
+                "client uses generated vault_device_id"
+            );
+            ctrl.complete_vault_unlock(
+                job_id,
+                "alice@example.com",
+                Err(VaultError::DeviceVerificationRequired(
+                    "New device verification required".into(),
+                )),
+            );
+            dev_id
+        };
+        let reloaded_fresh = AppController::load_from_disk(fresh_path, SystemAppearance::Dark);
+        assert_eq!(
+            reloaded_fresh.persisted().vault_device_id,
+            first_device_id,
+            "fresh vault_device_id must survive failed unlock and app restart"
+        );
+
+        // 2. Legacy v1 state without `vault_device_id` on disk.
+        let v1_path = dir.path().join("legacy-v1-state.json");
+        let registry_json =
+            serde_json::to_value(crate::workspace::WorkspaceRegistry::new()).unwrap();
+        let legacy_v1 = serde_json::json!({
+            "schema_version": 1,
+            "theme_mode": "sumi",
+            "vaultwarden_server_url": "https://vault.example.com",
+            "vaultwarden_email": "alice@example.com",
+            "registry": registry_json,
+        });
+        std::fs::write(&v1_path, serde_json::to_vec_pretty(&legacy_v1).unwrap()).unwrap();
+
+        let migrated_device_id = {
+            let mut ctrl = AppController::load_from_disk(v1_path.clone(), SystemAppearance::Dark);
+            ctrl.bootstrap_initial_window();
+            let win = WindowId(1);
+            let dev_id = ctrl.persisted().vault_device_id;
+            let (job_id, _client, _, _) = ctrl
+                .begin_vault_unlock_with_mode(
+                    win,
+                    VaultConnectionMode::Custom,
+                    "https://vault.example.com",
+                    "alice@example.com",
+                    "master-pw".to_owned(),
+                )
+                .expect("v1 migrated unlock starts");
+            ctrl.complete_vault_unlock(
+                job_id,
+                "alice@example.com",
+                Err(VaultError::Unauthorized(
+                    "invalid email or master password".into(),
+                )),
+            );
+            dev_id
+        };
+        let reloaded_v1 = AppController::load_from_disk(v1_path, SystemAppearance::Dark);
+        assert_eq!(
+            reloaded_v1.persisted().vault_device_id,
+            migrated_device_id,
+            "v1-migrated vault_device_id must survive failed unlock and app restart"
+        );
+    }
+
+    fn seed_pending_two_factor_in_window(ctrl: &mut AppController, win: WindowId, pw: &str) {
+        ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
+        let (job, client, _, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Us,
+                "",
+                "Alice@Example.com",
+                pw.to_owned(),
+            )
+            .expect("initial unlock begins");
+        client.set_two_factor_provider("alice@example.com", "3");
+        ctrl.complete_vault_unlock(job, "Alice@Example.com", Err(VaultError::TwoFactorRequired));
+        assert_eq!(
+            ctrl.sessions[&win]
+                .pending_two_factor_password
+                .as_deref()
+                .map(String::as_str),
+            Some(pw),
+            "pending_two_factor_password retained while awaiting 2FA"
+        );
+    }
+
+    #[test]
+    fn retains_two_factor_password_across_empty_resubmit_and_allows_password_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path, SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+
+        // 1. 1st submit (password filled, 2FA empty) -> TwoFactorRequired -> 2nd submit (password empty) -> Unlock succeeds.
+        seed_pending_two_factor_in_window(&mut ctrl, win, "retained-master-secret!");
+        let session_dbg = format!("{:?}", ctrl.sessions[&win]);
+        assert!(
+            !session_dbg.contains("retained-master-secret!"),
+            "WindowUiSession Debug must redact pending_two_factor_password"
+        );
+
+        let (job2, client2, effective_pw, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Us,
+                "",
+                "  alice@example.com ",
+                String::new(),
+            )
+            .expect("2FA continuation with empty password field reuses retained password");
+        assert_eq!(
+            effective_pw.as_str(),
+            "retained-master-secret!",
+            "retained master password supplied to 2FA worker"
+        );
+        assert_eq!(
+            client2
+                .two_factor_provider_for("alice@example.com")
+                .as_deref(),
+            Some("3"),
+            "extracted 2FA provider preserved across continuation"
+        );
+        ctrl.complete_vault_unlock(
+            job2,
+            "alice@example.com",
+            Ok((
+                VaultwardenVault::new(),
+                "https://vault.bitwarden.com".into(),
+                1,
+            )),
+        );
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "pending_two_factor_password cleared immediately on unlock success"
+        );
+
+        // 2. Typing a new password during 2FA wait overrides the cached password.
+        seed_pending_two_factor_in_window(&mut ctrl, win, "old-master-pw");
+        let (job_override, _, override_pw, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Us,
+                "",
+                "alice@example.com",
+                "new-override-pw".to_owned(),
+            )
+            .expect("override password accepted");
+        assert_eq!(
+            override_pw.as_str(),
+            "new-override-pw",
+            "newly typed password overrides cached 2FA password"
+        );
+        ctrl.complete_vault_unlock(
+            job_override,
+            "alice@example.com",
+            Err(VaultError::Network("connection reset".into())),
+        );
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "non-2FA failure clears pending_two_factor_password immediately"
+        );
+    }
+
+    #[test]
+    fn clears_pending_two_factor_password_on_mismatch_dismiss_mode_switch_lock_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path, SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+
+        // Changing email while awaiting 2FA invalidates cached password and rejects empty password.
+        seed_pending_two_factor_in_window(&mut ctrl, win, "alice-only-pw");
+        assert!(
+            ctrl.begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Us,
+                "",
+                "other-user@example.com",
+                String::new(),
+            )
+            .is_err(),
+            "cached 2FA password must never be reused for a different email"
+        );
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "mismatched email clears pending_two_factor_password immediately"
+        );
+
+        seed_pending_two_factor_in_window(&mut ctrl, win, "pw-dismiss");
+        ctrl.dismiss_overlay(win);
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "dismiss_overlay clears pending_two_factor_password"
+        );
+
+        seed_pending_two_factor_in_window(&mut ctrl, win, "pw-mode");
+        ctrl.select_vault_connection_mode(win, VaultConnectionMode::Eu);
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "select_vault_connection_mode clears pending_two_factor_password"
+        );
+
+        seed_pending_two_factor_in_window(&mut ctrl, win, "pw-lock");
+        ctrl.lock_vault(Some(win));
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "lock_vault clears pending_two_factor_password"
+        );
+
+        seed_pending_two_factor_in_window(&mut ctrl, win, "pw-other-overlay");
+        ctrl.open_overlay(win, ActiveOverlay::WorkspaceSheet);
+        assert!(
+            ctrl.sessions[&win].pending_two_factor_password.is_none(),
+            "switching overlay clears pending_two_factor_password"
+        );
+
+        seed_pending_two_factor_in_window(&mut ctrl, win, "pw-close-win");
+        ctrl.handle_window_closed(win);
+        assert!(
+            !ctrl.sessions.contains_key(&win),
+            "handle_window_closed drops session and zeroizes pending_two_factor_password"
+        );
     }
 }

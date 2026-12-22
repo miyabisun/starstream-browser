@@ -2460,6 +2460,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     }
 
     BOOL sameOverlayKind = [overlay isEqualToString:(self.renderedOverlayKind ?: @"")];
+    BOOL hadTwoFactorInput = (sameOverlayKind && self.vaultTwoFactorInput != nil);
     NSString *priorFocusKey = sameOverlayKind ? [self focusedOverlayFieldKey] : nil;
 
     NSString *savedWsName = sameOverlayKind && self.wsNameInput ? (self.wsNameInput.textField.stringValue ?: @"") : @"";
@@ -2500,12 +2501,15 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
                                     priorFocusKey:priorFocusKey
                                     isInitialOpen:!sameOverlayKind];
     } else if ([overlay isEqualToString:@"vault_unlock_sheet"]) {
+        NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+        BOOL needs2faNow = [vd[@"needs_two_factor"] boolValue];
+        NSString *effectiveFocusKey = (needs2faNow && !hadTwoFactorInput) ? nil : priorFocusKey;
         [self buildVaultUnlockSheetInBackdropWithVm:vm
                                         savedServer:savedVaultServer
                                          savedEmail:savedVaultEmail
                                       savedPassword:savedVaultPw
                                      savedTwoFactor:savedVault2fa
-                                      priorFocusKey:priorFocusKey
+                                      priorFocusKey:effectiveFocusKey
                                       isInitialOpen:!sameOverlayKind];
     } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
         [self buildVaultManageSheetInBackdropWithVm:vm];
@@ -2958,6 +2962,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         NSString *pw = s.vaultPasswordInput.textField.stringValue ?: @"";
         NSString *tfa = s.vaultTwoFactorInput ? (s.vaultTwoFactorInput.textField.stringValue ?: @"") : @"";
         s.vaultPasswordInput.textField.stringValue = @"";
+        s.renderedOverlaySignature = nil;
         ss_rust_on_vault_unlock_submit(
             s.windowId,
             modeCode,
@@ -3015,8 +3020,20 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [loopViews addObject:unlockBtn];
     ssWireClosedKeyViewLoop(loopViews);
 
+    NSString *trimmedEmail = [initialEmail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL isMissingCredentialsError = (errText.length > 0 && [errText containsString:@"マスターパスワードを入力"]);
+    BOOL isMissingServerError = (isCustom && srvBox != nil && errText.length > 0 && [errText containsString:@"独自サーバーの URL を入力"]);
+
     if (isUnlocking) {
         [self.window makeFirstResponder:cancelBtn];
+    } else if (isMissingServerError) {
+        [self.window makeFirstResponder:srvBox.textField];
+    } else if (isMissingCredentialsError) {
+        if (trimmedEmail.length == 0) {
+            [self.window makeFirstResponder:emailBox.textField];
+        } else {
+            [self.window makeFirstResponder:pwBox.textField];
+        }
     } else if (priorFocusKey.length > 0) {
         [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
     } else if (needs2fa && self.vaultTwoFactorInput) {
@@ -3024,7 +3041,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     } else if (isCustom && srvBox && initialCustomServer.length == 0) {
         [self.window makeFirstResponder:srvBox.textField];
     } else if (isInitialOpen || self.window.firstResponder == self.window) {
-        if (initialEmail.length == 0) {
+        if (trimmedEmail.length == 0) {
             [self.window makeFirstResponder:emailBox.textField];
         } else {
             [self.window makeFirstResponder:pwBox.textField];
@@ -3802,6 +3819,47 @@ void ss_macos_window_focus_address_bar(uint64_t win_id) {
             [ctrl.window makeFirstResponder:ctrl.addressBox.textField];
             [ctrl.addressBox.textField selectText:nil];
             [ctrl.addressBox setNeedsDisplay:YES];
+        }
+    }
+}
+
+char *ss_macos_window_focused_overlay_field_copy(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) {
+            return NULL;
+        }
+        return ssCopyUTF8StringOrNull([ctrl focusedOverlayFieldKey]);
+    }
+}
+
+void ss_macos_window_fill_and_submit_vault_unlock(
+    uint64_t win_id,
+    const char *server_or_null,
+    const char *email_or_null,
+    const char *password_or_null,
+    const char *two_factor_or_null
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) {
+            return;
+        }
+        if (server_or_null && ctrl.vaultServerInput) {
+            ctrl.vaultServerInput.textField.stringValue = [NSString stringWithUTF8String:server_or_null] ?: @"";
+        }
+        if (email_or_null && ctrl.vaultEmailInput) {
+            ctrl.vaultEmailInput.textField.stringValue = [NSString stringWithUTF8String:email_or_null] ?: @"";
+        }
+        if (password_or_null && ctrl.vaultPasswordInput) {
+            ctrl.vaultPasswordInput.textField.stringValue = [NSString stringWithUTF8String:password_or_null] ?: @"";
+        }
+        if (two_factor_or_null && ctrl.vaultTwoFactorInput) {
+            ctrl.vaultTwoFactorInput.textField.stringValue = [NSString stringWithUTF8String:two_factor_or_null] ?: @"";
+        }
+        SSInputBoxView *activeSubmitBox = ctrl.vaultTwoFactorInput ?: ctrl.vaultPasswordInput ?: ctrl.vaultEmailInput;
+        if (activeSubmitBox && activeSubmitBox.onSubmit) {
+            activeSubmitBox.onSubmit(activeSubmitBox.textField.stringValue ?: @"");
         }
     }
 }
