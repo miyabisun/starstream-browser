@@ -1,14 +1,17 @@
 //! Automated macOS real-window (`NSWindow` + `WKWebView`) UI, isolation, LRU, and autofill harness.
 
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     fmt::Write as _,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -21,22 +24,31 @@ use uuid::Uuid;
 use crate::{
     controller::AppController,
     macos::{
-        execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
-        ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
-        ss_macos_open_window_count, ss_macos_pump_runloop_ms, ss_macos_read_pasteboard_string,
+        SMOKE_CAPTURE_WINDOW_PNG_ENV, execute_effects, install_runtime,
+        perform_live_verified_autofill, shutdown_runtime_now, ss_macos_app_init,
+        ss_macos_app_teardown, ss_macos_capture_window_png,
+        ss_macos_find_running_app_by_executable, ss_macos_finish_launching_count,
+        ss_macos_has_active_state_flush_timer, ss_macos_is_observing_appearance,
+        ss_macos_nsapp_browser_window_count, ss_macos_open_window_count, ss_macos_pid_is_alive,
+        ss_macos_pump_runloop_ms, ss_macos_query_onscreen_window_for_pid,
+        ss_macos_query_running_app_by_pid, ss_macos_read_pasteboard_string,
         ss_macos_release_custom_pasteboard, ss_macos_remove_datastore_sync,
-        ss_macos_webview_eval_js_sync, ss_macos_webview_live_url_copy,
-        ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_focus,
+        ss_macos_request_terminate_running_app, ss_macos_schedule_state_flush,
+        ss_macos_terminate_and_wait_pid, ss_macos_webview_eval_js_sync,
+        ss_macos_webview_live_url_copy, ss_macos_webview_show_active,
+        ss_macos_webview_spawn_or_restore, ss_macos_window_active_webview_is_loading,
+        ss_macos_window_close, ss_macos_window_create, ss_macos_window_focus,
         ss_macos_window_live_webview_count, ss_macos_window_perform_close,
         ss_macos_window_set_content_size, ss_rust_on_vault_unlock_submit, sync_window_ui_now,
         take_owned_cstring, with_controller, with_controller_mut,
     },
+    storage::{PersistedBrowserState, save_state_atomic},
     tabs::TabId,
     theme::{
         DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
         MIN_WINDOW_WIDTH, SystemAppearance, ThemeMode,
     },
-    ui_state::{ActiveOverlay, ShortcutCommand},
+    ui_state::{ActiveOverlay, ShortcutCommand, parse_png_dimensions},
     vaultwarden::{
         KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
         SyncUri, derive_master_key, derive_master_password_hash, encrypt_type2, stretch_master_key,
@@ -104,6 +116,46 @@ pub struct LifecycleNavigationMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ReinitSafetyMetrics {
+    pub consecutive_reinit_succeeded: bool,
+    pub finish_launching_count: u32,
+    pub pre_reinit_nsapp_windows: u32,
+    pub post_reinit_nsapp_windows: u32,
+    pub timer_cleared_on_reinit: bool,
+    pub appearance_kvo_active_after_reinit: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LaunchTargetMetric {
+    pub mode: String,
+    pub pid: i32,
+    pub activation_policy: i64,
+    pub window_number: u32,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub png_width: u32,
+    pub png_height: u32,
+    pub screenshot: String,
+    pub stayed_resident_and_terminated_cleanly: bool,
+    pub webview_loaded_loopback_page: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeadlessGuardMetrics {
+    pub bundled_rejected_without_windowserver: bool,
+    pub bare_rejected_without_windowserver: bool,
+    pub bundled_exit_code: Option<i32>,
+    pub bare_exit_code: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppLaunchVerificationMetrics {
+    pub app_bundle_open_a: LaunchTargetMetric,
+    pub bare_binary_direct: LaunchTargetMetric,
+    pub headless_guard: HeadlessGuardMetrics,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -114,6 +166,8 @@ pub struct SmokeMetrics {
     pub autofill_applied: bool,
     pub origin_mismatch_blocked: bool,
     pub vault_unlocked_item_count: usize,
+    pub reinit_safety: ReinitSafetyMetrics,
+    pub app_launch: AppLaunchVerificationMetrics,
     pub isolation: IsolationMetrics,
     pub tab_lru_steps: Vec<TabLruStepMetric>,
     pub tab_restore: TabRestoreMetrics,
@@ -127,6 +181,7 @@ pub struct SmokeMetrics {
 struct LoopbackServerHandle {
     base_url: String,
     stop_flag: Arc<AtomicBool>,
+    observed_paths: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Drop for LoopbackServerHandle {
@@ -139,8 +194,10 @@ impl Drop for LoopbackServerHandle {
 }
 
 struct SmokeEnv {
+    temp_dir: PathBuf,
     out_dir: PathBuf,
     origin_a: String,
+    origin_a_hits: Arc<Mutex<BTreeSet<String>>>,
     origin_b: String,
     vault_url: String,
     vault_email: String,
@@ -148,6 +205,14 @@ struct SmokeEnv {
     pb_cstr: CString,
     created_workspaces: Vec<Uuid>,
     screenshots: Vec<String>,
+}
+
+impl SmokeEnv {
+    fn has_origin_a_hit(&self, expected_path: &str) -> bool {
+        self.origin_a_hits
+            .lock()
+            .is_ok_and(|set| set.contains(expected_path))
+    }
 }
 
 const LOGIN_PAGE_CSS: &str = r"
@@ -260,6 +325,8 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
         .map_err(|e| format!("local_addr failed: {e}"))?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let flag_bg = Arc::clone(&stop_flag);
+    let observed_paths = Arc::new(Mutex::new(BTreeSet::new()));
+    let hits_bg = Arc::clone(&observed_paths);
 
     thread::spawn(move || {
         while !flag_bg.load(Ordering::SeqCst) {
@@ -269,6 +336,7 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
             if flag_bg.load(Ordering::SeqCst) {
                 break;
             }
+            let hits_conn = Arc::clone(&hits_bg);
             thread::spawn(move || {
                 let Ok(cloned) = stream.try_clone() else {
                     return;
@@ -279,6 +347,9 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
                     return;
                 }
                 let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                if let Ok(mut set) = hits_conn.lock() {
+                    set.insert(raw_target.to_owned());
+                }
                 let mut cookie_hdr = String::new();
                 loop {
                     let mut line = String::new();
@@ -311,6 +382,7 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
     Ok(LoopbackServerHandle {
         base_url: format!("http://{addr}"),
         stop_flag,
+        observed_paths,
     })
 }
 
@@ -343,6 +415,13 @@ fn build_mock_web_response(
         (String::new(), article_page_html(idx))
     } else if raw_target.starts_with("/single-login") {
         (String::new(), login_page_html("Single Account Console"))
+    } else if let Some(mode) = raw_target.strip_prefix("/launch-verify?mode=") {
+        let label = if mode.starts_with("app-bundle") {
+            "Starstream.app Launch Verified"
+        } else {
+            "Starstream Bare Binary Verified"
+        };
+        (String::new(), login_page_html(label))
     } else {
         (String::new(), login_page_html(server_title))
     }
@@ -463,6 +542,7 @@ fn spawn_smoke_vaultwarden_server(
     Ok(LoopbackServerHandle {
         base_url: format!("http://{addr}"),
         stop_flag,
+        observed_paths: Arc::new(Mutex::new(BTreeSet::new())),
     })
 }
 
@@ -655,6 +735,15 @@ fn capture_png(win_id: WindowId, env: &mut SmokeEnv, filename: &str) -> Result<(
             full_path.display()
         ));
     }
+    let bytes =
+        fs::read(&full_path).map_err(|e| format!("read screenshot {filename} failed: {e}"))?;
+    let (png_w, png_h) = parse_png_dimensions(&bytes)
+        .map_err(|e| format!("invalid PNG screenshot {filename}: {e}"))?;
+    if png_w < 800 || png_h < 560 {
+        return Err(format!(
+            "screenshot {filename} below minimum window size: {png_w}x{png_h}"
+        ));
+    }
     env.screenshots.push(filename.to_owned());
     Ok(())
 }
@@ -687,6 +776,8 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
         return Err("failed to initialize NSApplication (WindowServer required)".into());
     }
 
+    let (reinit_safety, reinit_ws_id) = phase_verify_reinit_safety()?;
+
     let temp_dir = TempSmokeDir::create()?;
     let state_path = custom_state_path.unwrap_or_else(|| temp_dir.path().join("smoke-state.json"));
 
@@ -704,18 +795,20 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
 
     install_runtime(ctrl, Some(pb_cstr.clone()), true);
     let mut env = SmokeEnv {
+        temp_dir: temp_dir.path().to_path_buf(),
         out_dir: out_dir.to_path_buf(),
         origin_a: web_a.base_url.clone(),
+        origin_a_hits: Arc::clone(&web_a.observed_paths),
         origin_b: web_b.base_url.clone(),
         vault_url: mock_vw.base_url.clone(),
         vault_email: vault_email.to_owned(),
         vault_pw: vault_pw.to_owned(),
         pb_cstr: pb_cstr.clone(),
-        created_workspaces: vec![work_ws_id],
+        created_workspaces: vec![reinit_ws_id, work_ws_id],
         screenshots: Vec::new(),
     };
 
-    let result = execute_smoke_phases(&mut env);
+    let result = execute_smoke_phases(&mut env, reinit_safety);
 
     let open_wins = with_controller(AppController::open_window_ids).unwrap_or_default();
     for wid in open_wins {
@@ -741,7 +834,10 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     result
 }
 
-fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
+fn execute_smoke_phases(
+    env: &mut SmokeEnv,
+    reinit_safety: ReinitSafetyMetrics,
+) -> Result<(), String> {
     let boot_fx = with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_fx);
     let win_work = WindowId(1);
@@ -758,8 +854,18 @@ fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
 
-    // SAFETY: Read final live WebView count on Work window.
+    // SAFETY: Read final live WebView count on Work window before closing in-process windows.
     let final_live = unsafe { ss_macos_window_live_webview_count(win_work.0) };
+
+    for wid in with_controller(AppController::open_window_ids).unwrap_or_default() {
+        // SAFETY: Close in-process smoke windows before launching packaged `.app` & bare binary.
+        unsafe {
+            ss_macos_window_close(wid.0);
+        }
+    }
+    pump_ms(80);
+
+    let app_launch = phase_verify_packaged_and_bare_launch(env)?;
 
     let metrics = SmokeMetrics {
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
@@ -771,6 +877,8 @@ fn execute_smoke_phases(env: &mut SmokeEnv) -> Result<(), String> {
         autofill_applied,
         origin_mismatch_blocked: origin_blocked,
         vault_unlocked_item_count: unlocked_count,
+        reinit_safety,
+        app_launch,
         isolation,
         tab_lru_steps: lru_steps,
         tab_restore,
@@ -1514,4 +1622,636 @@ fn verify_origin_provisional_and_lock(
         prov_url_safe,
         locked_ok,
     ))
+}
+
+fn phase_verify_reinit_safety() -> Result<(ReinitSafetyMetrics, Uuid), String> {
+    const REINIT_PROBE_WIN_ID: u64 = 9_001;
+    let probe_ws_id = Uuid::new_v4();
+    let ws_c = CString::new(probe_ws_id.to_string()).map_err(|e| e.to_string())?;
+    let tab_c = CString::new(Uuid::new_v4().to_string()).map_err(|e| e.to_string())?;
+    let url_c = CString::new("about:blank").map_err(|e| e.to_string())?;
+
+    // SAFETY: Main thread creation of probe window, live WKWebView (with KVO), and flush timer.
+    let (pre_open, pre_nsapp, pre_wv, pre_timer) = unsafe {
+        ss_macos_window_create(
+            REINIT_PROBE_WIN_ID,
+            ws_c.as_ptr(),
+            120.0,
+            80.0,
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        ss_macos_webview_spawn_or_restore(
+            REINIT_PROBE_WIN_ID,
+            ws_c.as_ptr(),
+            tab_c.as_ptr(),
+            url_c.as_ptr(),
+            0.0,
+            0.0,
+        );
+        ss_macos_webview_show_active(REINIT_PROBE_WIN_ID, tab_c.as_ptr());
+        ss_macos_schedule_state_flush(5_000);
+        pump_ms(60);
+        (
+            ss_macos_open_window_count(),
+            ss_macos_nsapp_browser_window_count(),
+            ss_macos_window_live_webview_count(REINIT_PROBE_WIN_ID),
+            ss_macos_has_active_state_flush_timer(),
+        )
+    };
+    if pre_open != 1 || pre_nsapp != 1 || pre_wv != 1 || !pre_timer {
+        return Err(format!(
+            "pre-reinit probe state unexpected: open={pre_open}, nsapp={pre_nsapp}, wv={pre_wv}, timer={pre_timer}"
+        ));
+    }
+
+    // SAFETY: Consecutive `ss_macos_app_init()` while `activationPolicy` is already `Regular`
+    // and live window/WebView/timer/KVO are active.
+    let reinit_ok = unsafe { ss_macos_app_init() };
+    pump_ms(40);
+    if !reinit_ok {
+        return Err(
+            "consecutive ss_macos_app_init() failed when activationPolicy was already Regular"
+                .into(),
+        );
+    }
+
+    // SAFETY: Main thread inspection of post-reinit AppKit window, timer, KVO, and launch counts.
+    let (post_open, post_nsapp, post_wv, timer_cleared, kvo_active, finish_count) = unsafe {
+        (
+            ss_macos_open_window_count(),
+            ss_macos_nsapp_browser_window_count(),
+            ss_macos_window_live_webview_count(REINIT_PROBE_WIN_ID),
+            !ss_macos_has_active_state_flush_timer(),
+            ss_macos_is_observing_appearance(),
+            ss_macos_finish_launching_count(),
+        )
+    };
+    if post_open != 0
+        || post_nsapp != 0
+        || post_wv != 0
+        || !timer_cleared
+        || !kvo_active
+        || finish_count != 1
+    {
+        return Err(format!(
+            "reinit leaked resources or double-launched: open={post_open}, nsapp={post_nsapp}, wv={post_wv}, timer_cleared={timer_cleared}, kvo={kvo_active}, finish_count={finish_count}"
+        ));
+    }
+
+    Ok((
+        ReinitSafetyMetrics {
+            consecutive_reinit_succeeded: reinit_ok,
+            finish_launching_count: finish_count,
+            pre_reinit_nsapp_windows: pre_nsapp,
+            post_reinit_nsapp_windows: post_nsapp,
+            timer_cleared_on_reinit: timer_cleared,
+            appearance_kvo_active_after_reinit: kvo_active,
+        },
+        probe_ws_id,
+    ))
+}
+
+struct OpenAppCleanupGuard {
+    canon_exe: CString,
+    known_pid: i32,
+}
+
+impl Drop for OpenAppCleanupGuard {
+    fn drop(&mut self) {
+        if self.known_pid > 0 {
+            // SAFETY: Main thread termination of launched test `.app` PID if still alive.
+            unsafe {
+                let _ = ss_macos_terminate_and_wait_pid(self.known_pid, 1_500);
+            }
+        }
+        let mut pid = 0_i32;
+        // SAFETY: Lookup by canonical executable path inside temporary smoke directory.
+        while unsafe {
+            ss_macos_find_running_app_by_executable(
+                self.canon_exe.as_ptr(),
+                &raw mut pid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } && pid > 0
+        {
+            // SAFETY: Terminate leftover test `.app` instance.
+            unsafe {
+                let _ = ss_macos_terminate_and_wait_pid(pid, 1_500);
+            }
+        }
+    }
+}
+
+struct BareChildCleanupGuard(Option<Child>);
+
+impl Drop for BareChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Ok(pid) = i32::try_from(child.id()) {
+                // SAFETY: Requests clean Cocoa quit before force-killing and reaping child.
+                unsafe {
+                    let _ = ss_macos_request_terminate_running_app(pid);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_checked_cmd(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program} {:?} failed ({}): {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn prepare_packaged_bundle_and_bare_binary(
+    temp_dir: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("resolve current_exe failed: {e}"))?;
+    let bare_dir = temp_dir.join("bare-launch");
+    fs::create_dir_all(&bare_dir).map_err(|e| format!("create bare_dir failed: {e}"))?;
+    let bare_bin = bare_dir.join("starstream-browser");
+    fs::copy(&current_exe, &bare_bin).map_err(|e| format!("copy bare_bin failed: {e}"))?;
+    fs::set_permissions(&bare_bin, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod bare_bin failed: {e}"))?;
+
+    let bare_str = bare_bin.to_str().ok_or("non-UTF-8 bare_bin path")?;
+    let _ = run_checked_cmd("/usr/bin/codesign", &["--force", "--sign", "-", bare_str])?;
+    let _ = run_checked_cmd("/usr/bin/codesign", &["--verify", bare_str])?;
+
+    let app_bundle = temp_dir.join("Starstream.app");
+    let macos_dir = app_bundle.join("Contents").join("MacOS");
+    fs::create_dir_all(&macos_dir).map_err(|e| format!("create Contents/MacOS failed: {e}"))?;
+    let app_exe = macos_dir.join("starstream-browser");
+    fs::copy(&bare_bin, &app_exe).map_err(|e| format!("copy app_exe failed: {e}"))?;
+    fs::set_permissions(&app_exe, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod app_exe failed: {e}"))?;
+
+    let plist_bytes = run_checked_cmd(bare_str, &["--print-info-plist"])?;
+    let plist_path = app_bundle.join("Contents").join("Info.plist");
+    fs::write(&plist_path, plist_bytes).map_err(|e| format!("write Info.plist failed: {e}"))?;
+    let plist_str = plist_path.to_str().ok_or("non-UTF-8 plist_path")?;
+    let _ = run_checked_cmd("/usr/bin/plutil", &["-lint", plist_str])?;
+
+    let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle path")?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--force", "--deep", "--sign", "-", bundle_str],
+    )?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", bundle_str],
+    )?;
+
+    Ok((app_bundle, app_exe, bare_bin))
+}
+
+fn write_launch_probe_state(state_path: &Path, target_url: &str) -> Result<Uuid, String> {
+    let mut state = PersistedBrowserState::default();
+    let ws_id = state.registry.workspaces()[0].id();
+    state
+        .registry
+        .rename_workspace(ws_id, "Work")
+        .map_err(|e| e.to_string())?;
+    if let Some(ws) = state.registry.workspace_mut(ws_id) {
+        let first_tab = ws.active_tab_id();
+        ws.tabs_mut()
+            .update_url(first_tab, target_url)
+            .map_err(|e| e.to_string())?;
+    }
+    save_state_atomic(state_path, &state).map_err(|e| format!("save probe state failed: {e}"))?;
+    Ok(ws_id)
+}
+
+fn read_validated_window_png(path: &Path) -> Option<(u32, u32)> {
+    let bytes = fs::read(path).ok()?;
+    let (w, h) = parse_png_dimensions(&bytes).ok()?;
+    (w >= 800 && h >= 560).then_some((w, h))
+}
+
+struct ReadyLaunchedWindow {
+    pid: i32,
+    policy: i64,
+    window_number: u32,
+    window_width: f64,
+    window_height: f64,
+    png_width: u32,
+    png_height: u32,
+}
+
+fn verify_open_a_app_bundle_launch(
+    app_bundle: &Path,
+    app_exe: &Path,
+    env: &mut SmokeEnv,
+) -> Result<LaunchTargetMetric, String> {
+    let hit_path = "/launch-verify?mode=app-bundle";
+    let target_url = format!("{}{hit_path}", env.origin_a);
+    let state_path = env.temp_dir.join("launch-app-bundle-state.json");
+    let ws_id = write_launch_probe_state(&state_path, &target_url)?;
+    env.created_workspaces.push(ws_id);
+
+    let png_name = "launch-app-bundle-1280x800.png";
+    let png_path = env.out_dir.join(png_name);
+    let _ = fs::remove_file(&png_path);
+
+    let canon_exe = fs::canonicalize(app_exe).map_err(|e| format!("canonicalize app_exe: {e}"))?;
+    let canon_cstr = CString::new(canon_exe.to_string_lossy().as_bytes())
+        .map_err(|e| format!("app_exe CString: {e}"))?;
+    let mut guard = OpenAppCleanupGuard {
+        canon_exe: canon_cstr.clone(),
+        known_pid: 0,
+    };
+
+    let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle")?;
+    let state_env = format!("STARSTREAM_STATE_PATH={}", state_path.display());
+    let png_env = format!("{SMOKE_CAPTURE_WINDOW_PNG_ENV}={}", png_path.display());
+    let _ = run_checked_cmd(
+        "/usr/bin/open",
+        &[
+            "-n", "-a", bundle_str, "--env", &state_env, "--env", &png_env,
+        ],
+    )?;
+
+    let ready = poll_open_app_ready(&canon_cstr, &mut guard.known_pid, hit_path, &png_path, env)?;
+
+    for _ in 0..12 {
+        pump_ms(50);
+    }
+    verify_pid_still_resident_with_window(ready.pid, "Starstream.app (open -a)")?;
+
+    // SAFETY: Cleanly terminates `Starstream.app` and waits for process exit.
+    let terminated_cleanly = unsafe { ss_macos_terminate_and_wait_pid(ready.pid, 2_500) };
+    if !terminated_cleanly {
+        return Err(format!(
+            "Starstream.app pid {} did not terminate cleanly",
+            ready.pid
+        ));
+    }
+    guard.known_pid = 0;
+    env.screenshots.push(png_name.to_owned());
+
+    Ok(LaunchTargetMetric {
+        mode: "app_bundle_open_a".into(),
+        pid: ready.pid,
+        activation_policy: ready.policy,
+        window_number: ready.window_number,
+        window_width: ready.window_width,
+        window_height: ready.window_height,
+        png_width: ready.png_width,
+        png_height: ready.png_height,
+        screenshot: png_name.into(),
+        stayed_resident_and_terminated_cleanly: terminated_cleanly,
+        webview_loaded_loopback_page: true,
+    })
+}
+
+fn poll_open_app_ready(
+    canon_cstr: &CString,
+    out_known_pid: &mut i32,
+    hit_path: &str,
+    png_path: &Path,
+    env: &SmokeEnv,
+) -> Result<ReadyLaunchedWindow, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_diag = String::from("not found in NSWorkspace.runningApplications");
+    while Instant::now() < deadline {
+        pump_ms(40);
+        let mut pid = 0_i32;
+        let mut policy = -1_i64;
+        let mut finished = false;
+        let mut terminated = false;
+        // SAFETY: Queries `NSWorkspace.sharedWorkspace.runningApplications` on main thread.
+        let found = unsafe {
+            ss_macos_find_running_app_by_executable(
+                canon_cstr.as_ptr(),
+                &raw mut pid,
+                &raw mut policy,
+                &raw mut finished,
+                &raw mut terminated,
+            )
+        };
+        if !found || pid <= 0 {
+            continue;
+        }
+        *out_known_pid = pid;
+        let mut win_num = 0_u32;
+        let mut win_w = 0.0_f64;
+        let mut win_h = 0.0_f64;
+        // SAFETY: Queries WindowServer `CGWindowListCopyWindowInfo` for `pid`.
+        let has_win = unsafe {
+            ss_macos_query_onscreen_window_for_pid(
+                pid,
+                &raw mut win_num,
+                &raw mut win_w,
+                &raw mut win_h,
+            )
+        };
+        let web_hit = env.has_origin_a_hit(hit_path);
+        let png_dims = read_validated_window_png(png_path);
+        last_diag = format!(
+            "pid={pid} policy={policy} finished={finished} term={terminated} win={has_win}({win_w}x{win_h}) hit={web_hit} png={png_dims:?}"
+        );
+        if !terminated
+            && finished
+            && policy == 0
+            && has_win
+            && win_w >= MIN_WINDOW_WIDTH
+            && win_h >= MIN_WINDOW_HEIGHT
+            && web_hit
+            && let Some((pw, ph)) = png_dims
+        {
+            return Ok(ReadyLaunchedWindow {
+                pid,
+                policy,
+                window_number: win_num,
+                window_width: win_w,
+                window_height: win_h,
+                png_width: pw,
+                png_height: ph,
+            });
+        }
+    }
+    Err(format!(
+        "Starstream.app via `open -a` did not reach resident window state: {last_diag}"
+    ))
+}
+
+fn verify_pid_still_resident_with_window(pid: i32, label: &str) -> Result<(), String> {
+    let mut policy = -1_i64;
+    let mut finished = false;
+    let mut terminated = true;
+    let mut win_num = 0_u32;
+    let mut win_w = 0.0_f64;
+    let mut win_h = 0.0_f64;
+    // SAFETY: Main thread residency & WindowServer re-check after hold interval.
+    let (alive, app_ok, has_win) = unsafe {
+        (
+            ss_macos_pid_is_alive(pid),
+            ss_macos_query_running_app_by_pid(
+                pid,
+                &raw mut policy,
+                &raw mut finished,
+                &raw mut terminated,
+            ),
+            ss_macos_query_onscreen_window_for_pid(
+                pid,
+                &raw mut win_num,
+                &raw mut win_w,
+                &raw mut win_h,
+            ),
+        )
+    };
+    if !alive || !app_ok || terminated || !finished || policy != 0 || !has_win {
+        return Err(format!(
+            "{label} exited or lost window during residency check: alive={alive}, app_ok={app_ok}, terminated={terminated}, policy={policy}, has_win={has_win}"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bare_binary_direct_launch(
+    bare_bin: &Path,
+    env: &mut SmokeEnv,
+) -> Result<LaunchTargetMetric, String> {
+    let hit_path = "/launch-verify?mode=bare-binary";
+    let target_url = format!("{}{hit_path}", env.origin_a);
+    let state_path = env.temp_dir.join("launch-bare-binary-state.json");
+    let ws_id = write_launch_probe_state(&state_path, &target_url)?;
+    env.created_workspaces.push(ws_id);
+
+    let png_name = "launch-bare-binary-1280x800.png";
+    let png_path = env.out_dir.join(png_name);
+    let _ = fs::remove_file(&png_path);
+
+    let child = Command::new(bare_bin)
+        .env("STARSTREAM_STATE_PATH", &state_path)
+        .env(SMOKE_CAPTURE_WINDOW_PNG_ENV, &png_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn bare binary failed: {e}"))?;
+    let pid = i32::try_from(child.id()).map_err(|e| format!("invalid child pid: {e}"))?;
+    let mut guard = BareChildCleanupGuard(Some(child));
+
+    let ready = poll_bare_child_ready(guard.0.as_mut(), pid, hit_path, &png_path, env)?;
+
+    for _ in 0..12 {
+        pump_ms(50);
+    }
+    if let Some(ch) = guard.0.as_mut()
+        && let Some(status) = ch.try_wait().map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "bare binary exited prematurely during residency hold: {status}"
+        ));
+    }
+    verify_pid_still_resident_with_window(pid, "bare starstream-browser")?;
+
+    let terminated_cleanly = terminate_and_reap_bare_child(guard.0.take(), pid)?;
+    env.screenshots.push(png_name.to_owned());
+
+    Ok(LaunchTargetMetric {
+        mode: "bare_binary_direct".into(),
+        pid: ready.pid,
+        activation_policy: ready.policy,
+        window_number: ready.window_number,
+        window_width: ready.window_width,
+        window_height: ready.window_height,
+        png_width: ready.png_width,
+        png_height: ready.png_height,
+        screenshot: png_name.into(),
+        stayed_resident_and_terminated_cleanly: terminated_cleanly,
+        webview_loaded_loopback_page: true,
+    })
+}
+
+fn poll_bare_child_ready(
+    mut child_opt: Option<&mut Child>,
+    pid: i32,
+    hit_path: &str,
+    png_path: &Path,
+    env: &SmokeEnv,
+) -> Result<ReadyLaunchedWindow, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_diag = String::from("waiting for NSRunningApplication");
+    while Instant::now() < deadline {
+        pump_ms(40);
+        if let Some(ch) = child_opt.as_deref_mut()
+            && let Some(status) = ch.try_wait().map_err(|e| e.to_string())?
+        {
+            let mut err_text = String::new();
+            if let Some(mut stderr) = ch.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_text);
+            }
+            return Err(format!(
+                "bare binary exited prematurely ({status}): {}",
+                err_text.trim()
+            ));
+        }
+        let mut policy = -1_i64;
+        let mut finished = false;
+        let mut terminated = false;
+        let mut win_num = 0_u32;
+        let mut win_w = 0.0_f64;
+        let mut win_h = 0.0_f64;
+        // SAFETY: Queries `NSRunningApplication` and `CGWindowListCopyWindowInfo` for `pid`.
+        let (app_ok, has_win) = unsafe {
+            (
+                ss_macos_query_running_app_by_pid(
+                    pid,
+                    &raw mut policy,
+                    &raw mut finished,
+                    &raw mut terminated,
+                ),
+                ss_macos_query_onscreen_window_for_pid(
+                    pid,
+                    &raw mut win_num,
+                    &raw mut win_w,
+                    &raw mut win_h,
+                ),
+            )
+        };
+        let web_hit = env.has_origin_a_hit(hit_path);
+        let png_dims = read_validated_window_png(png_path);
+        last_diag = format!(
+            "pid={pid} app_ok={app_ok} policy={policy} finished={finished} win={has_win}({win_w}x{win_h}) hit={web_hit} png={png_dims:?}"
+        );
+        if app_ok
+            && !terminated
+            && finished
+            && policy == 0
+            && has_win
+            && win_w >= MIN_WINDOW_WIDTH
+            && win_h >= MIN_WINDOW_HEIGHT
+            && web_hit
+            && let Some((pw, ph)) = png_dims
+        {
+            return Ok(ReadyLaunchedWindow {
+                pid,
+                policy,
+                window_number: win_num,
+                window_width: win_w,
+                window_height: win_h,
+                png_width: pw,
+                png_height: ph,
+            });
+        }
+    }
+    Err(format!(
+        "bare binary did not reach resident window state: {last_diag}"
+    ))
+}
+
+fn terminate_and_reap_bare_child(child_opt: Option<Child>, pid: i32) -> Result<bool, String> {
+    let Some(mut child) = child_opt else {
+        return Ok(false);
+    };
+    // SAFETY: Requests clean Cocoa quit via `NSRunningApplication.terminate`.
+    unsafe {
+        let _ = ss_macos_request_terminate_running_app(pid);
+    }
+    let deadline = Instant::now() + Duration::from_millis(2_500);
+    let mut reaped = false;
+    while Instant::now() < deadline {
+        pump_ms(25);
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            reaped = true;
+            break;
+        }
+    }
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // SAFETY: Verifies reaped child PID is no longer present in OS process table.
+    let gone = unsafe { !ss_macos_pid_is_alive(pid) };
+    if !gone {
+        return Err(format!("bare binary pid {pid} still alive after reap"));
+    }
+    Ok(true)
+}
+
+fn verify_headless_rejection_guard(
+    temp_dir: &Path,
+    app_exe: &Path,
+    bare_bin: &Path,
+) -> Result<HeadlessGuardMetrics, String> {
+    let bundled_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active"))"#;
+    let bare_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.mapdb"))"#;
+
+    let bundled_state = temp_dir.join("headless-bundled-state.json");
+    let bundled_out = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", bundled_policy])
+        .arg(app_exe)
+        .arg("--state")
+        .arg(&bundled_state)
+        .output()
+        .map_err(|e| format!("headless bundled check failed to spawn: {e}"))?;
+    let bundled_stderr = String::from_utf8_lossy(&bundled_out.stderr);
+    let bundled_code = bundled_out.status.code();
+    let bundled_ok = bundled_code == Some(1) && bundled_stderr.contains("WindowServer unavailable");
+    if !bundled_ok {
+        return Err(format!(
+            "headless bundled check unexpected result (status={}): {}",
+            bundled_out.status,
+            bundled_stderr.trim()
+        ));
+    }
+
+    let bare_state = temp_dir.join("headless-bare-state.json");
+    let bare_out = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", bare_policy])
+        .arg(bare_bin)
+        .arg("--state")
+        .arg(&bare_state)
+        .output()
+        .map_err(|e| format!("headless bare check failed to spawn: {e}"))?;
+    let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
+    let bare_code = bare_out.status.code();
+    let bare_ok = bare_code == Some(1) && bare_stderr.contains("WindowServer unavailable");
+    if !bare_ok {
+        return Err(format!(
+            "headless bare check unexpected result (status={}): {}",
+            bare_out.status,
+            bare_stderr.trim()
+        ));
+    }
+
+    Ok(HeadlessGuardMetrics {
+        bundled_rejected_without_windowserver: bundled_ok,
+        bare_rejected_without_windowserver: bare_ok,
+        bundled_exit_code: bundled_code,
+        bare_exit_code: bare_code,
+    })
+}
+
+fn phase_verify_packaged_and_bare_launch(
+    env: &mut SmokeEnv,
+) -> Result<AppLaunchVerificationMetrics, String> {
+    let temp_dir = env.temp_dir.clone();
+    let (app_bundle, app_exe, bare_bin) = prepare_packaged_bundle_and_bare_binary(&temp_dir)?;
+    let app_bundle_open_a = verify_open_a_app_bundle_launch(&app_bundle, &app_exe, env)?;
+    let bare_binary_direct = verify_bare_binary_direct_launch(&bare_bin, env)?;
+    let headless_guard = verify_headless_rejection_guard(&temp_dir, &app_exe, &bare_bin)?;
+
+    Ok(AppLaunchVerificationMetrics {
+        app_bundle_open_a,
+        bare_binary_direct,
+        headless_guard,
+    })
 }

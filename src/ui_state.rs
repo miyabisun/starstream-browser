@@ -548,6 +548,35 @@ fn escape_plist_xml(raw: &str) -> String {
     out
 }
 
+/// Parses and validates PNG pixel dimensions (`width`, `height`) from complete RFC 2083 PNG bytes.
+///
+/// Rejects truncated files lacking the trailing `IEND` chunk as well as zero-sized headers.
+pub fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    const PNG_IEND_CHUNK: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+    const MIN_PNG_LEN: usize = 8 + 25 + 12;
+
+    if bytes.len() < MIN_PNG_LEN {
+        return Err(format!("PNG truncated ({} bytes)", bytes.len()));
+    }
+    if bytes[..8] != PNG_SIGNATURE {
+        return Err("missing PNG magic signature".into());
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err("missing valid 13-byte IHDR chunk".into());
+    }
+    if bytes[bytes.len() - PNG_IEND_CHUNK.len()..] != PNG_IEND_CHUNK {
+        return Err("missing trailing PNG IEND chunk".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err(format!("invalid zero PNG dimension ({width}x{height})"));
+    }
+    Ok((width, height))
+}
+
 pub fn macos_info_plist_xml(version: &str) -> String {
     let clean_ver = escape_plist_xml(version.trim());
     format!(
@@ -919,6 +948,61 @@ mod tests {
                 && plist.contains("<string>14.0</string>")
                 && plist.contains("<string>0.1.0</string>"),
             "generated Info.plist must target macOS 14.0+ and match package version: {plist}"
+        );
+    }
+
+    fn build_minimal_png(width: u32, height: u32, include_iend: bool) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        buf.extend_from_slice(&13_u32.to_be_bytes());
+        buf.extend_from_slice(b"IHDR");
+        buf.extend_from_slice(&width.to_be_bytes());
+        buf.extend_from_slice(&height.to_be_bytes());
+        buf.extend_from_slice(&[8, 6, 0, 0, 0]);
+        buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]); // synthetic CRC
+        if include_iend {
+            buf.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
+        }
+        buf
+    }
+
+    #[test]
+    fn validates_complete_png_dimensions_and_rejects_corrupt_or_truncated_images() {
+        let valid_retina = build_minimal_png(2560, 1600, true);
+        assert_eq!(
+            parse_png_dimensions(&valid_retina).unwrap(),
+            (2560, 1600),
+            "valid complete PNG returns exact (width, height)"
+        );
+
+        assert!(
+            parse_png_dimensions(&[]).is_err(),
+            "empty byte slice must be rejected"
+        );
+
+        let mut bad_sig = build_minimal_png(1280, 800, true);
+        bad_sig[0] = b'J';
+        assert!(
+            parse_png_dimensions(&bad_sig).is_err(),
+            "non-PNG magic signature must be rejected"
+        );
+
+        let zero_w = build_minimal_png(0, 800, true);
+        assert!(
+            parse_png_dimensions(&zero_w).is_err(),
+            "zero-width PNG header must be rejected"
+        );
+
+        let zero_h = build_minimal_png(1280, 0, true);
+        assert!(
+            parse_png_dimensions(&zero_h).is_err(),
+            "zero-height PNG header must be rejected"
+        );
+
+        let truncated = build_minimal_png(1280, 800, false);
+        assert!(
+            parse_png_dimensions(&truncated).is_err(),
+            "truncated PNG missing trailing IEND chunk must be rejected"
         );
     }
 }

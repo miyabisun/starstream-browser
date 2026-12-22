@@ -26,6 +26,7 @@ use crate::{
 };
 
 const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
+pub(crate) const SMOKE_CAPTURE_WINDOW_PNG_ENV: &str = "STARSTREAM_SMOKE_WINDOW_PNG";
 
 // SAFETY: These C symbols are compiled into `libstarstream_macos_bridge.a` from `src/macos/bridge.m`
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
@@ -40,6 +41,10 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_dispatch_vault_unlock_ready(job_id: u64);
     pub(crate) fn ss_macos_check_terminate_if_no_windows();
     pub(crate) fn ss_macos_open_window_count() -> u32;
+    pub(crate) fn ss_macos_finish_launching_count() -> u32;
+    pub(crate) fn ss_macos_has_active_state_flush_timer() -> bool;
+    pub(crate) fn ss_macos_is_observing_appearance() -> bool;
+    pub(crate) fn ss_macos_nsapp_browser_window_count() -> u32;
 
     pub(crate) fn ss_macos_window_create(
         win_id: u64,
@@ -115,6 +120,32 @@ unsafe extern "C" {
         js_expr: *const c_char,
     ) -> *mut c_char;
     pub(crate) fn ss_macos_capture_window_png(win_id: u64, output_png_path: *const c_char) -> bool;
+    pub(crate) fn ss_macos_schedule_smoke_window_capture(
+        win_id: u64,
+        output_png_path: *const c_char,
+    );
+    pub(crate) fn ss_macos_find_running_app_by_executable(
+        canonical_exe_path: *const c_char,
+        out_pid: *mut i32,
+        out_activation_policy: *mut i64,
+        out_finished_launching: *mut bool,
+        out_terminated: *mut bool,
+    ) -> bool;
+    pub(crate) fn ss_macos_query_running_app_by_pid(
+        pid: i32,
+        out_activation_policy: *mut i64,
+        out_finished_launching: *mut bool,
+        out_terminated: *mut bool,
+    ) -> bool;
+    pub(crate) fn ss_macos_query_onscreen_window_for_pid(
+        pid: i32,
+        out_window_number: *mut u32,
+        out_width: *mut f64,
+        out_height: *mut f64,
+    ) -> bool;
+    pub(crate) fn ss_macos_pid_is_alive(pid: i32) -> bool;
+    pub(crate) fn ss_macos_request_terminate_running_app(pid: i32) -> bool;
+    pub(crate) fn ss_macos_terminate_and_wait_pid(pid: i32, timeout_ms: u32) -> bool;
 }
 
 struct CompletedVaultUnlockJob {
@@ -253,6 +284,18 @@ pub fn run_native_app(state_path: PathBuf) -> Result<(), String> {
     let boot_effects =
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
+
+    if let Some(capture_cstr) = std::env::var_os(SMOKE_CAPTURE_WINDOW_PNG_ENV)
+        .filter(|p| !p.is_empty())
+        .and_then(|p| CString::new(p.to_string_lossy().as_bytes()).ok())
+        && let Some(first_win) =
+            with_controller(AppController::open_window_ids).and_then(|ids| ids.into_iter().next())
+    {
+        // SAFETY: Schedules non-terminating one-shot window PNG capture on the main RunLoop.
+        unsafe {
+            ss_macos_schedule_smoke_window_capture(first_win.0, capture_cstr.as_ptr());
+        }
+    }
 
     // SAFETY: Runs the main thread Cocoa event loop. `[NSApp terminate:]` invokes
     // `applicationWillTerminate:` -> `ss_rust_on_app_will_terminate()` (`shutdown_runtime_now()`).
