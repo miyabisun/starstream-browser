@@ -34,6 +34,14 @@ const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
 // `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
+    fn ss_macos_capture_popup_png(win_id: u64, output_png_path: *const c_char) -> bool;
+    fn ss_macos_popup_origin_change_count(win_id: u64) -> u64;
+    fn ss_macos_popup_is_provisional(win_id: u64) -> bool;
+    fn ss_macos_stop_popup_loading(win_id: u64);
+    fn ss_macos_popup_count(win_id: u64) -> usize;
+    fn ss_macos_popup_shows_origin(win_id: u64, origin: *const c_char) -> bool;
+    fn ss_macos_pending_opener(win_id: u64) -> *const c_char;
+    fn ss_macos_attach_pending_tab(win_id: u64, tab_id: *const c_char);
     fn ss_macos_dispatch_update();
     fn ss_macos_quit_for_update();
     fn ss_macos_set_background_smoke_mode(enabled: bool);
@@ -918,6 +926,85 @@ pub extern "C" fn ss_rust_on_candidate_selected(win_id: u64, cipher_id: *const c
     let effects = with_controller_mut(|ctrl| ctrl.select_autofill_candidate(WindowId(win_id), cid))
         .unwrap_or_default();
     execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_navigation_allowed(
+    url: *const c_char,
+    main: bool,
+    new_window: bool,
+) -> bool {
+    cstr_to_str(url)
+        .is_some_and(|raw| crate::url_input::is_navigation_url_allowed(raw, main, new_window))
+}
+
+#[repr(C)]
+pub struct PopupSize {
+    width: f64,
+    height: f64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_popup_size(width: f64, height: f64) -> PopupSize {
+    let (width, height) = crate::ui_state::clamp_popup_window_size(Some(width), Some(height));
+    PopupSize { width, height }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_opened(win_id: u64, opener_tab_id: *const c_char) {
+    if let Some(id) = parse_uuid_cstr(opener_tab_id) {
+        with_controller_mut(|ctrl| ctrl.retain_popup_opener(WindowId(win_id), TabId(id)));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_closed(win_id: u64, opener_tab_id: *const c_char) {
+    if let Some(id) = parse_uuid_cstr(opener_tab_id) {
+        let effects =
+            with_controller_mut(|ctrl| ctrl.release_popup_opener(WindowId(win_id), TabId(id)))
+                .unwrap_or_default();
+        execute_effects(effects);
+    }
+}
+
+/// # Safety
+/// The caller holds a pending native view and supplies a writable, non-overlapping buffer of `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_on_adopt_popup_tab(
+    win_id: u64,
+    initial_url: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> bool {
+    if out.is_null() || cap < 37 {
+        return false;
+    }
+    // SAFETY: The native owner holds the opener string throughout this synchronous callback.
+    let opener = parse_uuid_cstr(unsafe { ss_macos_pending_opener(win_id) }).map(TabId);
+    let url = cstr_to_str(initial_url).filter(|s| !s.is_empty());
+    let Some((id, mut effects)) = with_controller_mut(|ctrl| match opener {
+        Some(id) => ctrl.adopt_popup_from(WindowId(win_id), Some(id), url),
+        None => ctrl.open_adopted_popup_tab(WindowId(win_id), url),
+    })
+    .flatten() else {
+        return false;
+    };
+    // Evict before registering the child, then show it only after native attachment.
+    if matches!(
+        effects.first(),
+        Some(PlatformEffect::DestroyWebViews { .. })
+    ) {
+        execute_single_effect(effects.remove(0));
+    }
+    let mut buf = [0u8; 37];
+    id.0.hyphenated().encode_lower(&mut buf);
+    // SAFETY: The UUID and terminator fit. The controller borrow has ended before calling AppKit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.as_ptr().cast(), out, buf.len());
+        ss_macos_attach_pending_tab(win_id, out);
+    }
+    execute_effects(effects);
+    true
 }
 
 #[unsafe(no_mangle)]

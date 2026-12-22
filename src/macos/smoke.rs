@@ -198,6 +198,7 @@ pub struct SmokeMetrics {
     frontmost_app_pid: i32,
     final_frontmost_app_pid: i32,
     frontmost_changes: u32,
+    oauth: OAuthMetrics,
     forbidden_update_requests: usize,
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -244,6 +245,7 @@ struct SmokeEnv {
     origin_a: String,
     origin_a_hits: Arc<Mutex<BTreeSet<String>>>,
     origin_b: String,
+    origin_b_hits: Arc<Mutex<BTreeSet<String>>>,
     vault_url: String,
     vault_email: String,
     vault_pw: String,
@@ -384,6 +386,40 @@ fn article_page_html(index: usize) -> String {
     )
 }
 
+const OAUTH_OPENER: &str = r#"
+<!doctype html><title>OAuth opener</title>
+<a id="blank-link" href="/oauth/tab" target="_blank">Open tab</a>
+<form id="post" method="POST" action="/oauth/post" target="oauth_post">
+<input name="code" value="ok"></form>
+<script>
+window.readyPath = '';
+window.done = '';
+window.addEventListener('message', event => {
+    if (event.origin !== location.origin || event.source !== window.child) return;
+    if (event.data.type === 'ready') window.readyPath = event.data.path;
+    if (event.data.type === 'oauth_done') window.done = event.data.token;
+});
+</script>"#;
+
+const OAUTH_CHILD: &str = r#"
+<!doctype html><title>OAuth confirmation</title>
+<style>
+:root { color-scheme: light dark; font: 15px system-ui; }
+body { margin: 32px; }
+h1 { font-size: 20px; }
+</style>
+<h1>OAuth confirmation</h1><p>Waiting for authorization.</p>
+<script>
+if (window.opener !== null) {
+    window.addEventListener('message', event => {
+        if (event.source !== window.opener || event.data !== 'finish') return;
+        window.opener.postMessage({ type: "oauth_done", token: "ok" }, "*");
+        window.close();
+    });
+    window.opener.postMessage({ type: "ready", path: location.pathname }, "*");
+}
+</script>"#;
+
 fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHandle, String> {
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock web failed: {e}"))?;
@@ -417,6 +453,7 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
                 if let Ok(mut set) = hits_conn.lock() {
                     set.insert(raw_target.to_owned());
                 }
+                let mut content_length = None;
                 let mut cookie_hdr = String::new();
                 loop {
                     let mut line = String::new();
@@ -427,7 +464,35 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
                         && k.eq_ignore_ascii_case("cookie")
                     {
                         v.trim().clone_into(&mut cookie_hdr);
+                    } else if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().ok();
                     }
+                }
+
+                if raw_target.starts_with("/oauth/") {
+                    let mut body = [0; 7];
+                    let valid_post = req_line.starts_with("POST ")
+                        && content_length == Some(body.len())
+                        && reader.read_exact(&mut body).is_ok()
+                        && &body == b"code=ok";
+                    let (status, headers, page) = match raw_target {
+                        "/oauth/start" => ("302 Found", "Location: /oauth/consent\r\n", ""),
+                        "/oauth/consent" => ("302 Found", "Location: /oauth/callback\r\n", ""),
+                        "/oauth/post" if !valid_post => ("400 Bad Request", "", ""),
+                        "/oauth/callback" | "/oauth/post" | "/oauth/tab" => {
+                            ("200 OK", "", OAUTH_CHILD)
+                        }
+                        "/oauth/opener" => ("200 OK", "", OAUTH_OPENER),
+                        _ => ("404 Not Found", "", ""),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                    return;
                 }
 
                 if raw_target.starts_with("/stall-provisional") {
@@ -825,13 +890,32 @@ fn active_tab_of(win_id: WindowId) -> Result<TabId, String> {
 }
 
 fn capture_png(win_id: WindowId, env: &mut SmokeEnv, filename: &str) -> Result<(), String> {
+    capture_content_png(win_id, env, filename, None)
+}
+
+fn popup_png_matches(actual: (u32, u32), (width, height): (u32, u32)) -> bool {
+    actual == (width, height) || actual == (width * 2, height * 2)
+}
+
+fn capture_content_png(
+    win_id: WindowId,
+    env: &mut SmokeEnv,
+    filename: &str,
+    popup_size: Option<(u32, u32)>,
+) -> Result<(), String> {
     sync_window_ui_now(win_id);
     pump_ms(80);
     let full_path = env.out_dir.join(filename);
     let c_path = CString::new(full_path.to_string_lossy().as_bytes())
         .map_err(|e| format!("invalid screenshot path: {e}"))?;
     // SAFETY: Main thread composite AppKit + WKWebView screenshot capture.
-    let ok = unsafe { ss_macos_capture_window_png(win_id.0, c_path.as_ptr()) };
+    let ok = unsafe {
+        if popup_size.is_some() {
+            super::ss_macos_capture_popup_png(win_id.0, c_path.as_ptr())
+        } else {
+            ss_macos_capture_window_png(win_id.0, c_path.as_ptr())
+        }
+    };
     if !ok || !full_path.is_file() {
         return Err(format!(
             "failed to capture screenshot {}",
@@ -842,7 +926,13 @@ fn capture_png(win_id: WindowId, env: &mut SmokeEnv, filename: &str) -> Result<(
         fs::read(&full_path).map_err(|e| format!("read screenshot {filename} failed: {e}"))?;
     let (png_w, png_h) = parse_png_dimensions(&bytes)
         .map_err(|e| format!("invalid PNG screenshot {filename}: {e}"))?;
-    if png_w < 800 || png_h < 560 {
+    if let Some(size) = popup_size {
+        if !popup_png_matches((png_w, png_h), size) {
+            return Err(format!(
+                "wrong popup size for {filename}: {png_w}x{png_h}, expected {size:?} at 1x or 2x"
+            ));
+        }
+    } else if png_w < 800 || png_h < 560 {
         return Err(format!(
             "screenshot {filename} below minimum window size: {png_w}x{png_h}"
         ));
@@ -910,6 +1000,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
         origin_a: web_a.base_url.clone(),
         origin_a_hits: Arc::clone(&web_a.observed_paths),
         origin_b: web_b.base_url.clone(),
+        origin_b_hits: Arc::clone(&web_b.observed_paths),
         vault_url: mock_vw.base_url.clone(),
         vault_email: vault_email.to_owned(),
         vault_pw: vault_pw.to_owned(),
@@ -966,6 +1057,301 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct OAuthMetrics {
+    redirect_popup_count: usize,
+    post_popup_count: usize,
+    unsized_tab_delta: usize,
+    blocked_scheme_contexts: usize,
+}
+
+fn context_counts(win: WindowId) -> Result<(usize, usize), String> {
+    let tabs = with_controller(|ctrl| {
+        let registry = &ctrl.persisted().registry;
+        Some(
+            registry
+                .workspace(registry.workspace_for_window(win)?)?
+                .tabs()
+                .tabs()
+                .len(),
+        )
+    })
+    .flatten()
+    .ok_or("OAuth workspace missing")?;
+    // SAFETY: This smoke phase runs synchronously on the AppKit main thread.
+    Ok((tabs, unsafe { super::ss_macos_popup_count(win.0) }))
+}
+
+fn wait_for_opener(win: WindowId, opener: TabId, expr: &str, expected: &str) -> Result<(), String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        pump_ms(30);
+        if eval_js(win, opener, expr) == expected {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "OAuth timeout waiting for {expr} = {expected}, contexts {:?}",
+        context_counts(win)?
+    ))
+}
+
+fn capture_oauth_themes(win: WindowId, env: &mut SmokeEnv, minimum: bool) -> Result<(), String> {
+    let (size, dark, light) = if minimum {
+        (
+            (420, 520),
+            "sumi-oauth-popup-min-420x520.png",
+            "yuki-oauth-popup-min-420x520.png",
+        )
+    } else {
+        (
+            (500, 640),
+            "sumi-oauth-popup-default.png",
+            "yuki-oauth-popup-live-theme-switch.png",
+        )
+    };
+    for (mode, name) in [(ThemeMode::Sumi, dark), (ThemeMode::Yuki, light)] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(mode)).unwrap_or_default());
+        capture_content_png(win, env, name, Some(size))?;
+    }
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    Ok(())
+}
+
+fn verify_popup_stall(
+    win: WindowId,
+    opener: TabId,
+    env: &SmokeEnv,
+    origin: &CString,
+) -> Result<(), String> {
+    // SAFETY: All probes run on the main thread with the same live popup.
+    let before = unsafe { super::ss_macos_popup_origin_change_count(win.0) };
+    let check = || {
+        // SAFETY: The origin buffer remains valid for both synchronous probes.
+        let unchanged = unsafe {
+            super::ss_macos_popup_shows_origin(win.0, origin.as_ptr())
+                && super::ss_macos_popup_origin_change_count(win.0) == before
+        };
+        if !unchanged {
+            return Err("popup displayed an uncommitted origin");
+        }
+        // SAFETY: Read-only main-thread navigation state.
+        Ok(unsafe { super::ss_macos_popup_is_provisional(win.0) })
+    };
+    let script = format!(
+        "window.child.location.href = '{}/stall-provisional'; 'started'",
+        env.origin_b
+    );
+    if eval_js(win, opener, &script) != "started" {
+        return Err("failed to navigate popup".into());
+    }
+    let start = Instant::now();
+    while !check()?
+        || !env
+            .origin_b_hits
+            .lock()
+            .is_ok_and(|hits| hits.contains("/stall-provisional"))
+    {
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err("missing cross-origin provisional request".into());
+        }
+        pump_ms(10);
+    }
+    for _ in 0..15 {
+        pump_ms(10);
+        if !check()? {
+            return Err("popup navigation ended before cancellation".into());
+        }
+    }
+    // SAFETY: Stop only the popup on the AppKit thread.
+    unsafe { super::ss_macos_stop_popup_loading(win.0) };
+    while check()? {
+        if start.elapsed() > Duration::from_secs(6) {
+            return Err("popup navigation did not cancel".into());
+        }
+        pump_ms(10);
+    }
+    wait_for_opener(
+        win,
+        opener,
+        "window.child.location.pathname",
+        "/oauth/callback",
+    )?;
+    check()?;
+    Ok(())
+}
+
+fn verify_blank_link(win: WindowId, opener: TabId, baseline: (usize, usize)) -> Result<(), String> {
+    // A target=_blank link can have implicit noopener, so inspect the new tab directly.
+    eval_js(win, opener, "document.getElementById('blank-link').click()");
+    let start = Instant::now();
+    while context_counts(win)? == baseline && start.elapsed() < Duration::from_secs(4) {
+        pump_ms(20);
+    }
+    let child = active_tab_of(win)?;
+    let expected = (baseline.0 + 1, 0);
+    if child == opener || context_counts(win)? != expected {
+        return Err("blank link did not open exactly one tab".into());
+    }
+    wait_for_opener(win, child, "location.pathname", "/oauth/tab")?;
+    if context_counts(win)? != expected {
+        return Err("blank link opened duplicate contexts".into());
+    }
+    eval_js(win, child, "window.close()");
+    let start = Instant::now();
+    while context_counts(win)? != baseline && start.elapsed() < Duration::from_secs(4) {
+        pump_ms(20);
+    }
+    if context_counts(win)? != baseline || active_tab_of(win)? != opener {
+        return Err("blank link tab did not close cleanly".into());
+    }
+    Ok(())
+}
+
+fn open_additional_oauth_tabs(win: WindowId, opener: TabId) -> Result<[TabId; 2], String> {
+    let open = || {
+        execute_effects(with_controller_mut(|c| c.open_new_tab(win, None)).unwrap_or_default());
+        active_tab_of(win)
+    };
+    let tabs = [open()?, open()?];
+    if tabs.contains(&opener)
+        || tabs[0] == tabs[1]
+        || eval_js(
+            win,
+            opener,
+            "String(!!window.child && !window.child.closed)",
+        ) != "true"
+    {
+        return Err("OAuth opener lost its live popup after opening two tabs".into());
+    }
+    Ok(tabs)
+}
+
+fn verify_blocked_oauth_schemes(
+    win: WindowId,
+    opener: TabId,
+    baseline: (usize, usize),
+) -> Result<(), String> {
+    for script in [
+        r#"window.open("javascript:alert(1)","bad","width=480,height=600");"#,
+        r#"window.open("file:///etc/passwd");"#,
+    ] {
+        let probe = format!(
+            "try {{ {script} }} catch (e) {{ if (e.name !== 'SecurityError') throw e; }} 'attempted'"
+        );
+        if eval_js(win, opener, &probe) != "attempted" {
+            return Err("failed to execute blocked scheme probe".into());
+        }
+        pump_ms(200);
+        if context_counts(win)? != baseline || active_tab_of(win)? != opener {
+            return Err("blocked scheme opened a context".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_oauth(win: WindowId, env: &mut SmokeEnv) -> Result<OAuthMetrics, String> {
+    let url = format!("{}/oauth/opener", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.submit_address_bar(win, &url)).unwrap_or_default());
+    wait_until_loaded(win, 4000);
+    let opener = active_tab_of(win)?;
+    wait_for_opener(win, opener, "location.pathname", "/oauth/opener")?;
+    let baseline = context_counts(win)?;
+    if baseline.1 != 0 {
+        return Err("unexpected popup before OAuth".into());
+    }
+    let origin = CString::new(env.origin_a.as_str()).map_err(|e| e.to_string())?;
+    let mut counts = Vec::new();
+    for (path, script, extra_tabs) in [
+        (
+            "/oauth/callback",
+            r#"window.child = window.open("/oauth/start","google_oauth","width=500,height=640");"#,
+            0,
+        ),
+        (
+            "/oauth/post",
+            r#"window.child = window.open("","oauth_post","width=300,height=400"); document.getElementById("post").submit();"#,
+            0,
+        ),
+        (
+            "/oauth/tab",
+            r#"window.child = window.open("/oauth/tab");"#,
+            1,
+        ),
+    ] {
+        let open =
+            format!("window.done = ''; window.readyPath = ''; {script} String(!!window.child)");
+        if eval_js(win, opener, &open) != "true" {
+            return Err(format!("window.open failed for {path}"));
+        }
+        wait_for_opener(win, opener, "window.readyPath", path)?;
+        let during = context_counts(win)?;
+        if during != (baseline.0 + extra_tabs, 1 - extra_tabs)
+            || (active_tab_of(win)? == opener) != (extra_tabs == 0)
+        {
+            return Err(format!(
+                "unexpected contexts for {path}: {during:?}, baseline {baseline:?}"
+            ));
+        }
+        // SAFETY: The origin string lives across this synchronous main-thread label check.
+        if extra_tabs == 0 && !unsafe { super::ss_macos_popup_shows_origin(win.0, origin.as_ptr()) }
+        {
+            return Err(format!("wrong popup origin label for {path}"));
+        }
+        let extra = match path {
+            "/oauth/callback" => {
+                capture_oauth_themes(win, env, false)?;
+                verify_popup_stall(win, opener, env, &origin)?;
+                Some(open_additional_oauth_tabs(win, opener)?)
+            }
+            "/oauth/post" => {
+                capture_oauth_themes(win, env, true)?;
+                None
+            }
+            _ => None,
+        };
+        counts.push(during);
+        eval_js(win, opener, "window.child.postMessage('finish','*')");
+        wait_for_opener(win, opener, "window.done", "ok")?;
+        wait_for_opener(win, opener, "String(window.child.closed)", "true")?;
+        if let Some(tabs) = extra {
+            // SAFETY: Inspect native residency before closing either extra tab.
+            let live = unsafe { ss_macos_window_live_webview_count(win.0) };
+            if context_counts(win)? != (baseline.0 + 2, 0) || live > 2 {
+                return Err(format!(
+                    "OAuth popup leaked contexts or WebViews ({live} live)"
+                ));
+            }
+            for tab in tabs {
+                execute_effects(with_controller_mut(|c| c.close_tab(win, tab)).unwrap_or_default());
+            }
+        }
+        if context_counts(win)? != baseline || active_tab_of(win)? != opener {
+            return Err(format!("OAuth child did not close cleanly: {path}"));
+        }
+    }
+    verify_blank_link(win, opener, baseline)?;
+    for path in [
+        "/oauth/start",
+        "/oauth/consent",
+        "/oauth/callback",
+        "/oauth/post",
+        "/oauth/tab",
+    ] {
+        if !env.has_origin_a_hit(path) {
+            return Err(format!("missing OAuth request {path}"));
+        }
+    }
+    verify_blocked_oauth_schemes(win, opener, baseline)?;
+    let after = context_counts(win)?;
+    Ok(OAuthMetrics {
+        redirect_popup_count: counts[0].1,
+        post_popup_count: counts[1].1,
+        unsized_tab_delta: counts[2].0 - baseline.0,
+        blocked_scheme_contexts: after.0 - baseline.0 + after.1,
+    })
+}
+
 fn execute_smoke_phases(
     env: &mut SmokeEnv,
     reinit_safety: ReinitSafetyMetrics,
@@ -980,6 +1366,7 @@ fn execute_smoke_phases(
 
     let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
     let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
+    let oauth = verify_oauth(win_work, env)?;
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
@@ -1004,6 +1391,7 @@ fn execute_smoke_phases(
         frontmost_app_pid: env.frontmost,
         final_frontmost_app_pid: 0,
         frontmost_changes: 0,
+        oauth,
         forbidden_update_requests,
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
@@ -3472,4 +3860,56 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
         .iter()
         .filter(|p| p.contains("/api/") || p.contains("api.github.com"))
         .count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_png_requires_exact_logical_size_at_standard_or_retina_scale() {
+        let min = (420, 520);
+        assert!(popup_png_matches((420, 520), min));
+        assert!(popup_png_matches((840, 1040), min));
+        assert!(!popup_png_matches((300, 400), min));
+        assert!(!popup_png_matches((840, 520), min));
+        assert!(!popup_png_matches((500, 640), min));
+    }
+
+    #[test]
+    fn oauth_loopback_requires_redirects_and_exact_post_body() {
+        let server = spawn_mock_web_server("test").unwrap();
+        let request = |method: &str, path: &str, body: &str| {
+            let mut socket =
+                std::net::TcpStream::connect(server.base_url.trim_start_matches("http://"))
+                    .unwrap();
+            write!(
+                socket,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        for (start, end) in [("start", "consent"), ("consent", "callback")] {
+            let response = request("GET", &format!("/oauth/{start}"), "");
+            assert!(
+                response.starts_with("HTTP/1.1 302")
+                    && response.contains(&format!("Location: /oauth/{end}\r\n")),
+                "redirect from {start} failed"
+            );
+        }
+        for (method, body, status) in [
+            ("GET", "", "400"),
+            ("POST", "code=no", "400"),
+            ("POST", "code=ok", "200"),
+        ] {
+            assert!(
+                request(method, "/oauth/post", body).starts_with(&format!("HTTP/1.1 {status} ")),
+                "incorrect {method} response for {body}"
+            );
+        }
+    }
 }

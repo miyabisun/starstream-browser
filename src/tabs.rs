@@ -113,6 +113,10 @@ pub struct VirtualTab {
     pub is_loading: bool,
     #[serde(skip)]
     pub history: TabHistoryState,
+    #[serde(skip)]
+    opener: Option<TabId>,
+    #[serde(skip)]
+    active_popup_count: usize,
     pub(crate) last_active_seq: u64,
 }
 
@@ -128,6 +132,8 @@ impl VirtualTab {
             stack_id: None,
             is_loading: false,
             history: TabHistoryState::default(),
+            opener: None,
+            active_popup_count: 0,
             last_active_seq: seq,
         }
     }
@@ -186,7 +192,7 @@ impl fmt::Display for TabError {
 
 impl std::error::Error for TabError {}
 
-/// Per-window virtual tab manager enforcing `live_webview_count() <= max_live_webviews`.
+/// Per-window virtual tab manager with an LRU budget that exempts active tabs and popup openers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabManager {
     max_live_webviews: usize,
@@ -242,6 +248,26 @@ impl TabManager {
         self.seq_counter
     }
 
+    pub fn retain_popup_opener(&mut self, opener: TabId) {
+        if let Ok(tab) = self.tab_mut(opener) {
+            tab.active_popup_count += 1;
+        }
+    }
+
+    pub fn release_popup_opener(&mut self, opener: TabId) -> Vec<TabId> {
+        let Ok(tab) = self.tab_mut(opener) else {
+            return Vec::new();
+        };
+        if tab.active_popup_count == 0 {
+            return Vec::new();
+        }
+        tab.active_popup_count -= 1;
+        if tab.active_popup_count == 0 {
+            return self.evict_excess_live_tabs();
+        }
+        Vec::new()
+    }
+
     fn evict_excess_live_tabs(&mut self) -> Vec<TabId> {
         let mut evicted = Vec::new();
         while self.live_webview_count() > self.max_live_webviews {
@@ -249,7 +275,11 @@ impl TabManager {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.residency == TabResidency::Live && t.id != self.active_tab_id)
+                .filter(|(_, t)| {
+                    t.residency == TabResidency::Live
+                        && t.id != self.active_tab_id
+                        && t.active_popup_count == 0
+                })
                 .min_by_key(|(idx, t)| (t.last_active_seq, *idx))
                 .map(|(idx, _)| idx);
 
@@ -591,6 +621,8 @@ impl TabManager {
             stack_id: Some(stack_id),
             is_loading: false,
             history: TabHistoryState::default(),
+            opener: None,
+            active_popup_count: 0,
             last_active_seq: seq,
         };
         let new_id = tab.id;
@@ -727,6 +759,8 @@ impl TabManager {
             stack_id: Some(target_stack_id),
             is_loading: false,
             history: TabHistoryState::default(),
+            opener: None,
+            active_popup_count: 0,
             last_active_seq: seq,
         };
         let new_id = new_tab.id;
@@ -747,6 +781,28 @@ impl TabManager {
 
     pub fn open_tab(&mut self, url: &str) -> Result<TabTransition, TabError> {
         let clean_url = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
+        Ok(self.insert_live_tab(clean_url, None))
+    }
+
+    pub fn open_adopted_popup_tab(
+        &mut self,
+        opener: TabId,
+        url: Option<&str>,
+    ) -> Result<TabTransition, TabError> {
+        let clean_url =
+            sanitize_navigable_url(url.filter(|u| !u.is_empty()).unwrap_or(BLANK_TAB_URL))
+                .map_err(TabError::InvalidUrl)?;
+        // A background page can also open a child. Keep its view resident.
+        let source = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == opener && tab.residency == TabResidency::Live)
+            .ok_or(TabError::NotFound(opener))?;
+        self.tabs[source].last_active_seq = self.next_seq();
+        Ok(self.insert_live_tab(clean_url, Some(opener)))
+    }
+
+    fn insert_live_tab(&mut self, clean_url: String, opener: Option<TabId>) -> TabTransition {
         let seq = self.next_seq();
         let tab = VirtualTab {
             id: TabId::new(),
@@ -758,6 +814,8 @@ impl TabManager {
             stack_id: None,
             is_loading: false,
             history: TabHistoryState::default(),
+            opener,
+            active_popup_count: 0,
             last_active_seq: seq,
         };
         let new_id = tab.id;
@@ -765,15 +823,15 @@ impl TabManager {
         self.active_tab_id = new_id;
         let destroy_webviews = self.evict_excess_live_tabs();
 
-        Ok(TabTransition {
+        TabTransition {
             active_tab_id: new_id,
-            spawn_or_restore: Some(RestorePlan {
+            spawn_or_restore: opener.is_none().then_some(RestorePlan {
                 tab_id: new_id,
                 url: clean_url,
                 scroll: ScrollPosition::default(),
             }),
             destroy_webviews,
-        })
+        }
     }
 
     pub fn open_blank_tab(&mut self) -> TabTransition {
@@ -794,6 +852,8 @@ impl TabManager {
             stack_id: None,
             is_loading: false,
             history: TabHistoryState::default(),
+            opener: None,
+            active_popup_count: 0,
             last_active_seq: seq,
         };
         let id = tab.id;
@@ -877,9 +937,11 @@ impl TabManager {
             });
         }
 
-        // Closed the active tab: select adjacent tab (right neighbor if present, else left).
-        let next_idx = idx.min(self.tabs.len() - 1);
-        let next_id = self.tabs[next_idx].id;
+        // Prefer the child's original opener, then fall back to the adjacent tab.
+        let next_id = removed
+            .opener
+            .filter(|id| self.tab(*id).is_some())
+            .unwrap_or_else(|| self.tabs[idx.min(self.tabs.len() - 1)].id);
         let mut sub_transition = self.select_tab(next_id)?;
         destroy_webviews.append(&mut sub_transition.destroy_webviews);
 
@@ -945,6 +1007,7 @@ impl TabManager {
         let active_id = self.active_tab_id;
         let mut restore_plan = None;
         for tab in &mut self.tabs {
+            tab.active_popup_count = 0;
             if tab.id == active_id {
                 tab.residency = TabResidency::Live;
                 tab.is_loading = false;
@@ -1010,6 +1073,83 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_rejects_stale_openers_without_mutation_and_handles_parent_close() {
+        let mut tabs = TabManager::new();
+        let parent = tabs.active_tab_id();
+        let before = tabs.clone();
+        assert!(
+            tabs.open_adopted_popup_tab(TabId::new(), None).is_err(),
+            "unknown source"
+        );
+        assert_eq!(tabs, before);
+        let fallback = tabs.open_blank_tab().active_tab_id;
+        let child = tabs
+            .open_adopted_popup_tab(parent, Some(""))
+            .unwrap()
+            .active_tab_id;
+        assert_eq!(tabs.active_tab().url, BLANK_TAB_URL);
+        tabs.close_tab(parent).unwrap();
+        let closed = tabs.close_tab(child).unwrap();
+        assert_eq!(closed.active_tab_id, fallback);
+        assert_eq!(closed.spawn_or_restore.unwrap().tab_id, fallback);
+    }
+
+    #[test]
+    fn popup_opener_survives_lru_until_final_release() {
+        let mut tabs = TabManager::new();
+        let a = tabs.active_tab_id();
+        tabs.retain_popup_opener(a);
+        tabs.retain_popup_opener(a);
+        let b = tabs.open_blank_tab().active_tab_id;
+        let c = tabs.open_blank_tab();
+        assert_eq!(c.destroy_webviews, vec![b]);
+        assert_eq!(tabs.live_tab_ids(), vec![a, c.active_tab_id]);
+        assert_eq!(tabs.set_max_live_webviews(1).unwrap(), vec![]);
+        assert_eq!(tabs.release_popup_opener(a), vec![]);
+        assert_eq!(tabs.live_tab_ids(), vec![a, c.active_tab_id]);
+        assert_eq!(tabs.release_popup_opener(a), vec![a]);
+        assert_eq!(tabs.live_tab_ids(), vec![c.active_tab_id]);
+    }
+
+    #[test]
+    fn popup_opener_does_not_outlive_tab_or_cold_restore() {
+        let mut tabs = TabManager::with_max_live_webviews(1).unwrap();
+        let a = tabs.active_tab_id();
+        tabs.retain_popup_opener(a);
+        tabs.prepare_cold_restore();
+        assert_eq!(tabs.open_blank_tab().destroy_webviews, vec![a]);
+        let b = tabs.active_tab_id();
+        tabs.retain_popup_opener(b);
+        tabs.close_tab(b).unwrap();
+        assert_eq!(tabs.release_popup_opener(b), vec![]);
+        assert_eq!(tabs.live_tab_ids(), vec![a]);
+    }
+
+    #[test]
+    fn adopted_child_keeps_and_returns_to_non_adjacent_opener() {
+        let mut m = TabManager::new();
+        let opener = m.active_tab_id();
+        let other = m.open_blank_tab().active_tab_id;
+        let t = m
+            .open_adopted_popup_tab(opener, Some("https://example.com/login"))
+            .unwrap();
+        assert_eq!(t.destroy_webviews, vec![other]);
+        assert_eq!(m.live_tab_ids(), vec![opener, t.active_tab_id]);
+        assert_eq!(m.active_tab().url, "https://example.com/login");
+        assert!(
+            t.spawn_or_restore.is_none(),
+            "WebKit already supplied the view"
+        );
+        assert_eq!(m.close_tab(t.active_tab_id).unwrap().active_tab_id, opener);
+        assert!(
+            m.open_adopted_popup_tab(opener, Some("about:srcdoc"))
+                .is_err(),
+            "unsafe adoption rejected"
+        );
+        assert_eq!(m.tabs().len(), 2);
+    }
 
     #[test]
     fn maintains_max_two_live_webviews_across_six_consecutive_tabs() {

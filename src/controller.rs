@@ -849,16 +849,71 @@ impl AppController {
         effects
     }
 
-    pub fn open_new_tab(&mut self, window_id: WindowId, url: Option<&str>) -> Vec<PlatformEffect> {
-        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
-            return Vec::new();
-        };
+    fn clear_tab_notices(&mut self, window_id: WindowId) {
         if let Some(session) = self.sessions.get_mut(&window_id) {
             session.status_notice = None;
             if session.overlay == ActiveOverlay::VaultCandidatePopover {
                 session.overlay = ActiveOverlay::None;
             }
         }
+    }
+
+    fn window_tabs_mut(&mut self, window_id: WindowId) -> Option<&mut crate::tabs::TabManager> {
+        let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
+        Some(self.persisted.registry.workspace_mut(ws_id)?.tabs_mut())
+    }
+
+    pub fn retain_popup_opener(&mut self, window_id: WindowId, tab_id: TabId) {
+        if let Some(tabs) = self.window_tabs_mut(window_id) {
+            tabs.retain_popup_opener(tab_id);
+        }
+    }
+
+    pub fn release_popup_opener(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Vec<PlatformEffect> {
+        let Some(tabs) = self.window_tabs_mut(window_id) else {
+            return Vec::new();
+        };
+        let tab_ids = tabs.release_popup_opener(tab_id);
+        if tab_ids.is_empty() {
+            return Vec::new();
+        }
+        vec![PlatformEffect::DestroyWebViews { window_id, tab_ids }]
+    }
+
+    pub fn open_adopted_popup_tab(
+        &mut self,
+        window_id: WindowId,
+        url: Option<&str>,
+    ) -> Option<(TabId, Vec<PlatformEffect>)> {
+        self.adopt_popup_from(window_id, None, url)
+    }
+
+    pub fn adopt_popup_from(
+        &mut self,
+        window_id: WindowId,
+        opener: Option<TabId>,
+        url: Option<&str>,
+    ) -> Option<(TabId, Vec<PlatformEffect>)> {
+        let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
+        let tabs = self.persisted.registry.workspace_mut(ws_id)?.tabs_mut();
+        let transition = tabs
+            .open_adopted_popup_tab(opener.unwrap_or_else(|| tabs.active_tab_id()), url)
+            .ok()?;
+        let id = transition.active_tab_id;
+        self.clear_tab_notices(window_id);
+        self.persist();
+        Some((id, self.apply_tab_transition(window_id, ws_id, transition)))
+    }
+
+    pub fn open_new_tab(&mut self, window_id: WindowId, url: Option<&str>) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        self.clear_tab_notices(window_id);
         let transition_res = {
             let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
                 return Vec::new();
@@ -893,12 +948,7 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
-        if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
-            if session.overlay == ActiveOverlay::VaultCandidatePopover {
-                session.overlay = ActiveOverlay::None;
-            }
-        }
+        self.clear_tab_notices(window_id);
         let Ok(transition) = self
             .persisted
             .registry
@@ -916,12 +966,7 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
-        if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
-            if session.overlay == ActiveOverlay::VaultCandidatePopover {
-                session.overlay = ActiveOverlay::None;
-            }
-        }
+        self.clear_tab_notices(window_id);
         let Ok(transition) = self
             .persisted
             .registry
@@ -2553,6 +2598,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adopts_one_blank_tab_without_reload_or_focus_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        let first = c.persisted().registry.workspaces()[0].active_tab_id();
+        c.open_new_tab(w, None);
+        let (id, fx) = c.open_adopted_popup_tab(w, None).unwrap();
+        let tabs = c.persisted().registry.workspaces()[0].tabs();
+        assert_eq!(tabs.tabs().len(), 3);
+        assert_eq!(tabs.active_tab_id(), id);
+        assert_eq!(tabs.active_tab().url, "about:blank");
+        assert!(
+            matches!(
+                fx.as_slice(),
+                [
+                    PlatformEffect::DestroyWebViews { tab_ids, .. },
+                    PlatformEffect::ShowActiveWebView { tab_id, .. },
+                    PlatformEffect::SyncWindowUi { .. }
+                ] if tab_ids == &[first] && *tab_id == id
+            ),
+            "unexpected effects {fx:?}"
+        );
+        assert!(
+            c.open_adopted_popup_tab(w, Some("javascript:void(0)"))
+                .is_none(),
+            "reject invalid URL"
+        );
+        assert!(
+            c.open_adopted_popup_tab(WindowId(999), None).is_none(),
+            "reject stale window"
+        );
+    }
+
+    #[test]
     fn coordinates_workspace_windows_cancel_default_deletion_and_datastore_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join("state.json");
@@ -2630,6 +2711,46 @@ mod tests {
             }),
             "confirmed delete closes bound window"
         );
+    }
+
+    #[test]
+    fn popup_opener_release_destroys_only_unprotected_excess_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let a = ctrl.persisted().registry.workspaces()[0].active_tab_id();
+        ctrl.retain_popup_opener(win, a);
+        ctrl.retain_popup_opener(win, a);
+        ctrl.open_new_tab(win, None);
+        let b = ctrl.persisted().registry.workspaces()[0].active_tab_id();
+        ctrl.retain_popup_opener(win, b);
+        ctrl.open_new_tab(win, None);
+        assert_eq!(
+            ctrl.persisted().registry.workspaces()[0]
+                .tabs()
+                .live_tab_ids()
+                .len(),
+            3
+        );
+        assert_eq!(ctrl.release_popup_opener(win, a), vec![]);
+        assert_eq!(
+            ctrl.release_popup_opener(win, a),
+            vec![PlatformEffect::DestroyWebViews {
+                window_id: win,
+                tab_ids: vec![a]
+            }]
+        );
+        assert_eq!(
+            ctrl.persisted().registry.workspaces()[0]
+                .tabs()
+                .live_tab_ids()
+                .len(),
+            2
+        );
+        ctrl.close_tab(win, b);
+        assert_eq!(ctrl.release_popup_opener(win, b), vec![]);
     }
 
     #[test]

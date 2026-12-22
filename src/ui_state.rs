@@ -8,6 +8,19 @@ use crate::theme::{
     sidebar_width_for_window,
 };
 
+pub fn clamp_popup_window_size(width: Option<f64>, height: Option<f64>) -> (f64, f64) {
+    (
+        width
+            .filter(|v| v.is_finite())
+            .unwrap_or(520.)
+            .clamp(420., 1000.),
+        height
+            .filter(|v| v.is_finite())
+            .unwrap_or(680.)
+            .clamp(520., 860.),
+    )
+}
+
 /// 4-tier action button hierarchy defined in `DESIGN.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonTier {
@@ -777,6 +790,24 @@ pub fn macos_info_plist_xml(version: &str) -> String {
 mod tests {
     use super::*;
     use crate::theme::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+
+    #[test]
+    fn popup_dimensions_default_and_clamp_independently() {
+        assert_eq!(clamp_popup_window_size(None, None), (520., 680.));
+        assert_eq!(
+            clamp_popup_window_size(Some(-1.), Some(5000.)),
+            (420., 860.)
+        );
+        assert_eq!(
+            clamp_popup_window_size(Some(2000.), Some(0.)),
+            (1000., 520.)
+        );
+        assert_eq!(clamp_popup_window_size(Some(500.), None), (500., 680.));
+        assert_eq!(
+            clamp_popup_window_size(Some(f64::NAN), Some(640.)),
+            (520., 640.)
+        );
+    }
 
     #[test]
     fn enforces_single_primary_and_max_two_bordered_buttons_in_toolbar() {

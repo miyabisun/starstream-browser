@@ -450,6 +450,12 @@ pub fn sanitize_navigable_url(raw: &str) -> Result<String, UrlInputError> {
     sanitize_external_http_url(trimmed)
 }
 
+pub fn is_navigation_url_allowed(raw: &str, is_main_frame: bool, is_new_window: bool) -> bool {
+    (raw.is_empty() && is_new_window)
+        || (!is_new_window && !is_main_frame && raw == "about:srcdoc")
+        || sanitize_navigable_url(raw).is_ok()
+}
+
 pub fn normalize_user_input(raw: &str) -> Result<NavigationTarget, UrlInputError> {
     normalize_user_input_with_search(raw, DEFAULT_SEARCH_TEMPLATE)
 }
@@ -616,6 +622,38 @@ fn complete_bare_host_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_policy_distinguishes_windows_and_frames() {
+        for (main, new) in [(true, false), (false, false), (false, true), (true, true)] {
+            for url in [
+                "about:blank",
+                "http://localhost/",
+                "https://accounts.example.com/",
+            ] {
+                assert!(is_navigation_url_allowed(url, main, new), "allowed {url}");
+            }
+            for url in [
+                " ",
+                "javascript:alert(1)",
+                "data:text/html,x",
+                "file:///etc/passwd",
+                "about:srcdoc#x",
+                "blob:https://example.com/id",
+            ] {
+                assert!(!is_navigation_url_allowed(url, main, new), "blocked {url}");
+            }
+            assert_eq!(is_navigation_url_allowed("", main, new), new);
+            assert_eq!(
+                is_navigation_url_allowed("about:srcdoc", main, new),
+                !main && !new
+            );
+        }
+        assert!(
+            normalize_user_input("about:srcdoc").is_err(),
+            "address bar rejects srcdoc"
+        );
+    }
 
     #[test]
     fn completes_https_for_hostnames_and_public_ips() {

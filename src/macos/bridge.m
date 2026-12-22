@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -43,6 +44,12 @@ extern void ss_rust_on_vault_unlock_submit(
 );
 extern void ss_rust_on_vault_lock_clicked(uint64_t win_id);
 extern void ss_rust_on_candidate_selected(uint64_t win_id, const char *cipher_id);
+typedef struct { double width, height; } SSPopupSize;
+extern void ss_rust_on_popup_opened(uint64_t win_id, const char *opener_tab_id);
+extern void ss_rust_on_popup_closed(uint64_t win_id, const char *opener_tab_id);
+extern SSPopupSize ss_rust_popup_size(double width, double height);
+extern bool ss_rust_navigation_allowed(const char *url, bool main_frame, bool new_window);
+extern bool ss_rust_on_adopt_popup_tab(uint64_t win_id, const char *url, char *out, size_t cap);
 extern bool ss_rust_is_navigable_url_allowed(const char *url_utf8);
 extern void ss_rust_on_open_new_tab_url(uint64_t win_id, const char *url_utf8);
 extern void ss_rust_on_open_link_in_tab_stack(
@@ -1327,6 +1334,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic) BOOL lastContextMenuWasLink;
 @property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
 @property (nonatomic) BOOL isProvisionalNavigation;
+@property (nonatomic) BOOL ownsUserContentController;
 @property (nonatomic) BOOL isObservingKVO;
 @property (nonatomic) BOOL kvoSyncScheduled;
 @property (nonatomic) BOOL hasPendingRestoreScroll;
@@ -1339,15 +1347,24 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 - (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
 @end
 
-// Weak trampoline preventing WKUserContentController -> SSTabWebViewEntry -> WKWebView retain cycles.
 @interface SSScriptMessageProxy : NSObject <WKScriptMessageHandler>
-@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+@property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
 @end
 
-@implementation SSScriptMessageProxy
-- (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
-    [self.target userContentController:ucc didReceiveScriptMessage:message];
-}
+@interface SSPopupWindowController : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+@property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) SSWebView *webView;
+@property (nonatomic, strong) SSSurfaceBandView *originBar;
+@property (nonatomic, strong) NSTextField *originLabel;
+@property (nonatomic) BOOL isProvisionalNavigation;
+@property (nonatomic, strong) WKNavigation *provisionalNavigation;
+@property (nonatomic, copy) NSString *committedURL;
+@property (nonatomic, copy) NSString *openerTabId;
+@property (nonatomic) BOOL releasedOpener;
+@property (nonatomic) uint64_t originChangeCount;
+- (void)presentView:(SSWebView *)view features:(WKWindowFeatures *)features;
+- (void)applyPalette:(SSPalette *)palette;
 @end
 
 // --- Custom Window routing Cmd-shortcuts cleanly to Rust ---
@@ -1625,6 +1642,9 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *addTabButton;
 
 @property (nonatomic, strong) NSMutableArray<NSView *> *sidebarItemViews;
+@property (nonatomic, strong) NSMutableArray<SSPopupWindowController *> *popupControllers;
+@property (nonatomic, strong) SSWebView *pendingTab;
+@property (nonatomic, copy) NSString *pendingOpener;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, SSTabWebViewEntry *> *liveWebViews;
 @property (nonatomic, copy) NSArray<NSDictionary *> *syncedWorkspaces;
 @property (nonatomic, copy) NSArray<NSDictionary *> *syncedStacks;
@@ -1649,6 +1669,10 @@ static void ssPresentWindow(NSWindow *window) {
                    workspaceUuid:(NSString *)wsUuid
                             rect:(NSRect)contentRect;
 - (void)syncWithViewModel:(NSDictionary *)vm;
+- (void)destroyAllWebViews;
+- (void)attachView:(SSWebView *)wv entry:(SSTabWebViewEntry *)entry;
+- (WKWebView *)createChildFrom:(WKWebView *)source configuration:(WKWebViewConfiguration *)configuration
+                        action:(WKNavigationAction *)action features:(WKWindowFeatures *)features;
 - (void)destroyWebViewForTabId:(NSString *)tabUuid;
 - (NSMenu *)buildWorkspaceSelectMenu;
 - (NSMenu *)buildWorkspaceActionMenu;
@@ -2242,6 +2266,185 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
 @end
 
+@implementation SSScriptMessageProxy
+- (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    for (SSTabWebViewEntry *entry in owner.liveWebViews.allValues) {
+        if (entry.webView == message.webView) {
+            [entry userContentController:ucc didReceiveScriptMessage:message];
+            return;
+        }
+    }
+}
+@end
+
+static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
+    NSString *url = action.request.URL.absoluteString ?: @"";
+    WKFrameInfo *frame = action.targetFrame;
+    BOOL allowed = ss_rust_navigation_allowed(url.UTF8String, frame.isMainFrame, frame == nil);
+    return allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
+}
+
+@implementation SSPopupWindowController
+- (void)presentView:(SSWebView *)view features:(WKWindowFeatures *)features {
+    SSPopupSize size = ss_rust_popup_size(features.width ? features.width.doubleValue : NAN,
+                                         features.height ? features.height.doubleValue : NAN);
+    NSWindow *parent = self.ownerWindow.window;
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.delegate = self;
+    win.contentMinSize = NSMakeSize(420, 520);
+    [win setFrameOrigin:NSMakePoint(NSMidX(parent.frame) - NSWidth(win.frame) / 2,
+                                    NSMidY(parent.frame) - NSHeight(win.frame) / 2)];
+    self.window = win;
+    self.webView = view;
+    CGFloat barHeight = 34;
+    self.originBar = [[SSSurfaceBandView alloc] initWithFrame:
+        NSMakeRect(0, size.height - barHeight, size.width, barHeight)];
+    self.originBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [win.contentView addSubview:self.originBar];
+    NSTextField *label = [NSTextField labelWithString:@"about:blank"];
+    label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    CGFloat labelHeight = ceil(label.intrinsicContentSize.height);
+    label.frame = NSMakeRect(12, floor((barHeight - labelHeight) / 2), size.width - 24, labelHeight);
+    label.autoresizingMask = NSViewWidthSizable;
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    label.usesSingleLineMode = YES;
+    label.selectable = YES;
+    self.originLabel = label;
+    [self.originBar addSubview:label];
+    view.frame = NSMakeRect(0, 0, size.width, size.height - barHeight);
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    view.navigationDelegate = self;
+    view.UIDelegate = self;
+    [win.contentView addSubview:view];
+    [self applyPalette:self.ownerWindow.palette];
+    for (NSString *key in @[@"URL", @"title"]) {
+        [view addObserver:self forKeyPath:key options:0 context:kSSWebViewKVOContext];
+    }
+    [self updateOrigin];
+    if (!gBackgroundSmokeMode) [parent addChildWindow:win ordered:NSWindowAbove];
+    ssPresentWindow(win);
+}
+
+- (void)applyPalette:(SSPalette *)palette {
+    self.window.appearance = self.ownerWindow.window.appearance;
+    self.window.backgroundColor = palette.surfaceSubtle;
+    self.originBar.fillColor = palette.surfaceSubtle;
+    self.originBar.bottomBorderColor = palette.borderSubtle;
+    self.originBar.needsDisplay = YES;
+    self.originLabel.textColor = palette.onSurface;
+    self.webView.underPageBackgroundColor = palette.surface;
+}
+
+- (void)updateOrigin {
+    NSURL *url = self.committedURL.length ? [NSURL URLWithString:self.committedURL] : nil;
+    NSString *origin = @"about:blank";
+    if (url.host.length) {
+        NSString *port = url.port ? [@":" stringByAppendingString:url.port.stringValue] : @"";
+        origin = [NSString stringWithFormat:@"%@://%@%@", url.scheme, url.host, port];
+    }
+    if (![self.originLabel.stringValue isEqualToString:origin]) self.originChangeCount++;
+    self.originLabel.stringValue = origin;
+    self.originLabel.toolTip = origin;
+    self.window.title = origin;
+}
+
+- (void)observeValueForKeyPath:(NSString *)key ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context == kSSWebViewKVOContext) {
+        WKWebView *wv = self.webView;
+        if (!self.isProvisionalNavigation && self.committedURL.length > 0 &&
+            ssUrlsShareHttpOrigin(wv.URL, [NSURL URLWithString:self.committedURL])) {
+            self.committedURL = wv.URL.absoluteString;
+            [self updateOrigin];
+        }
+    } else {
+        [super observeValueForKeyPath:key ofObject:object change:change context:context];
+    }
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    self.provisionalNavigation = navigation;
+    self.isProvisionalNavigation = YES;
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    if (self.isProvisionalNavigation && navigation != self.provisionalNavigation) return;
+    self.provisionalNavigation = nil;
+    self.isProvisionalNavigation = NO;
+    self.committedURL = webView.URL.absoluteString;
+    [self updateOrigin];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    if (!self.isProvisionalNavigation) [self updateOrigin];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView;
+    (void)error;
+    if (navigation != self.provisionalNavigation) return;
+    self.provisionalNavigation = nil;
+    self.isProvisionalNavigation = NO;
+    [self updateOrigin];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView;
+    (void)navigation;
+    (void)error;
+    if (!self.isProvisionalNavigation) [self updateOrigin];
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    decisionHandler(ssNavigationPolicy(action));
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)action
+                    windowFeatures:(WKWindowFeatures *)features {
+    return [self.ownerWindow createChildFrom:webView configuration:configuration action:action features:features];
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
+    if (webView != self.webView) return;
+    NSWindow *parent = self.ownerWindow.window;
+    [self.window close];
+    if (!gBackgroundSmokeMode && parent.isVisible) [parent makeKeyAndOrderFront:nil];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    self.window.delegate = nil;
+    [self.window.parentWindow removeChildWindow:self.window];
+    SSWebView *view = self.webView;
+    view.navigationDelegate = nil;
+    view.UIDelegate = nil;
+    for (NSString *key in @[@"URL", @"title"]) {
+        [view removeObserver:self forKeyPath:key context:kSSWebViewKVOContext];
+    }
+    [view stopLoading];
+    [view removeFromSuperview];
+    self.webView = nil;
+    SSBrowserWindowController *owner = self.ownerWindow;
+    NSString *opener = self.openerTabId;
+    BOOL release = owner && !owner.suppressCloseCallback && !self.releasedOpener && opener.length;
+    self.releasedOpener = YES;
+    [owner.popupControllers removeObjectIdenticalTo:self];
+    if (release) ss_rust_on_popup_closed(owner.windowId, opener.UTF8String);
+}
+@end
+
 @implementation SSTabWebViewEntry
 
 - (void)clearContextMenuCapture {
@@ -2345,43 +2548,25 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     );
 }
 
-- (void)webView:(WKWebView *)webView
-    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
-    NSString *urlStr = navigationAction.request.URL.absoluteString ?: @"";
-    if (urlStr.length == 0) {
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    if (!ss_rust_is_navigable_url_allowed(urlStr.UTF8String)) {
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    if (navigationAction.targetFrame == nil) {
-        SSBrowserWindowController *owner = self.ownerWindow;
-        if (owner) {
-            ss_rust_on_open_new_tab_url(owner.windowId, urlStr.UTF8String);
-        }
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    decisionHandler(WKNavigationActionPolicyAllow);
+    decisionHandler(ssNavigationPolicy(action));
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
     createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
-               forNavigationAction:(WKNavigationAction *)navigationAction
-                    windowFeatures:(WKWindowFeatures *)windowFeatures {
-    (void)webView;
-    (void)configuration;
-    (void)windowFeatures;
-    NSString *urlStr = navigationAction.request.URL.absoluteString ?: @"";
+               forNavigationAction:(WKNavigationAction *)action
+                    windowFeatures:(WKWindowFeatures *)features {
+    return [self.ownerWindow createChildFrom:webView configuration:configuration action:action features:features];
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
     SSBrowserWindowController *owner = self.ownerWindow;
-    if (owner && urlStr.length > 0 && ss_rust_is_navigable_url_allowed(urlStr.UTF8String)) {
-        ss_rust_on_open_new_tab_url(owner.windowId, urlStr.UTF8String);
+    if (webView == self.webView && owner.liveWebViews[self.tabId] == self) {
+        webView.UIDelegate = nil;
+        ss_rust_on_tab_closed(owner.windowId, self.tabId.UTF8String);
     }
-    return nil;
 }
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
@@ -2609,6 +2794,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         _windowId = winId;
         _workspaceUuid = [wsUuid copy];
         _sidebarItemViews = [NSMutableArray array];
+        _popupControllers = [NSMutableArray array];
         _liveWebViews = [NSMutableDictionary dictionary];
         _syncedWorkspaces = @[];
         _syncedStacks = @[];
@@ -2887,10 +3073,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     self.window.delegate = nil;
-    NSArray<NSString *> *tabKeys = [self.liveWebViews allKeys];
-    for (NSString *tid in tabKeys) {
-        [self destroyWebViewForTabId:tid];
-    }
+    [self destroyAllWebViews];
     [gWindows removeObjectForKey:@(self.windowId)];
     if (!self.suppressCloseCallback) {
         ss_rust_on_window_closed(self.windowId);
@@ -2904,6 +3087,11 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     ss_rust_on_window_resized(self.windowId, wf.origin.x, wf.origin.y, cs.width, cs.height);
 }
 
+- (void)destroyAllWebViews {
+    for (SSPopupWindowController *popup in [self.popupControllers copy]) [popup.window close];
+    for (NSString *tid in self.liveWebViews.allKeys) [self destroyWebViewForTabId:tid];
+}
+
 - (void)destroyWebViewForTabId:(NSString *)tabUuid {
     SSTabWebViewEntry *entry = self.liveWebViews[tabUuid];
     if (!entry) {
@@ -2911,14 +3099,69 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     }
     WKWebView *wv = entry.webView;
     [entry detachKVOFromWebView:wv];
-    [wv stopLoading];
     wv.navigationDelegate = nil;
     wv.UIDelegate = nil;
-    [wv.configuration.userContentController removeAllScriptMessageHandlersFromContentWorld:WKContentWorld.defaultClientWorld];
-    [wv.configuration.userContentController removeAllUserScripts];
+    [wv stopLoading];
+    if (entry.ownsUserContentController) {
+        WKUserContentController *ucc = wv.configuration.userContentController;
+        BOOL shared = NO;
+        for (SSTabWebViewEntry *other in self.liveWebViews.allValues) {
+            if (other != entry && other.webView.configuration.userContentController == ucc) shared = YES;
+        }
+        for (SSPopupWindowController *popup in self.popupControllers) {
+            if (popup.webView.configuration.userContentController == ucc) shared = YES;
+        }
+        if (!shared) {
+            [ucc removeAllScriptMessageHandlersFromContentWorld:WKContentWorld.defaultClientWorld];
+            [ucc removeAllUserScripts];
+        }
+    }
     [wv removeFromSuperview];
     entry.webView = nil;
     [self.liveWebViews removeObjectForKey:tabUuid];
+}
+
+- (void)attachView:(SSWebView *)wv entry:(SSTabWebViewEntry *)entry {
+    wv.ssEntry = entry;
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.navigationDelegate = entry;
+    wv.UIDelegate = entry;
+    if (self.palette) {
+        wv.underPageBackgroundColor = self.palette.surface;
+    }
+    entry.webView = wv;
+    [entry attachKVOToWebView:wv];
+    self.liveWebViews[entry.tabId] = entry;
+    [self.webViewContainer addSubview:wv];
+}
+
+- (WKWebView *)createChildFrom:(WKWebView *)source configuration:(WKWebViewConfiguration *)configuration
+                        action:(WKNavigationAction *)action features:(WKWindowFeatures *)features {
+    NSString *url = action.request.URL.absoluteString ?: @"";
+    if (url.length && !ss_rust_is_navigable_url_allowed(url.UTF8String)) return nil;
+    // WebKit performs the original navigation after this delegate returns.
+    SSWebView *child = [[SSWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:configuration];
+    if (features.width || features.height) {
+        SSPopupWindowController *popup = [[SSPopupWindowController alloc] init];
+        popup.ownerWindow = self;
+        popup.openerTabId = ((SSWebView *)source).ssEntry.tabId;
+        if ([source.UIDelegate isKindOfClass:SSPopupWindowController.class]) {
+            popup.openerTabId = ((SSPopupWindowController *)source.UIDelegate).openerTabId;
+        }
+        if (popup.openerTabId.length) ss_rust_on_popup_opened(self.windowId, popup.openerTabId.UTF8String);
+        [self.popupControllers addObject:popup];
+        [popup presentView:child features:features];
+    } else {
+        if (self.pendingTab) return nil;
+        self.pendingTab = child;
+        self.pendingOpener = ((SSWebView *)source).ssEntry.tabId;
+        char tabId[37] = {0};
+        bool adopted = ss_rust_on_adopt_popup_tab(self.windowId, url.UTF8String, tabId, sizeof(tabId));
+        self.pendingTab = nil;
+        self.pendingOpener = nil;
+        if (!adopted) return nil;
+    }
+    return child;
 }
 
 - (void)spawnOrRestoreWebViewForTabId:(NSString *)tabUuid
@@ -2944,6 +3187,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
     NSUUID *wsUUID = [[NSUUID alloc] initWithUUIDString:self.workspaceUuid];
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    cfg.applicationNameForUserAgent = @"Version/18.3 Safari/605.1.15";
     if (wsUUID) {
         cfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:wsUUID];
     }
@@ -2958,7 +3202,8 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     entry.restoreScrollY = scrollY;
 
     SSScriptMessageProxy *proxy = [[SSScriptMessageProxy alloc] init];
-    proxy.target = entry;
+    proxy.ownerWindow = self;
+    entry.ownsUserContentController = YES;
     [cfg.userContentController addScriptMessageHandler:proxy
                                           contentWorld:WKContentWorld.defaultClientWorld
                                                   name:@"ssScroll"];
@@ -3042,17 +3287,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [cfg.userContentController addUserScript:userScript];
 
     SSWebView *wv = [[SSWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:cfg];
-    wv.ssEntry = entry;
-    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    wv.navigationDelegate = entry;
-    wv.UIDelegate = entry;
-    if (self.palette) {
-        wv.underPageBackgroundColor = self.palette.surface;
-    }
-    entry.webView = wv;
-    [entry attachKVOToWebView:wv];
-    self.liveWebViews[tabUuid] = entry;
-    [self.webViewContainer addSubview:wv];
+    [self attachView:wv entry:entry];
 
     if (hasTargetUrl) {
         NSURL *nsurl = [NSURL URLWithString:urlStr];
@@ -3086,6 +3321,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
     NSAppearanceName appName = p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
     self.window.appearance = [NSAppearance appearanceNamed:appName];
+    for (SSPopupWindowController *popup in self.popupControllers) [popup applyPalette:p];
     self.window.backgroundColor = p.surface;
     NSString *winTitle = vm[@"window_title"];
     if ([winTitle isKindOfClass:[NSString class]]) {
@@ -4376,10 +4612,7 @@ static void ssTeardownAllWindowsAndObservers(void) {
         if (!ctrl) continue;
         ctrl.suppressCloseCallback = YES;
         ctrl.window.delegate = nil;
-        NSArray<NSString *> *tabKeys = [ctrl.liveWebViews allKeys];
-        for (NSString *tid in tabKeys) {
-            [ctrl destroyWebViewForTabId:tid];
-        }
+        [ctrl destroyAllWebViews];
         [ctrl.window orderOut:nil];
         [ctrl.window close];
     }
@@ -4435,6 +4668,10 @@ static void ssTeardownAllWindowsAndObservers(void) {
 }
 
 - (void)menuCloseTab:(id)sender {
+    if ([NSApp.keyWindow.delegate isKindOfClass:SSPopupWindowController.class]) {
+        [NSApp.keyWindow performClose:sender];
+        return;
+    }
     (void)sender;
     uint64_t wid = ssCurrentTargetWindowId();
     if (wid) ss_rust_on_shortcut_key(wid, "w", 0x01);
@@ -5166,6 +5403,43 @@ bool ss_macos_window_active_webview_is_loading(uint64_t win_id) {
     }
 }
 
+size_t ss_macos_popup_count(uint64_t win_id) {
+    return gWindows[@(win_id)].popupControllers.count;
+}
+
+uint64_t ss_macos_popup_origin_change_count(uint64_t win_id) {
+    return gWindows[@(win_id)].popupControllers.firstObject.originChangeCount;
+}
+
+bool ss_macos_popup_is_provisional(uint64_t win_id) {
+    return gWindows[@(win_id)].popupControllers.firstObject.isProvisionalNavigation;
+}
+
+void ss_macos_stop_popup_loading(uint64_t win_id) {
+    [gWindows[@(win_id)].popupControllers.firstObject.webView stopLoading];
+}
+
+bool ss_macos_popup_shows_origin(uint64_t win_id, const char *origin) {
+    SSPopupWindowController *popup = gWindows[@(win_id)].popupControllers.firstObject;
+    if (!popup || !origin) return false;
+    return [popup.originLabel.stringValue isEqualToString:[NSString stringWithUTF8String:origin]];
+}
+
+const char *ss_macos_pending_opener(uint64_t win_id) {
+    return gWindows[@(win_id)].pendingOpener.UTF8String;
+}
+
+void ss_macos_attach_pending_tab(uint64_t win_id, const char *tab_id) {
+    SSBrowserWindowController *owner = gWindows[@(win_id)];
+    if (!owner || !owner.pendingTab || !tab_id) return;
+    SSTabWebViewEntry *entry = [[SSTabWebViewEntry alloc] init];
+    entry.ownerWindow = owner;
+    entry.tabId = [NSString stringWithUTF8String:tab_id];
+    entry.isProvisionalNavigation = YES;
+    entry.ownsUserContentController = NO;
+    [owner attachView:owner.pendingTab entry:entry];
+}
+
 char *ss_macos_webview_eval_js_sync(uint64_t win_id, const char *tab_uuid, const char *js_expr) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
@@ -5200,23 +5474,27 @@ char *ss_macos_webview_eval_js_sync(uint64_t win_id, const char *tab_uuid, const
 
 // Captures a full-window composite PNG combining AppKit outer chrome, live WKWebView GPU content,
 // and any active scrim / sheet / candidate popover in proper z-order.
-bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
+static bool ssCaptureContentPNG(uint64_t win_id, bool capturePopup, const char *output_png_path) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
         if (!ctrl || !output_png_path) {
             return false;
         }
-        [ctrl.window displayIfNeeded];
+        SSPopupWindowController *popup = capturePopup ? ctrl.popupControllers.firstObject : nil;
+        if (capturePopup && !popup) return false;
+        NSWindow *window = popup ? popup.window : ctrl.window;
+        NSView *root = popup ? window.contentView : ctrl.rootView;
+        [window displayIfNeeded];
         if (!gAppLoopRunning) {
             ss_macos_pump_runloop_ms(60);
-            if (gWindows[@(win_id)] != ctrl) {
+            if (gWindows[@(win_id)] != ctrl || (popup && !popup.webView)) {
                 return false;
             }
         }
 
-        WKWebView *activeWV = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
+        WKWebView *activeWV = popup ? popup.webView : (ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil);
         NSImage *wvImage = nil;
-        if (!ctrl.webViewContainer.hidden && activeWV && !activeWV.isHidden && !NSIsEmptyRect(activeWV.bounds)) {
+        if ((popup || !ctrl.webViewContainer.hidden) && activeWV && !activeWV.isHidden && !NSIsEmptyRect(activeWV.bounds)) {
             WKSnapshotConfiguration *snapCfg = [[WKSnapshotConfiguration alloc] init];
             snapCfg.rect = activeWV.bounds;
             snapCfg.afterScreenUpdates = YES;
@@ -5236,10 +5514,10 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
             }
-            if (gWindows[@(win_id)] != ctrl) {
+            if (gWindows[@(win_id)] != ctrl || (popup && !popup.webView)) {
                 return false;
             }
-            WKWebView *currentWV = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
+            WKWebView *currentWV = popup ? popup.webView : (ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil);
             if (currentWV != activeWV) {
                 activeWV = nil;
                 wvImage = nil;
@@ -5248,23 +5526,24 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
             }
         }
 
+        if (popup && !wvImage) return false;
         NSImageView *standIn = nil;
         if (wvImage && activeWV) {
             standIn = [[NSImageView alloc] initWithFrame:activeWV.frame];
             standIn.imageScaling = NSImageScaleAxesIndependently;
             standIn.image = wvImage;
             activeWV.hidden = YES;
-            [ctrl.webViewContainer addSubview:standIn];
+            [activeWV.superview addSubview:standIn];
         }
 
-        [ctrl.rootView layoutSubtreeIfNeeded];
-        [ctrl.window displayIfNeeded];
+        [root layoutSubtreeIfNeeded];
+        [window displayIfNeeded];
 
-        NSRect bounds = ctrl.rootView.bounds;
-        NSBitmapImageRep *rep = [ctrl.rootView bitmapImageRepForCachingDisplayInRect:bounds];
+        NSRect bounds = root.bounds;
+        NSBitmapImageRep *rep = [root bitmapImageRepForCachingDisplayInRect:bounds];
         BOOL ok = NO;
         if (rep) {
-            [ctrl.rootView cacheDisplayInRect:bounds toBitmapImageRep:rep];
+            [root cacheDisplayInRect:bounds toBitmapImageRep:rep];
             NSData *pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             if (pngData) {
                 NSString *outPath = [NSString stringWithUTF8String:output_png_path];
@@ -5274,12 +5553,18 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
 
         if (standIn) {
             [standIn removeFromSuperview];
-        }
-        if (activeWV) {
             activeWV.hidden = NO;
         }
         return ok;
     }
+}
+
+bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
+    return ssCaptureContentPNG(win_id, false, output_png_path);
+}
+
+bool ss_macos_capture_popup_png(uint64_t win_id, const char *output_png_path) {
+    return ssCaptureContentPNG(win_id, true, output_png_path);
 }
 
 void ss_macos_schedule_smoke_window_capture(uint64_t win_id, const char *output_png_path) {
