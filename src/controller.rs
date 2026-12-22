@@ -1291,12 +1291,6 @@ impl AppController {
         overlay: ActiveOverlay,
     ) -> Vec<PlatformEffect> {
         let default_mode = VaultConnectionMode::from_persisted(&self.persisted);
-        if let Some(session) = self.sessions.get_mut(&window_id)
-            && overlay != ActiveOverlay::VaultUnlockSheet
-        {
-            session.clear_pending_two_factor();
-            session.vault_needs_two_factor = false;
-        }
         let session = self.sessions.entry(window_id).or_default();
         if overlay == ActiveOverlay::VaultUnlockSheet
             && (session.overlay != ActiveOverlay::VaultUnlockSheet
@@ -1310,7 +1304,28 @@ impl AppController {
         session.overlay = overlay;
         session.pending_delete_workspace_id = None;
         session.overlay_error = None;
-        vec![PlatformEffect::SyncWindowUi { window_id }]
+        if overlay == ActiveOverlay::VaultUnlockSheet {
+            vec![PlatformEffect::SyncWindowUi { window_id }]
+        } else {
+            self.cancel_unlock_and_sync(window_id)
+        }
+    }
+
+    fn cancel_unlock_and_sync(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.clear_pending_two_factor();
+            session.vault_needs_two_factor = false;
+        }
+        if self
+            .active_vault_unlock_job
+            .as_ref()
+            .is_some_and(|job| job.window_id == window_id)
+        {
+            self.active_vault_unlock_job = None;
+            self.sync_all_windows_effects()
+        } else {
+            vec![PlatformEffect::SyncWindowUi { window_id }]
+        }
     }
 
     pub fn open_workspace_sheet(
@@ -1330,19 +1345,12 @@ impl AppController {
             if session.pending_delete_workspace_id.is_some() {
                 session.pending_delete_workspace_id = None;
             } else {
-                if session.overlay == ActiveOverlay::VaultUnlockSheet {
-                    if self
-                        .active_vault_unlock_job
-                        .as_ref()
-                        .is_some_and(|job| job.window_id == window_id)
-                    {
-                        self.active_vault_unlock_job = None;
-                    }
-                    session.clear_pending_two_factor();
-                    session.vault_needs_two_factor = false;
-                }
+                let was_unlock_sheet = session.overlay == ActiveOverlay::VaultUnlockSheet;
                 session.overlay = ActiveOverlay::None;
                 session.overlay_error = None;
+                if was_unlock_sheet {
+                    return self.cancel_unlock_and_sync(window_id);
+                }
             }
         }
         vec![PlatformEffect::SyncWindowUi { window_id }]
@@ -2741,6 +2749,55 @@ mod tests {
             ScrollPosition::new(0.0, 840.0),
             "window close flushed latest scroll offset immediately"
         );
+    }
+
+    fn assert_unlock_cancel_syncs_both_windows(next: ActiveOverlay) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let owner = WindowId(1);
+        let other = WindowId(2);
+        ctrl.create_and_open_workspace(owner, "Personal", None);
+        for win in [owner, other] {
+            ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
+        }
+        let (_, _, _, started) = ctrl
+            .begin_vault_unlock(
+                owner,
+                "http://127.0.0.1:9123",
+                "alice@example.com",
+                "master-pw".to_owned(),
+            )
+            .unwrap();
+        for win in [owner, other] {
+            assert!(started.contains(&PlatformEffect::SyncWindowUi { window_id: win }));
+            let vm = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+            assert_eq!(vm.active_overlay, "vault_unlock_sheet");
+            assert!(vm.vault.is_unlocking);
+        }
+
+        let effects = if next == ActiveOverlay::None {
+            ctrl.dismiss_overlay(owner)
+        } else {
+            ctrl.open_overlay(owner, next)
+        };
+        for win in [owner, other] {
+            assert!(effects.contains(&PlatformEffect::SyncWindowUi { window_id: win }));
+        }
+        let vm = ctrl.build_window_view_model(other, 1280.0, 800.0).unwrap();
+        assert_eq!(vm.active_overlay, "vault_unlock_sheet");
+        assert!(!vm.vault.is_unlocking);
+    }
+
+    #[test]
+    fn dismiss_unlock_syncs_both_windows() {
+        assert_unlock_cancel_syncs_both_windows(ActiveOverlay::None);
+    }
+
+    #[test]
+    fn replace_unlock_syncs_both_windows() {
+        assert_unlock_cancel_syncs_both_windows(ActiveOverlay::WorkspaceSheet);
     }
 
     #[test]
