@@ -116,7 +116,9 @@ pub enum SidebarEntrySpec {
     StackedTab,
 }
 
-/// Deterministic layout of the 44px top toolbar, left vertical tab sidebar, and right `WebView` pane.
+/// Full-height sidebar and right-hand page toolbar above the `WebView`.
+/// Frames use top-left window content coordinates except for rows, rails and
+/// the pinned divider, which are local to the scrolling tab document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChromeLayout {
     pub toolbar_rect: RectF,
@@ -273,17 +275,11 @@ impl ChromeLayout {
         let header_h = f64::from(SIDEBAR_HEADER_HEIGHT_PX);
         let footer_h = f64::from(SIDEBAR_FOOTER_HEIGHT_PX);
 
-        let toolbar_rect = RectF::new(0.0, 0.0, w, toolbar_h);
-        let sidebar_rect = RectF::new(0.0, toolbar_h, sidebar_w, (h - toolbar_h).max(0.0));
-        let sidebar_header_rect = RectF::new(0.0, toolbar_h, sidebar_w, header_h);
-        let sidebar_footer_rect =
-            RectF::new(0.0, (h - footer_h).max(toolbar_h), sidebar_w, footer_h);
-        let webview_rect = RectF::new(
-            sidebar_w,
-            toolbar_h,
-            (w - sidebar_w).max(0.0),
-            (h - toolbar_h).max(0.0),
-        );
+        let sidebar_rect = RectF::new(0.0, 0.0, sidebar_w, h);
+        let sidebar_header_rect = RectF::new(0.0, 0.0, sidebar_w, header_h);
+        let sidebar_footer_rect = RectF::new(0.0, h - footer_h, sidebar_w, footer_h);
+        let toolbar_rect = RectF::new(sidebar_w, 0.0, w - sidebar_w, toolbar_h);
+        let webview_rect = RectF::new(sidebar_w, toolbar_h, toolbar_rect.width, h - toolbar_h);
 
         let pad_x = 8.0;
         let nav_size = ICON_BUTTON_SIZE;
@@ -291,7 +287,7 @@ impl ChromeLayout {
         let group_gap = 8.0;
         let ctrl_y = (toolbar_h - nav_size) * 0.5;
 
-        let back_button = RectF::new(pad_x, ctrl_y, nav_size, nav_size);
+        let back_button = RectF::new(toolbar_rect.x + pad_x, ctrl_y, nav_size, nav_size);
         let forward_button = RectF::new(back_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
         let reload_stop_button =
             RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
@@ -888,24 +884,31 @@ mod tests {
     ) {
         assert_eq!(
             layout.toolbar_rect,
-            RectF::new(0.0, 0.0, w, f64::from(TOOLBAR_HEIGHT_PX)),
-            "toolbar is exact 44px single top row"
+            RectF::new(expected_sidebar_w, 0.0, w - expected_sidebar_w, 44.0)
         );
         assert_eq!(
             layout.sidebar_rect,
-            RectF::new(
-                0.0,
-                f64::from(TOOLBAR_HEIGHT_PX),
-                expected_sidebar_w,
-                h - f64::from(TOOLBAR_HEIGHT_PX)
-            ),
-            "left sidebar occupies x=0..{expected_sidebar_w} below 44px toolbar"
+            RectF::new(0.0, 0.0, expected_sidebar_w, h)
         );
         assert_eq!(
             layout.sidebar_header_rect,
-            RectF::new(0.0, f64::from(TOOLBAR_HEIGHT_PX), expected_sidebar_w, 42.0),
-            "left sidebar top Workspace header is 42px tall"
+            RectF::new(0.0, 0.0, expected_sidebar_w, 44.0)
         );
+        for button in [layout.workspace_select_button, layout.workspace_add_button] {
+            assert!((30.0..=32.0).contains(&button.height));
+            assert_eq!(button.y + button.height / 2.0, 22.0);
+        }
+        for control in [
+            layout.back_button,
+            layout.forward_button,
+            layout.reload_stop_button,
+            layout.address_bar,
+            layout.vault_button,
+            layout.hamburger_button,
+        ] {
+            assert!(control.x >= expected_sidebar_w && control.right() <= w);
+            assert!(control.y >= 0.0 && control.bottom() <= 44.0);
+        }
         assert_eq!(
             layout.sidebar_footer_rect,
             RectF::new(0.0, h - 36.0, expected_sidebar_w, 36.0),
@@ -925,11 +928,11 @@ mod tests {
             layout.back_button.right() <= layout.forward_button.x
                 && layout.forward_button.right() <= layout.reload_stop_button.x
                 && layout.reload_stop_button.right() < layout.address_bar.x
-                && layout.address_bar.width >= 400.0
+                && layout.address_bar.width >= 360.0
                 && layout.address_bar.right() < layout.vault_button.x
                 && (layout.vault_button.width - 30.0).abs() < 0.01
                 && (layout.vault_button.height - 30.0).abs() < 0.01
-                && layout.address_bar.width >= w - 200.0
+                && layout.address_bar.width >= layout.toolbar_rect.width - 200.0
                 && layout.hamburger_button.right() <= w - 8.0 + 0.01,
             "toolbar controls ordered cleanly without Workspace button"
         );

@@ -1779,6 +1779,44 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
 }
 
+fn verify_chrome(
+    win: WindowId,
+    width: f64,
+    height: f64,
+    expect_candidates: bool,
+) -> Result<(), String> {
+    use crate::ui_state::RectF;
+
+    let vm = with_controller(|c| c.build_window_view_model(win, width, height))
+        .flatten()
+        .ok_or("missing chrome view model")?;
+    let sidebar = vm.sidebar_rect;
+    let toolbar = vm.toolbar_rect;
+    let page = vm.webview_rect;
+    let left = crate::theme::sidebar_width_for_window(width);
+    let right_width = width - left;
+    if sidebar != RectF::new(0.0, 0.0, left, height).into()
+        || vm.sidebar_header_rect != RectF::new(0.0, 0.0, left, 44.0).into()
+        || toolbar != RectF::new(left, 0.0, right_width, 44.0).into()
+        || page != RectF::new(left, 44.0, right_width, height - 44.0).into()
+        || (vm.active_overlay == "vault_candidate_popover") != expect_candidates
+        || vm.address_rect.width < 360.0
+    {
+        return Err(format!(
+            "invalid chrome at {width}x{height}: {sidebar:?} {toolbar:?} {page:?}"
+        ));
+    }
+    let json = serde_json::to_vec(&vm).map_err(|e| e.to_string())?;
+    let model = CString::new(json).map_err(|e| e.to_string())?;
+    // SAFETY: Synchronous main-thread probe with a live NUL-terminated view model.
+    if !unsafe { super::ss_macos_window_check_chrome(win.0, model.as_ptr()) } {
+        return Err(format!(
+            "native chrome frames or hit targets failed at {width}x{height}"
+        ));
+    }
+    Ok(())
+}
+
 fn capture_vault_matrix(win: WindowId, env: &mut SmokeEnv, state: &str) -> Result<(), String> {
     for (theme, name) in [(ThemeMode::Yuki, "yuki"), (ThemeMode::Sumi, "sumi")] {
         execute_effects(with_controller_mut(|c| c.set_theme_mode(theme)).unwrap_or_default());
@@ -1788,7 +1826,14 @@ fn capture_vault_matrix(win: WindowId, env: &mut SmokeEnv, state: &str) -> Resul
                 ss_macos_window_set_content_size(win.0, f64::from(w), f64::from(h));
             }
             sync_window_ui_now(win);
-            capture_png(win, env, &format!("{name}-{state}-toolbar-{w}x{h}.png"))?;
+            let candidates = state == "candidates";
+            verify_chrome(win, f64::from(w), f64::from(h), candidates)?;
+            let filename = if candidates && name == "sumi" && w == 1280 {
+                "sumi-vault-candidates.png".to_owned()
+            } else {
+                format!("{name}-{state}-toolbar-{w}x{h}.png")
+            };
+            capture_png(win, env, &filename)?;
         }
     }
     Ok(())
@@ -3411,7 +3456,7 @@ fn phase_verify_autofill_and_origin_guard(
     if !preferred_ranked_first {
         return Err("preferred Workspace folder candidate was not ranked first".into());
     }
-    capture_png(win_work, env, "sumi-vault-candidates.png")?;
+    capture_vault_matrix(win_work, env, "candidates")?;
 
     execute_effects(
         with_controller_mut(|c| c.select_autofill_candidate(win_work, "cipher-work"))
@@ -4563,6 +4608,7 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
                 ss_macos_window_set_content_size(w.0, width, height);
             }
             sync_window_ui_now(w);
+            verify_chrome(w, width, height, false)?;
             settings_probe(w, 17)?;
             capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
             settings_probe(w, 18)?;

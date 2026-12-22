@@ -160,6 +160,7 @@ unsafe extern "C" {
     );
 
     pub(crate) fn ss_macos_window_active_webview_is_loading(win_id: u64) -> bool;
+    fn ss_macos_window_check_chrome(win_id: u64, view_model_json: *const c_char) -> bool;
     pub(crate) fn ss_macos_window_sidebar_scroll_offset_y(win_id: u64) -> f64;
     pub(crate) fn ss_macos_window_workspace_select_menu_titles_json(win_id: u64) -> *mut c_char;
     pub(crate) fn ss_macos_window_invoke_workspace_select_menu_item(

@@ -899,8 +899,9 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         para.alignment = (self.leadingIcon == SSIconNone && self.trailingIcon == SSIconNone)
             ? NSTextAlignmentCenter
             : NSTextAlignmentLeft;
-        NSFontWeight titleWeight = self.selectedChoice ? NSFontWeightSemibold : NSFontWeightMedium;
-        NSFont *font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:titleWeight];
+        BOOL workspace = self.leadingIcon == SSIconWorkspace;
+        NSFontWeight titleWeight = (workspace || self.selectedChoice) ? NSFontWeightSemibold : NSFontWeightMedium;
+        NSFont *font = [NSFont monospacedDigitSystemFontOfSize:(workspace ? 14.0 : 12.5) weight:titleWeight];
         NSDictionary *attrs = @{
             NSFontAttributeName: font,
             NSForegroundColorAttributeName: fgColor,
@@ -3337,10 +3338,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
         _window.contentView = _rootView;
 
         CGFloat initSidebarW = bounds.size.width >= 960.0 ? 224.0 : 188.0;
-        _toolbarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bounds.size.width, 44.0)];
-        _sidebarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 44.0, initSidebarW, MAX(0.0, bounds.size.height - 44.0))];
-        _sidebarHeaderView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, initSidebarW, 42.0)];
-        _sidebarFooterView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, MAX(0.0, bounds.size.height - 44.0 - 36.0), initSidebarW, 36.0)];
+        _toolbarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(initSidebarW, 0.0, bounds.size.width - initSidebarW, 44.0)];
+        _sidebarView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, initSidebarW, bounds.size.height)];
+        _sidebarHeaderView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, 0.0, initSidebarW, 44.0)];
+        _sidebarFooterView = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, MAX(0.0, bounds.size.height - 36.0), initSidebarW, 36.0)];
         [_sidebarView addSubview:_sidebarHeaderView];
         [_sidebarView addSubview:_sidebarFooterView];
 
@@ -3884,17 +3885,17 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     }
 
     NSDictionary *nav = vm[@"navigation"];
-    self.backButton.frame = ssRectFromDict(vm[@"back_rect"]);
+    self.backButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"back_rect"]) fromView:self.rootView];
     self.backButton.palette = p;
     self.backButton.enabled = [nav[@"can_go_back"] boolValue];
     [self.backButton setNeedsDisplay:YES];
 
-    self.forwardButton.frame = ssRectFromDict(vm[@"forward_rect"]);
+    self.forwardButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"forward_rect"]) fromView:self.rootView];
     self.forwardButton.palette = p;
     self.forwardButton.enabled = [nav[@"can_go_forward"] boolValue];
     [self.forwardButton setNeedsDisplay:YES];
 
-    self.reloadStopButton.frame = ssRectFromDict(vm[@"reload_stop_rect"]);
+    self.reloadStopButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"reload_stop_rect"]) fromView:self.rootView];
     self.reloadStopButton.palette = p;
     self.reloadStopButton.leadingIcon = [nav[@"reload_shows_stop"] boolValue] ? SSIconStop : SSIconReload;
     [self.reloadStopButton setNeedsDisplay:YES];
@@ -3933,14 +3934,14 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
     NSString *addrText = [vm[@"address_text"] isKindOfClass:[NSString class]] ? vm[@"address_text"] : @"";
     self.syncedAddressText = addrText;
-    self.addressBox.frame = ssRectFromDict(vm[@"address_rect"]);
+    self.addressBox.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_rect"]) fromView:self.rootView];
     if (activeTabChanged || ![self.addressBox isFieldFocused]) {
         [self.addressBox setCommittedTextValue:addrText];
     }
     [self.addressBox applyPalette:p];
 
     NSDictionary *vaultDict = vm[@"vault"];
-    self.vaultButton.frame = ssRectFromDict(vm[@"vault_rect"]);
+    self.vaultButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"vault_rect"]) fromView:self.rootView];
     self.vaultButton.palette = p;
     BOOL unlocked = [vaultDict[@"is_unlocked"] boolValue];
     self.vaultButton.leadingIcon = unlocked ? SSIconKey : SSIconShield;
@@ -3960,7 +3961,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     self.vaultButton.menu = vaultMenu;
     [self.vaultButton setNeedsDisplay:YES];
 
-    self.hamburgerButton.frame = ssRectFromDict(vm[@"hamburger_rect"]);
+    self.hamburgerButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"hamburger_rect"]) fromView:self.rootView];
     self.hamburgerButton.palette = p;
     self.hamburgerButton.updateHighlight = [vm[@"hamburger_update_highlight"] boolValue];
     self.hamburgerButton.accessibilityLabel = self.hamburgerButton.updateHighlight ? @"設定（更新あり）" : @"設定";
@@ -4906,7 +4907,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 - (void)buildCandidatePopoverInBackdropWithVm:(NSDictionary *)vm {
     SSPalette *p = self.palette;
     NSArray<NSDictionary *> *candidates = [vm[@"candidates"] isKindOfClass:[NSArray class]] ? vm[@"candidates"] : @[];
-    NSRect vaultRect = ssRectFromDict(vm[@"vault_rect"]);
+    NSRect vaultRect = [self.vaultButton convertRect:self.vaultButton.bounds toView:self.overlayBackdrop];
     NSSize rootSz = self.rootView.bounds.size;
 
     NSUInteger count = MAX((NSUInteger)1, candidates.count);
@@ -4920,8 +4921,8 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     CGFloat cardH = 46.0 + scrollH + 14.0;
 
     CGFloat cardX = MAX(12.0, MIN(rootSz.width - cardW - 12.0,
-                                  vaultRect.origin.x + vaultRect.size.width - cardW));
-    NSRect cardRect = NSMakeRect(cardX, 48.0, cardW, cardH);
+                                  NSMaxX(vaultRect) - cardW));
+    NSRect cardRect = NSMakeRect(cardX, NSMaxY(vaultRect) + 7.0, cardW, cardH);
 
     SSSurfaceBandView *card = [[SSSurfaceBandView alloc] initWithFrame:cardRect];
     card.fillColor = p.surfaceRaised;
@@ -6481,6 +6482,50 @@ static bool ssInvokeMenuByTitleOrRep(NSMenu *menu, NSString *target) {
         }
     }
     return false;
+}
+
+bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !view_model_json) return false;
+        NSData *data = [NSData dataWithBytes:view_model_json length:strlen(view_model_json)];
+        NSDictionary *vm = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![vm isKindOfClass:NSDictionary.class]) return false;
+
+        NSView *root = ctrl.rootView;
+        NSView *page = [vm[@"settings_open"] boolValue] ? ctrl.settingsScroll : ctrl.webViewContainer;
+        if (page.hidden || !NSEqualRects(page.frame, ssRectFromDict(vm[@"webview_rect"])) ||
+            !NSEqualRects(ctrl.sidebarView.frame, ssRectFromDict(vm[@"sidebar_rect"])) ||
+            !NSEqualRects(ctrl.toolbarView.frame, ssRectFromDict(vm[@"toolbar_rect"])) ||
+            (!ctrl.toastView.hidden && !NSContainsRect(page.frame, ctrl.toastView.frame))) {
+            return false;
+        }
+
+        if ([vm[@"active_overlay"] isEqual:@"vault_candidate_popover"]) {
+            NSRect card = ctrl.overlayBackdrop.cardView.frame;
+            NSRect vault = ssRectFromDict(vm[@"vault_rect"]);
+            return !ctrl.overlayBackdrop.hidden && NSContainsRect(page.frame, card) &&
+                   NSMaxX(card) == NSMaxX(vault) && NSMinY(card) == NSMinY(page.frame);
+        }
+
+        NSDictionary<NSString *, NSView *> *controls = @{
+            @"back_rect": ctrl.backButton, @"forward_rect": ctrl.forwardButton,
+            @"reload_stop_rect": ctrl.reloadStopButton, @"address_rect": ctrl.addressBox,
+            @"vault_rect": ctrl.vaultButton, @"hamburger_rect": ctrl.hamburgerButton,
+            @"workspace_select_rect": ctrl.workspaceSelectButton,
+            @"workspace_add_rect": ctrl.workspaceAddButton, @"new_tab_rect": ctrl.addTabButton
+        };
+        for (NSString *key in controls) {
+            NSView *control = controls[key];
+            NSRect expected = ssRectFromDict(vm[key]);
+            if (!NSEqualRects([control convertRect:control.bounds toView:root], expected)) return false;
+            // hitTest: expects coordinates in the receiver's superview.
+            NSPoint center = NSMakePoint(NSMidX(expected), NSMidY(expected));
+            NSView *hit = [root hitTest:[root convertPoint:center toView:root.superview]];
+            if (hit != control && ![hit isDescendantOf:control]) return false;
+        }
+        return true;
+    }
 }
 
 double ss_macos_window_sidebar_scroll_offset_y(uint64_t win_id) {
