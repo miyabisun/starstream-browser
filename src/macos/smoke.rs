@@ -24,9 +24,8 @@ use uuid::Uuid;
 use crate::{
     controller::AppController,
     macos::{
-        SMOKE_CAPTURE_WINDOW_PNG_ENV, execute_effects, install_runtime,
-        perform_live_verified_autofill, shutdown_runtime_now, ss_macos_app_init,
-        ss_macos_app_teardown, ss_macos_capture_window_png,
+        execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
+        ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
         ss_macos_find_running_app_by_executable, ss_macos_finish_launching_count,
         ss_macos_has_active_state_flush_timer, ss_macos_is_observing_appearance,
         ss_macos_nsapp_browser_window_count, ss_macos_open_window_count, ss_macos_pid_is_alive,
@@ -1724,23 +1723,28 @@ impl Drop for OpenAppCleanupGuard {
             unsafe {
                 let _ = ss_macos_terminate_and_wait_pid(self.known_pid, 1_500);
             }
+            pump_ms(25);
         }
-        let mut pid = 0_i32;
-        // SAFETY: Lookup by canonical executable path inside temporary smoke directory.
-        while unsafe {
-            ss_macos_find_running_app_by_executable(
-                self.canon_exe.as_ptr(),
-                &raw mut pid,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } && pid > 0
-        {
+        for _ in 0..8 {
+            let mut pid = 0_i32;
+            // SAFETY: Lookup by canonical executable path inside temporary smoke directory.
+            let found = unsafe {
+                ss_macos_find_running_app_by_executable(
+                    self.canon_exe.as_ptr(),
+                    &raw mut pid,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if !found || pid <= 0 {
+                break;
+            }
             // SAFETY: Terminate leftover test `.app` instance.
             unsafe {
                 let _ = ss_macos_terminate_and_wait_pid(pid, 1_500);
             }
+            pump_ms(25);
         }
     }
 }
@@ -1878,12 +1882,19 @@ fn verify_open_a_app_bundle_launch(
     };
 
     let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle")?;
-    let state_env = format!("STARSTREAM_STATE_PATH={}", state_path.display());
-    let png_env = format!("{SMOKE_CAPTURE_WINDOW_PNG_ENV}={}", png_path.display());
+    let state_str = state_path.to_str().ok_or("non-UTF-8 state_path")?;
+    let png_str = png_path.to_str().ok_or("non-UTF-8 png_path")?;
     let _ = run_checked_cmd(
         "/usr/bin/open",
         &[
-            "-n", "-a", bundle_str, "--env", &state_env, "--env", &png_env,
+            "-n",
+            "-a",
+            bundle_str,
+            "--args",
+            "--state",
+            state_str,
+            "--smoke-capture-window-png",
+            png_str,
         ],
     )?;
 
@@ -2039,8 +2050,11 @@ fn verify_bare_binary_direct_launch(
     let _ = fs::remove_file(&png_path);
 
     let child = Command::new(bare_bin)
-        .env("STARSTREAM_STATE_PATH", &state_path)
-        .env(SMOKE_CAPTURE_WINDOW_PNG_ENV, &png_path)
+        .arg("--state")
+        .arg(&state_path)
+        .arg("--smoke-capture-window-png")
+        .arg(&png_path)
+        .env_remove("STARSTREAM_STATE_PATH")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2159,24 +2173,39 @@ fn poll_bare_child_ready(
 
 fn terminate_and_reap_bare_child(child_opt: Option<Child>, pid: i32) -> Result<bool, String> {
     let Some(mut child) = child_opt else {
-        return Ok(false);
+        return Err("missing bare binary child process handle".into());
     };
     // SAFETY: Requests clean Cocoa quit via `NSRunningApplication.terminate`.
-    unsafe {
-        let _ = ss_macos_request_terminate_running_app(pid);
+    let requested = unsafe { ss_macos_request_terminate_running_app(pid) };
+    if !requested {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "failed to request graceful termination for bare binary pid {pid}"
+        ));
     }
     let deadline = Instant::now() + Duration::from_millis(2_500);
-    let mut reaped = false;
+    let mut exit_status = None;
     while Instant::now() < deadline {
         pump_ms(25);
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            reaped = true;
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            exit_status = Some(status);
             break;
         }
     }
-    if !reaped {
+    let Some(status) = exit_status else {
         let _ = child.kill();
         let _ = child.wait();
+        return Err(format!(
+            "bare binary pid {pid} timed out waiting for graceful termination"
+        ));
+    };
+    if !status.success() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "bare binary pid {pid} exited with non-zero status on graceful quit: {status}"
+        ));
     }
     // SAFETY: Verifies reaped child PID is no longer present in OS process table.
     let gone = unsafe { !ss_macos_pid_is_alive(pid) };
@@ -2186,48 +2215,100 @@ fn terminate_and_reap_bare_child(child_opt: Option<Child>, pid: i32) -> Result<b
     Ok(true)
 }
 
+fn run_headless_probe_with_timeout(
+    policy: &str,
+    exe: &Path,
+    state_path: &Path,
+    timeout: Duration,
+    label: &str,
+) -> Result<(Option<i32>, String), String> {
+    let mut child = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", policy])
+        .arg(exe)
+        .arg("--state")
+        .arg(state_path)
+        .env_remove("STARSTREAM_STATE_PATH")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{label} failed to spawn: {e}"))?;
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("{label} try_wait failed: {e}"))?
+        {
+            exit_status = Some(status);
+            break;
+        }
+        pump_ms(20);
+    }
+
+    let Some(status) = exit_status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(reader) = stderr_reader {
+            let _ = reader.join();
+        }
+        return Err(format!(
+            "{label} timed out after {}ms and required SIGKILL",
+            timeout.as_millis()
+        ));
+    };
+
+    let stderr_text = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    Ok((status.code(), stderr_text))
+}
+
 fn verify_headless_rejection_guard(
     temp_dir: &Path,
     app_exe: &Path,
     bare_bin: &Path,
 ) -> Result<HeadlessGuardMetrics, String> {
+    const HEADLESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
     let bundled_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active"))"#;
     let bare_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.mapdb"))"#;
 
     let bundled_state = temp_dir.join("headless-bundled-state.json");
-    let bundled_out = Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", bundled_policy])
-        .arg(app_exe)
-        .arg("--state")
-        .arg(&bundled_state)
-        .output()
-        .map_err(|e| format!("headless bundled check failed to spawn: {e}"))?;
-    let bundled_stderr = String::from_utf8_lossy(&bundled_out.stderr);
-    let bundled_code = bundled_out.status.code();
+    let (bundled_code, bundled_stderr) = run_headless_probe_with_timeout(
+        bundled_policy,
+        app_exe,
+        &bundled_state,
+        HEADLESS_PROBE_TIMEOUT,
+        "headless bundled check",
+    )?;
     let bundled_ok = bundled_code == Some(1) && bundled_stderr.contains("WindowServer unavailable");
     if !bundled_ok {
         return Err(format!(
-            "headless bundled check unexpected result (status={}): {}",
-            bundled_out.status,
+            "headless bundled check unexpected result (code={bundled_code:?}): {}",
             bundled_stderr.trim()
         ));
     }
 
     let bare_state = temp_dir.join("headless-bare-state.json");
-    let bare_out = Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", bare_policy])
-        .arg(bare_bin)
-        .arg("--state")
-        .arg(&bare_state)
-        .output()
-        .map_err(|e| format!("headless bare check failed to spawn: {e}"))?;
-    let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
-    let bare_code = bare_out.status.code();
+    let (bare_code, bare_stderr) = run_headless_probe_with_timeout(
+        bare_policy,
+        bare_bin,
+        &bare_state,
+        HEADLESS_PROBE_TIMEOUT,
+        "headless bare check",
+    )?;
     let bare_ok = bare_code == Some(1) && bare_stderr.contains("WindowServer unavailable");
     if !bare_ok {
         return Err(format!(
-            "headless bare check unexpected result (status={}): {}",
-            bare_out.status,
+            "headless bare check unexpected result (code={bare_code:?}): {}",
             bare_stderr.trim()
         ));
     }

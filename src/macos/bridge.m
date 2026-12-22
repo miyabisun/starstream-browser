@@ -3120,8 +3120,13 @@ static bool ssHasQuartzGuiSession(void) {
     if (session == NULL) {
         return false;
     }
-    CFBooleanRef loginDone = CFDictionaryGetValue(session, kCGSessionLoginDoneKey);
-    bool ok = (loginDone == NULL) || CFBooleanGetValue(loginDone);
+    CFTypeRef loginDone = CFDictionaryGetValue(session, kCGSessionLoginDoneKey);
+    bool isLoginDone = (loginDone != NULL) &&
+                       (CFGetTypeID(loginDone) == CFBooleanGetTypeID()) &&
+                       CFBooleanGetValue((CFBooleanRef)loginDone);
+    bool ok = isLoginDone ||
+              (loginDone == NULL) ||
+              (CFDictionaryGetValue(session, kCGSessionUserIDKey) != NULL);
     CFRelease(session);
     return ok;
 }
@@ -3985,7 +3990,12 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
             return false;
         }
         [ctrl.window displayIfNeeded];
-        ss_macos_pump_runloop_ms(60);
+        if (!gAppLoopRunning) {
+            ss_macos_pump_runloop_ms(60);
+            if (gWindows[@(win_id)] != ctrl) {
+                return false;
+            }
+        }
 
         WKWebView *activeWV = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
         NSImage *wvImage = nil;
@@ -4009,7 +4019,16 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
             }
-            wvImage = captured;
+            if (gWindows[@(win_id)] != ctrl) {
+                return false;
+            }
+            WKWebView *currentWV = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
+            if (currentWV != activeWV) {
+                activeWV = nil;
+                wvImage = nil;
+            } else {
+                wvImage = captured;
+            }
         }
 
         NSImageView *standIn = nil;
@@ -4081,6 +4100,13 @@ void ss_macos_schedule_smoke_window_capture(uint64_t win_id, const char *output_
     }
 }
 
+bool ss_macos_pid_is_alive(int32_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    return (kill((pid_t)pid, 0) == 0) || (errno == EPERM);
+}
+
 bool ss_macos_find_running_app_by_executable(
     const char *canonical_exe_path,
     int32_t *out_pid,
@@ -4101,7 +4127,10 @@ bool ss_macos_find_running_app_by_executable(
         }
         pid_t selfPid = [NSProcessInfo processInfo].processIdentifier;
         for (NSRunningApplication *app in [NSWorkspace.sharedWorkspace runningApplications]) {
-            if (app.processIdentifier == selfPid || app.isTerminated) {
+            if (app.processIdentifier <= 0 ||
+                app.processIdentifier == selfPid ||
+                app.isTerminated ||
+                !ss_macos_pid_is_alive((int32_t)app.processIdentifier)) {
                 continue;
             }
             NSString *candidate = [[app.executableURL URLByResolvingSymlinksInPath] path];
@@ -4191,13 +4220,6 @@ bool ss_macos_query_onscreen_window_for_pid(
     }
 }
 
-bool ss_macos_pid_is_alive(int32_t pid) {
-    if (pid <= 0) {
-        return false;
-    }
-    return (kill((pid_t)pid, 0) == 0) || (errno == EPERM);
-}
-
 bool ss_macos_request_terminate_running_app(int32_t pid) {
     @autoreleasepool {
         if (pid <= 0) {
@@ -4213,7 +4235,10 @@ bool ss_macos_request_terminate_running_app(int32_t pid) {
 
 bool ss_macos_terminate_and_wait_pid(int32_t pid, uint32_t timeout_ms) {
     @autoreleasepool {
-        if (pid <= 0 || !ss_macos_pid_is_alive(pid)) {
+        if (pid <= 0) {
+            return false;
+        }
+        if (!ss_macos_pid_is_alive(pid)) {
             return true;
         }
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
@@ -4227,17 +4252,18 @@ bool ss_macos_terminate_and_wait_pid(int32_t pid, uint32_t timeout_ms) {
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
         }
-        if (ss_macos_pid_is_alive(pid)) {
-            if (app && !app.isTerminated) {
-                [app forceTerminate];
-            }
-            kill((pid_t)pid, SIGKILL);
-            NSDate *hardDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
-            while ([hardDeadline timeIntervalSinceNow] > 0.0 && ss_macos_pid_is_alive(pid)) {
-                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
-            }
+        if (!ss_macos_pid_is_alive(pid)) {
+            return true;
         }
-        return !ss_macos_pid_is_alive(pid);
+        if (app && !app.isTerminated) {
+            [app forceTerminate];
+        }
+        kill((pid_t)pid, SIGKILL);
+        NSDate *hardDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+        while ([hardDeadline timeIntervalSinceNow] > 0.0 && ss_macos_pid_is_alive(pid)) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
+        }
+        return false;
     }
 }

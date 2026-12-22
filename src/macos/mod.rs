@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     ffi::{CStr, CString, c_char},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     thread,
 };
@@ -26,7 +26,6 @@ use crate::{
 };
 
 const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
-pub(crate) const SMOKE_CAPTURE_WINDOW_PNG_ENV: &str = "STARSTREAM_SMOKE_WINDOW_PNG";
 
 // SAFETY: These C symbols are compiled into `libstarstream_macos_bridge.a` from `src/macos/bridge.m`
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
@@ -264,7 +263,7 @@ pub(crate) fn take_owned_cstring(ptr: *mut c_char) -> Option<String> {
     Some(text)
 }
 
-pub fn run_native_app(state_path: PathBuf) -> Result<(), String> {
+pub fn run_native_app(state_path: PathBuf, smoke_capture_png: Option<&Path>) -> Result<(), String> {
     // SAFETY: Main thread initialization of `NSApplication` and menus before entering the run loop.
     let initialized = unsafe { ss_macos_app_init() };
     if !initialized {
@@ -285,8 +284,8 @@ pub fn run_native_app(state_path: PathBuf) -> Result<(), String> {
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
 
-    if let Some(capture_cstr) = std::env::var_os(SMOKE_CAPTURE_WINDOW_PNG_ENV)
-        .filter(|p| !p.is_empty())
+    if let Some(capture_cstr) = smoke_capture_png
+        .filter(|p| !p.as_os_str().is_empty())
         .and_then(|p| CString::new(p.to_string_lossy().as_bytes()).ok())
         && let Some(first_win) =
             with_controller(AppController::open_window_ids).and_then(|ids| ids.into_iter().next())

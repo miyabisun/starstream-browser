@@ -167,6 +167,7 @@ pub enum CliAction {
     },
     RunApp {
         state_path: PathBuf,
+        smoke_capture_png: Option<PathBuf>,
     },
 }
 
@@ -464,11 +465,30 @@ pub fn default_state_path() -> PathBuf {
 pub fn cli_usage_text() -> &'static str {
     "Usage: starstream-browser [OPTIONS]\n\n\
      Options:\n  \
-       --state <PATH>         Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
-       --smoke-verify <DIR>   Run automated macOS UI & isolation verification into <DIR>\n  \
-       --print-info-plist     Print macOS Starstream.app Info.plist XML to stdout\n  \
-       -V, --version          Print version and exit\n  \
-       -h, --help             Print this help message and exit"
+       --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
+       --smoke-verify <DIR>                Run automated macOS UI & isolation verification into <DIR>\n  \
+       --smoke-capture-window-png <PATH>   Capture initial macOS window screenshot to <PATH> (.png)\n  \
+       --print-info-plist                  Print macOS Starstream.app Info.plist XML to stdout\n  \
+       -V, --version                       Print version and exit\n  \
+       -h, --help                          Print this help message and exit"
+}
+
+fn validate_smoke_capture_png_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--smoke-capture-window-png path cannot be empty".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("--smoke-capture-window-png path cannot contain NUL bytes".into());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("--smoke-capture-window-png path must be a .png file, not a directory".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+        return Err("--smoke-capture-window-png path must end with .png".into());
+    }
+    Ok(path)
 }
 
 pub fn parse_cli_args<I, S>(
@@ -485,6 +505,7 @@ where
 
     let mut explicit_state: Option<PathBuf> = None;
     let mut smoke_out_dir: Option<PathBuf> = None;
+    let mut smoke_capture_png: Option<PathBuf> = None;
 
     while let Some(raw_arg) = iter.next() {
         let arg = raw_arg.as_ref();
@@ -512,6 +533,14 @@ where
                 }
                 smoke_out_dir = Some(PathBuf::from(trimmed));
             }
+            "--smoke-capture-window-png" => {
+                let Some(val) = iter.next() else {
+                    return Err(
+                        "--smoke-capture-window-png requires a .png file path argument".into(),
+                    );
+                };
+                smoke_capture_png = Some(validate_smoke_capture_png_path(val.as_ref())?);
+            }
             // macOS LaunchServices may pass `-psn_<id>` when launching a `.app` bundle.
             other if other.starts_with("-psn_") => {}
             other => {
@@ -521,6 +550,9 @@ where
     }
 
     if let Some(out_dir) = smoke_out_dir {
+        if smoke_capture_png.is_some() {
+            return Err("--smoke-verify and --smoke-capture-window-png cannot be combined".into());
+        }
         return Ok(CliAction::SmokeVerify {
             out_dir,
             state_path: explicit_state,
@@ -530,7 +562,10 @@ where
     let state_path = explicit_state
         .or_else(|| env_state_path.filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or(default_state_path);
-    Ok(CliAction::RunApp { state_path })
+    Ok(CliAction::RunApp {
+        state_path,
+        smoke_capture_png,
+    })
 }
 
 fn escape_plist_xml(raw: &str) -> String {
@@ -931,7 +966,8 @@ mod tests {
             )
             .unwrap(),
             CliAction::RunApp {
-                state_path: mac_path.clone()
+                state_path: mac_path.clone(),
+                smoke_capture_png: None,
             },
             "macOS LaunchServices -psn_ argument ignored cleanly"
         );
@@ -949,6 +985,74 @@ mod tests {
                 && plist.contains("<string>0.1.0</string>"),
             "generated Info.plist must target macOS 14.0+ and match package version: {plist}"
         );
+    }
+
+    #[test]
+    fn validates_smoke_capture_window_png_cli_option() {
+        let mac_path = default_state_path_from_env("macos", Some(Path::new("/Users/alice")), None);
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "-psn_0_98765",
+                    "--state",
+                    "/tmp/app-state.json",
+                    "--smoke-capture-window-png",
+                    "/tmp/launch-window.png"
+                ],
+                None,
+                mac_path.clone()
+            )
+            .unwrap(),
+            CliAction::RunApp {
+                state_path: PathBuf::from("/tmp/app-state.json"),
+                smoke_capture_png: Some(PathBuf::from("/tmp/launch-window.png")),
+            },
+            "--smoke-capture-window-png with valid .png path parsed into RunApp"
+        );
+
+        for invalid_args in [
+            vec!["starstream-browser", "--smoke-capture-window-png"],
+            vec!["starstream-browser", "--smoke-capture-window-png", ""],
+            vec!["starstream-browser", "--smoke-capture-window-png", "   "],
+            vec![
+                "starstream-browser",
+                "--smoke-capture-window-png",
+                "/tmp/no-extension",
+            ],
+            vec![
+                "starstream-browser",
+                "--smoke-capture-window-png",
+                "/tmp/wrong-ext.jpg",
+            ],
+            vec![
+                "starstream-browser",
+                "--smoke-capture-window-png",
+                "/tmp/upper.PNG",
+            ],
+            vec![
+                "starstream-browser",
+                "--smoke-capture-window-png",
+                "/tmp/.png",
+            ],
+            vec![
+                "starstream-browser",
+                "--smoke-capture-window-png",
+                "/tmp/dir.png/",
+            ],
+            vec![
+                "starstream-browser",
+                "--smoke-verify",
+                "/tmp/out",
+                "--smoke-capture-window-png",
+                "/tmp/shot.png",
+            ],
+        ] {
+            assert!(
+                parse_cli_args(&invalid_args, None, mac_path.clone()).is_err(),
+                "invalid --smoke-capture-window-png args must return Err: {invalid_args:?}"
+            );
+        }
     }
 
     fn build_minimal_png(width: u32, height: u32, include_iend: bool) -> Vec<u8> {
