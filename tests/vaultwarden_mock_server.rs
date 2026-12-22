@@ -27,15 +27,10 @@ struct MockAccountFixture {
 }
 
 fn build_personal_cipher(user_key: &SymmetricKey) -> SyncCipher {
-    let per_cipher_key = SymmetricKey {
-        enc: [0x77; 32],
-        mac: Some([0x88; 32]),
-    };
-    let mut per_cipher_raw = Vec::with_capacity(64);
-    per_cipher_raw.extend_from_slice(&per_cipher_key.enc);
-    per_cipher_raw.extend_from_slice(per_cipher_key.mac.as_ref().expect("cipher mac"));
+    let per_cipher_key = SymmetricKey::aes256_cbc_hmac([0x77; 32], [0x88; 32]);
     let enc_per_cipher_key =
-        encrypt_type2(&per_cipher_raw, &[0x03; 16], user_key).expect("enc cipher key");
+        encrypt_type2(&per_cipher_key.to_encoded_bytes(), &[0x03; 16], user_key)
+            .expect("enc cipher key");
 
     SyncCipher {
         id: "cipher-personal".into(),
@@ -131,14 +126,9 @@ fn build_fixture(email: &str, master_password: &str, kdf: KdfConfig) -> MockAcco
     let expected_hash = derive_master_password_hash(&master_key, master_password);
     let stretched = stretch_master_key(&master_key);
 
-    let user_key = SymmetricKey {
-        enc: [0x21; 32],
-        mac: Some([0x42; 32]),
-    };
-    let mut user_key_raw = Vec::with_capacity(64);
-    user_key_raw.extend_from_slice(&user_key.enc);
-    user_key_raw.extend_from_slice(user_key.mac.as_ref().expect("mac"));
-    let enc_user_key = encrypt_type2(&user_key_raw, &[0x01; 16], &stretched).expect("enc user key");
+    let user_key = SymmetricKey::aes256_cbc_hmac([0x21; 32], [0x42; 32]);
+    let enc_user_key =
+        encrypt_type2(&user_key.to_encoded_bytes(), &[0x01; 16], &stretched).expect("enc user key");
 
     let mut rng = rand::rng();
     let rsa_priv = PrivateKey::new(&mut rng, 2048).expect("rsa keygen");
@@ -147,15 +137,9 @@ fn build_fixture(email: &str, master_password: &str, kdf: KdfConfig) -> MockAcco
     let enc_priv_key =
         encrypt_type2(rsa_der.as_bytes(), &[0x02; 16], &user_key).expect("enc rsa priv");
 
-    let org_key = SymmetricKey {
-        enc: [0x55; 32],
-        mac: Some([0x66; 32]),
-    };
-    let mut org_raw = Vec::with_capacity(64);
-    org_raw.extend_from_slice(&org_key.enc);
-    org_raw.extend_from_slice(org_key.mac.as_ref().expect("org mac"));
+    let org_key = SymmetricKey::aes256_cbc_hmac([0x55; 32], [0x66; 32]);
     let enc_org_bytes = rsa_pub
-        .encrypt(&mut rng, Oaep::<Sha1>::new(), &org_raw)
+        .encrypt(&mut rng, Oaep::<Sha1>::new(), &org_key.to_encoded_bytes())
         .expect("rsa oaep encrypt");
     let enc_org_key = format!("4.{}", B64.encode(enc_org_bytes));
 
@@ -208,6 +192,7 @@ fn build_fixture(email: &str, master_password: &str, kdf: KdfConfig) -> MockAcco
             email: email.into(),
             key: Some(enc_user_key),
             private_key: Some(enc_priv_key),
+            account_keys: None,
             organizations: vec![SyncOrganization {
                 id: "org-starstream".into(),
                 key: Some(enc_org_key),
@@ -477,8 +462,8 @@ fn rejects_non_loopback_plaintext_http_vaultwarden_server() {
         "remote plaintext HTTP Vaultwarden URL must be rejected"
     );
     assert!(
-        VaultwardenClient::new("https://vault.sis.jp").is_ok(),
-        "default HTTPS Vaultwarden URL is accepted"
+        VaultwardenClient::new("https://vault.bitwarden.com").is_ok(),
+        "default HTTPS Bitwarden URL is accepted"
     );
 }
 
@@ -510,10 +495,7 @@ fn unlocks_argon2id_when_token_and_sync_omit_kdf_and_matches_schemeless_uris() {
 
     // Also attach a schemeless Login URI (`portal.example.co.jp/login` and `localhost:3000/dev`)
     // encrypted under the user key `[0x21; 32]` / `[0x42; 32]` used in `build_fixture`.
-    let user_key = SymmetricKey {
-        enc: [0x21; 32],
-        mac: Some([0x42; 32]),
-    };
+    let user_key = SymmetricKey::aes256_cbc_hmac([0x21; 32], [0x42; 32]);
     sync_payload.ciphers.push(SyncCipher {
         id: "cipher-schemeless".into(),
         cipher_type: 1,
@@ -583,5 +565,120 @@ fn unlocks_argon2id_when_token_and_sync_omit_kdf_and_matches_schemeless_uris() {
     assert_eq!(
         localhost_candidates[0].item.cipher_id, "cipher-schemeless",
         "matched schemeless loopback cipher"
+    );
+}
+
+fn assert_bitwarden_client_headers(headers: &std::collections::HashMap<String, String>) -> bool {
+    let client_name = headers.get("bitwarden-client-name").map(String::as_str);
+    let client_ver = headers.get("bitwarden-client-version").map(String::as_str);
+    let dev_type = headers.get("device-type").map(String::as_str);
+    let ua = headers.get("user-agent").map_or("", String::as_str);
+    client_name == Some("desktop")
+        && client_ver == Some("2026.11.5")
+        && matches!(dev_type, Some("6" | "7" | "8"))
+        && ua.contains("Mozilla/5.0")
+        && ua.contains("Chrome/")
+}
+
+#[test]
+fn sends_desktop_client_version_headers_and_stable_device_id_against_vaultwarden_1_38_server() {
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let fixture = Arc::new(build_fixture(
+        "HeaderCheck@Example.com",
+        "header-master-pass",
+        kdf,
+    ));
+    let expected_device_id = uuid::Uuid::new_v4();
+    let expected_dev_str = expected_device_id.to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let fixture_bg = Arc::clone(&fixture);
+
+    let server_handle = thread::spawn(move || {
+        let mut observed_device_ids = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read req line");
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            let (method, path) = (parts[0].to_owned(), parts[1].to_owned());
+
+            let mut content_len = 0_usize;
+            let mut headers = std::collections::HashMap::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    let trimmed = val.trim().to_owned();
+                    if lower == "content-length" {
+                        content_len = trimmed.parse().unwrap_or(0);
+                    }
+                    headers.insert(lower, trimmed);
+                }
+            }
+
+            let mut body = vec![0_u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).expect("read body");
+            }
+            let body_str = String::from_utf8_lossy(&body);
+
+            let (status, resp_body) = if assert_bitwarden_client_headers(&headers) {
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/identity/accounts/prelogin") => {
+                        ("200 OK", fixture_bg.prelogin_json.clone())
+                    }
+                    ("POST", "/identity/connect/token") => {
+                        let params: std::collections::HashMap<String, String> =
+                            url::form_urlencoded::parse(body_str.as_bytes())
+                                .into_owned()
+                                .collect();
+                        if let Some(did) = params.get("deviceIdentifier") {
+                            observed_device_ids.push(did.clone());
+                        }
+                        ("200 OK", fixture_bg.token_json.clone())
+                    }
+                    ("GET", "/api/sync") => ("200 OK", fixture_bg.sync_json.clone()),
+                    _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+                }
+            } else {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"version_header_missing","error_description":"No client version header found"}"#.to_owned(),
+                )
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        observed_device_ids
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = VaultwardenClient::new_with_device_id(&base_url, expected_device_id).unwrap();
+    let mut vault = VaultwardenVault::new();
+    let count = vault
+        .unlock(
+            &client,
+            "HeaderCheck@Example.com",
+            Zeroizing::new("header-master-pass".into()),
+            None,
+        )
+        .expect("unlock must succeed against Vaultwarden 1.38+ requiring Bitwarden-Client-Version");
+    assert_eq!(count, 2, "2 active Login items decrypted");
+    let observed_ids = server_handle.join().expect("join mock server");
+    assert_eq!(
+        observed_ids,
+        vec![expected_dev_str],
+        "connect/token must send persisted vault_device_id"
     );
 }

@@ -19,9 +19,51 @@ use crate::{
         resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
     },
     url_input::normalize_user_input,
-    vaultwarden::{MatchedVaultItem, VaultError, VaultwardenClient, VaultwardenVault},
+    vaultwarden::{
+        BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, MatchedVaultItem,
+        VaultError, VaultwardenClient, VaultwardenVault,
+    },
     workspace::{WindowId, WindowRect, WorkspaceWindowAction},
 };
+
+/// Connection target mode selected in the Bitwarden unlock sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultConnectionMode {
+    #[default]
+    Us,
+    Eu,
+    Custom,
+}
+
+impl VaultConnectionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Us => "us",
+            Self::Eu => "eu",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Eu,
+            2 => Self::Custom,
+            _ => Self::Us,
+        }
+    }
+
+    pub const fn from_persisted(state: &PersistedBrowserState) -> Self {
+        if state.use_custom_server {
+            Self::Custom
+        } else {
+            match state.bitwarden_region {
+                BitwardenRegion::Us => Self::Us,
+                BitwardenRegion::Eu => Self::Eu,
+            }
+        }
+    }
+}
 
 /// Imperative side effects executed by the native OS shell (`AppKit` + `WKWebView` on macOS).
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +160,7 @@ struct WindowUiSession {
     overlay: ActiveOverlay,
     pending_delete_workspace_id: Option<Uuid>,
     overlay_error: Option<String>,
+    vault_connection_mode: Option<VaultConnectionMode>,
     vault_needs_two_factor: bool,
     status_notice: Option<StatusNotice>,
 }
@@ -219,6 +262,8 @@ pub struct VaultStatusViewModel {
     pub tier: String,
     pub is_unlocked: bool,
     pub is_unlocking: bool,
+    pub connection_mode: String,
+    pub custom_server_url: String,
     pub server_url: String,
     pub email: String,
     pub item_count: usize,
@@ -294,7 +339,7 @@ pub struct WindowViewModel {
     pub candidates: Vec<VaultCandidateViewModel>,
 }
 
-/// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Vaultwarden.
+/// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
     state_path: PathBuf,
     persisted: PersistedBrowserState,
@@ -302,7 +347,7 @@ pub struct AppController {
     system_appearance: SystemAppearance,
     vault: VaultwardenVault,
     vault_unlock_seq: u64,
-    active_vault_unlock_job: Option<(u64, WindowId)>,
+    active_vault_unlock_job: Option<(u64, WindowId, VaultConnectionMode)>,
     next_window_seq: u64,
     sessions: BTreeMap<WindowId, WindowUiSession>,
 }
@@ -482,7 +527,7 @@ impl AppController {
     pub fn handle_window_closed(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
         if self
             .active_vault_unlock_job
-            .is_some_and(|(_, wid)| wid == window_id)
+            .is_some_and(|(_, wid, _)| wid == window_id)
         {
             self.active_vault_unlock_job = None;
         }
@@ -826,7 +871,14 @@ impl AppController {
         window_id: WindowId,
         overlay: ActiveOverlay,
     ) -> Vec<PlatformEffect> {
+        let default_mode = VaultConnectionMode::from_persisted(&self.persisted);
         let session = self.sessions.entry(window_id).or_default();
+        if overlay == ActiveOverlay::VaultUnlockSheet
+            && (session.overlay != ActiveOverlay::VaultUnlockSheet
+                || session.vault_connection_mode.is_none())
+        {
+            session.vault_connection_mode = Some(default_mode);
+        }
         session.overlay = overlay;
         session.pending_delete_workspace_id = None;
         session.overlay_error = None;
@@ -841,7 +893,7 @@ impl AppController {
                 if session.overlay == ActiveOverlay::VaultUnlockSheet
                     && self
                         .active_vault_unlock_job
-                        .is_some_and(|(_, wid)| wid == window_id)
+                        .is_some_and(|(_, wid, _)| wid == window_id)
                 {
                     self.active_vault_unlock_job = None;
                 }
@@ -1007,28 +1059,67 @@ impl AppController {
         self.open_overlay(window_id, target)
     }
 
-    pub fn begin_vault_unlock(
+    pub fn select_vault_connection_mode(
         &mut self,
         window_id: WindowId,
-        server_url: &str,
+        mode: VaultConnectionMode,
+    ) -> Vec<PlatformEffect> {
+        if self.active_vault_unlock_job.is_some() {
+            return Vec::new();
+        }
+        let session = self.sessions.entry(window_id).or_default();
+        session.vault_connection_mode = Some(mode);
+        session.overlay_error = None;
+        session.vault_needs_two_factor = false;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn begin_vault_unlock_with_mode(
+        &mut self,
+        window_id: WindowId,
+        mode: VaultConnectionMode,
+        custom_server_url: &str,
         email: &str,
         master_password_is_empty: bool,
     ) -> Result<(u64, VaultwardenClient, Vec<PlatformEffect>), Vec<PlatformEffect>> {
         if self.active_vault_unlock_job.is_some() {
             return Err(Vec::new());
         }
-        let client = match VaultwardenClient::new(server_url) {
-            Ok(c) => c,
-            Err(err) => {
-                let session = self.sessions.entry(window_id).or_default();
-                session.overlay = ActiveOverlay::VaultUnlockSheet;
-                session.overlay_error = Some(format!("サーバー URL を確認してください: {err}"));
-                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+        let target_url = match mode {
+            VaultConnectionMode::Us => BITWARDEN_US_VAULT_URL,
+            VaultConnectionMode::Eu => BITWARDEN_EU_VAULT_URL,
+            VaultConnectionMode::Custom => {
+                let trimmed = custom_server_url.trim();
+                if trimmed.is_empty() {
+                    let session = self.sessions.entry(window_id).or_default();
+                    session.overlay = ActiveOverlay::VaultUnlockSheet;
+                    session.vault_connection_mode = Some(mode);
+                    session.overlay_error = Some(
+                        "独自サーバーの URL を入力してください（例: https://vault.example.com）"
+                            .into(),
+                    );
+                    return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+                }
+                trimmed
             }
         };
+
+        let client =
+            match VaultwardenClient::new_with_device_id(target_url, self.persisted.vault_device_id)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let session = self.sessions.entry(window_id).or_default();
+                    session.overlay = ActiveOverlay::VaultUnlockSheet;
+                    session.vault_connection_mode = Some(mode);
+                    session.overlay_error = Some(err.user_facing_message());
+                    return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+                }
+            };
         if email.trim().is_empty() || master_password_is_empty {
             let session = self.sessions.entry(window_id).or_default();
             session.overlay = ActiveOverlay::VaultUnlockSheet;
+            session.vault_connection_mode = Some(mode);
             session.overlay_error =
                 Some("メールアドレスとマスターパスワードを入力してください".into());
             return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
@@ -1036,12 +1127,37 @@ impl AppController {
 
         self.vault_unlock_seq = self.vault_unlock_seq.saturating_add(1);
         let job_id = self.vault_unlock_seq;
-        self.active_vault_unlock_job = Some((job_id, window_id));
+        self.active_vault_unlock_job = Some((job_id, window_id, mode));
 
         let session = self.sessions.entry(window_id).or_default();
         session.overlay = ActiveOverlay::VaultUnlockSheet;
+        session.vault_connection_mode = Some(mode);
         session.overlay_error = None;
         Ok((job_id, client, self.sync_all_windows_effects()))
+    }
+
+    pub fn begin_vault_unlock(
+        &mut self,
+        window_id: WindowId,
+        server_url: &str,
+        email: &str,
+        master_password_is_empty: bool,
+    ) -> Result<(u64, VaultwardenClient, Vec<PlatformEffect>), Vec<PlatformEffect>> {
+        let normalized = server_url.trim().trim_end_matches('/');
+        let mode = if normalized.eq_ignore_ascii_case(BITWARDEN_US_VAULT_URL) {
+            VaultConnectionMode::Us
+        } else if normalized.eq_ignore_ascii_case(BITWARDEN_EU_VAULT_URL) {
+            VaultConnectionMode::Eu
+        } else {
+            VaultConnectionMode::Custom
+        };
+        self.begin_vault_unlock_with_mode(
+            window_id,
+            mode,
+            server_url,
+            email,
+            master_password_is_empty,
+        )
     }
 
     pub fn execute_vault_unlock_work(
@@ -1061,7 +1177,7 @@ impl AppController {
         email: &str,
         result: Result<(VaultwardenVault, String, usize), VaultError>,
     ) -> Vec<PlatformEffect> {
-        let Some((active_id, window_id)) = self.active_vault_unlock_job else {
+        let Some((active_id, window_id, mode)) = self.active_vault_unlock_job else {
             return Vec::new();
         };
         if active_id != job_id {
@@ -1073,8 +1189,21 @@ impl AppController {
             Ok((unlocked_vault, clean_server_url, count)) => {
                 self.vault.lock();
                 self.vault = unlocked_vault;
-                self.persisted.vaultwarden_server_url = clean_server_url;
-                self.persisted.vaultwarden_email = Some(email.trim().to_owned());
+                match mode {
+                    VaultConnectionMode::Us => {
+                        self.persisted.bitwarden_region = BitwardenRegion::Us;
+                        self.persisted.use_custom_server = false;
+                    }
+                    VaultConnectionMode::Eu => {
+                        self.persisted.bitwarden_region = BitwardenRegion::Eu;
+                        self.persisted.use_custom_server = false;
+                    }
+                    VaultConnectionMode::Custom => {
+                        self.persisted.use_custom_server = true;
+                        self.persisted.custom_server_url = Some(clean_server_url);
+                    }
+                }
+                self.persisted.bitwarden_email = Some(email.trim().to_owned());
                 self.persist();
 
                 if self
@@ -1086,10 +1215,11 @@ impl AppController {
                     let session = self.sessions.entry(window_id).or_default();
                     session.overlay = ActiveOverlay::None;
                     session.overlay_error = None;
+                    session.vault_connection_mode = Some(mode);
                     session.vault_needs_two_factor = false;
                     session.status_notice = Some(StatusNotice {
                         tone: StatusTone::Success,
-                        message: format!("Vault を解錠しました ({count} 件のログイン項目)"),
+                        message: format!("Bitwarden を解錠しました ({count} 件のログイン項目)"),
                     });
                 }
                 self.sync_all_windows_effects()
@@ -1104,7 +1234,8 @@ impl AppController {
                     let session = self.sessions.entry(window_id).or_default();
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
                     session.vault_needs_two_factor = true;
-                    session.overlay_error = Some("二要素認証コードを入力してください".into());
+                    session.overlay_error =
+                        Some(VaultError::TwoFactorRequired.user_facing_message());
                 }
                 self.sync_all_windows_effects()
             }
@@ -1117,11 +1248,38 @@ impl AppController {
                 {
                     let session = self.sessions.entry(window_id).or_default();
                     session.overlay = ActiveOverlay::VaultUnlockSheet;
-                    session.overlay_error = Some(format!("解錠できませんでした: {err}"));
+                    session.overlay_error = Some(format!(
+                        "解錠できませんでした: {}",
+                        err.user_facing_message()
+                    ));
                 }
                 self.sync_all_windows_effects()
             }
         }
+    }
+
+    pub fn submit_vault_unlock_with_mode(
+        &mut self,
+        window_id: WindowId,
+        mode: VaultConnectionMode,
+        custom_server_url: &str,
+        email: &str,
+        master_password: Zeroizing<String>,
+        two_factor_code: Option<&str>,
+    ) -> Vec<PlatformEffect> {
+        let (job_id, client, _) = match self.begin_vault_unlock_with_mode(
+            window_id,
+            mode,
+            custom_server_url,
+            email,
+            master_password.is_empty(),
+        ) {
+            Ok(started) => started,
+            Err(fx) => return fx,
+        };
+        let work_res =
+            Self::execute_vault_unlock_work(&client, email, master_password, two_factor_code);
+        self.complete_vault_unlock(job_id, email, work_res)
     }
 
     pub fn submit_vault_unlock(
@@ -1156,7 +1314,11 @@ impl AppController {
             }
         }
         if let Some(win_id) = caller_window_id {
-            self.set_window_notice(win_id, StatusTone::Success, "Vault を施錠しました".into());
+            self.set_window_notice(
+                win_id,
+                StatusTone::Success,
+                "Bitwarden を施錠しました".into(),
+            );
         }
         self.sync_all_windows_effects()
     }
@@ -1341,6 +1503,7 @@ impl AppController {
         let vault_vm = self.build_vault_status_vm(
             vault_ctrl.label,
             vault_ctrl.tier,
+            session.vault_connection_mode,
             session.vault_needs_two_factor,
         );
         let candidates = Self::build_candidate_view_models(&matched);
@@ -1429,6 +1592,7 @@ impl AppController {
         &self,
         label: String,
         tier: ButtonTier,
+        session_mode: Option<VaultConnectionMode>,
         needs_two_factor: bool,
     ) -> VaultStatusViewModel {
         let tier_str = match tier {
@@ -1437,20 +1601,31 @@ impl AppController {
             ButtonTier::Quiet => "quiet",
             ButtonTier::Destructive => "destructive",
         };
+        let mode =
+            session_mode.unwrap_or_else(|| VaultConnectionMode::from_persisted(&self.persisted));
+        let target_server = match mode {
+            VaultConnectionMode::Us => BITWARDEN_US_VAULT_URL,
+            VaultConnectionMode::Eu => BITWARDEN_EU_VAULT_URL,
+            VaultConnectionMode::Custom => {
+                self.persisted.custom_server_url.as_deref().unwrap_or("")
+            }
+        };
         VaultStatusViewModel {
             label,
             tier: tier_str.into(),
             is_unlocked: self.vault.is_unlocked(),
             is_unlocking: self.active_vault_unlock_job.is_some(),
+            connection_mode: mode.as_str().into(),
+            custom_server_url: self.persisted.custom_server_url.clone().unwrap_or_default(),
             server_url: self
                 .vault
                 .unlocked_server_url()
-                .unwrap_or(&self.persisted.vaultwarden_server_url)
+                .unwrap_or(target_server)
                 .to_owned(),
             email: self
                 .vault
                 .unlocked_email()
-                .or(self.persisted.vaultwarden_email.as_deref())
+                .or(self.persisted.bitwarden_email.as_deref())
                 .unwrap_or("")
                 .to_owned(),
             item_count: self.vault.item_count(),
@@ -1909,5 +2084,116 @@ mod tests {
             late_fx.is_empty(),
             "cancelled unlock job result must be discarded cleanly"
         );
+    }
+
+    fn assert_custom_server_url_validation(ctrl: &mut AppController, win: WindowId) {
+        ctrl.select_vault_connection_mode(win, VaultConnectionMode::Custom);
+        let vm_custom = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(vm_custom.vault.connection_mode, "custom");
+        assert!(
+            vm_custom.overlay_error.is_none(),
+            "switching connection mode clears previous error"
+        );
+
+        for (bad_url, expected_keyword) in [
+            ("   ", "独自サーバー"),
+            ("http://vault.example.com", "HTTPS"),
+        ] {
+            assert!(
+                ctrl.begin_vault_unlock_with_mode(
+                    win,
+                    VaultConnectionMode::Custom,
+                    bad_url,
+                    "selfhost@example.com",
+                    false
+                )
+                .is_err(),
+                "invalid custom server URL {bad_url:?} must be rejected"
+            );
+            let vm_err = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+            assert!(
+                vm_err
+                    .overlay_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_keyword),
+                "expected {expected_keyword} in {:?}",
+                vm_err.overlay_error
+            );
+        }
+    }
+
+    #[test]
+    fn switches_bitwarden_us_eu_and_custom_server_modes_with_validation_and_stable_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let initial_device_id = ctrl.persisted().vault_device_id;
+
+        ctrl.open_overlay(win, ActiveOverlay::VaultUnlockSheet);
+        let vm_us = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(vm_us.vault.connection_mode, "us");
+        assert_eq!(vm_us.vault.custom_server_url, "");
+        assert_eq!(vm_us.vault.server_url, "https://vault.bitwarden.com");
+
+        ctrl.select_vault_connection_mode(win, VaultConnectionMode::Eu);
+        let vm_eu = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(vm_eu.vault.connection_mode, "eu");
+        assert_eq!(vm_eu.vault.server_url, "https://vault.bitwarden.eu");
+
+        let (eu_job, eu_client, _) = ctrl
+            .begin_vault_unlock_with_mode(win, VaultConnectionMode::Eu, "", "eu@example.com", false)
+            .expect("EU cloud mode must not require custom server URL");
+        assert_eq!(eu_client.server_url(), "https://vault.bitwarden.eu");
+        assert_eq!(eu_client.device_id(), initial_device_id.to_string());
+        ctrl.complete_vault_unlock(
+            eu_job,
+            "eu@example.com",
+            Err(VaultError::ClientVersionRejected(
+                "version_header_missing".into(),
+            )),
+        );
+        let vm_ver_err = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert!(
+            vm_ver_err
+                .overlay_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("クライアントバージョン"),
+            "version error surfaces clear Japanese message instead of wrong password"
+        );
+
+        assert_custom_server_url_validation(&mut ctrl, win);
+
+        let (cust_job, cust_client, _) = ctrl
+            .begin_vault_unlock_with_mode(
+                win,
+                VaultConnectionMode::Custom,
+                "https://vault.example.com/",
+                "selfhost@example.com",
+                false,
+            )
+            .expect("HTTPS custom server starts unlock");
+        assert_eq!(cust_client.server_url(), "https://vault.example.com");
+        assert_eq!(cust_client.device_id(), initial_device_id.to_string());
+        ctrl.complete_vault_unlock(
+            cust_job,
+            "selfhost@example.com",
+            Ok((
+                VaultwardenVault::new(),
+                "https://vault.example.com".into(),
+                4,
+            )),
+        );
+
+        let reloaded = AppController::load_from_disk(state_path, SystemAppearance::Dark);
+        assert!(reloaded.persisted().use_custom_server);
+        assert_eq!(
+            reloaded.persisted().custom_server_url.as_deref(),
+            Some("https://vault.example.com")
+        );
+        assert_eq!(reloaded.persisted().vault_device_id, initial_device_id);
     }
 }

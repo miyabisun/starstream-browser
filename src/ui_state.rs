@@ -184,7 +184,7 @@ pub fn resolve_vault_toolbar_control(
 
     if !is_unlocked {
         return VaultToolbarControl {
-            label: "Vault 解錠".to_owned(),
+            label: "Bitwarden 解錠".to_owned(),
             tier: if allow_primary {
                 ButtonTier::Primary
             } else {
@@ -196,7 +196,7 @@ pub fn resolve_vault_toolbar_control(
 
     if candidate_count == 0 {
         return VaultToolbarControl {
-            label: "Vault".to_owned(),
+            label: "Bitwarden".to_owned(),
             tier: ButtonTier::Secondary,
             show_manage_quiet_button: false,
         };
@@ -268,7 +268,7 @@ impl ChromeLayout {
             (None, theme_button.x)
         };
 
-        let vault_width = if w >= 1040.0 { 126.0 } else { 116.0 };
+        let vault_width = if w >= 1040.0 { 150.0 } else { 140.0 };
         let vault_button = RectF::new(
             right_anchor_x - group_gap - vault_width,
             ctrl_y,
@@ -626,7 +626,7 @@ pub fn macos_info_plist_xml(version: &str) -> String {
     <key>CFBundleExecutable</key>
     <string>starstream-browser</string>
     <key>CFBundleIdentifier</key>
-    <string>jp.sis.starstream-browser</string>
+    <string>io.github.miyabisun.starstream-browser</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -662,7 +662,7 @@ mod tests {
             ButtonTier::Primary,
             "locked vault button is Primary"
         );
-        assert_eq!(locked.label, "Vault 解錠", "locked vault label");
+        assert_eq!(locked.label, "Bitwarden 解錠", "locked vault label");
         assert!(
             !locked.show_manage_quiet_button,
             "locked state does not need separate manage button"
@@ -674,7 +674,10 @@ mod tests {
             ButtonTier::Secondary,
             "unlocked with 0 matches downgrades to Secondary"
         );
-        assert_eq!(unlocked_zero.label, "Vault", "unlocked zero-match label");
+        assert_eq!(
+            unlocked_zero.label, "Bitwarden",
+            "unlocked zero-match label"
+        );
 
         let unlocked_one = resolve_vault_toolbar_control(true, 1, ActiveOverlay::None);
         assert_eq!(unlocked_one.tier, ButtonTier::Primary, "1 match is Primary");
@@ -756,6 +759,11 @@ mod tests {
                     && layout.reload_stop_button.right() < layout.workspace_button.x
                     && layout.workspace_button.right() < layout.address_bar.x,
                 "left toolbar controls ordered cleanly without overlap"
+            );
+            assert!(
+                layout.vault_button.width >= 140.0,
+                "Bitwarden toolbar button retains >= 140px width without truncating 'Bitwarden 解錠' (got {})",
+                layout.vault_button.width
             );
             assert!(
                 layout.address_bar.width >= 300.0,
@@ -980,10 +988,12 @@ mod tests {
         assert!(
             plist.contains("<key>CFBundleExecutable</key>")
                 && plist.contains("<string>starstream-browser</string>")
+                && plist.contains("<key>CFBundleIdentifier</key>")
+                && plist.contains("<string>io.github.miyabisun.starstream-browser</string>")
                 && plist.contains("<key>LSMinimumSystemVersion</key>")
                 && plist.contains("<string>14.0</string>")
                 && plist.contains("<string>0.1.0</string>"),
-            "generated Info.plist must target macOS 14.0+ and match package version: {plist}"
+            "generated Info.plist must target macOS 14.0+, use public bundle ID, and match package version: {plist}"
         );
     }
 

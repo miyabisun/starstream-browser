@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     autofill::{autofill_function_body, parse_autofill_report_json},
-    controller::{AppController, PlatformEffect, StatusTone, WebViewStateUpdate},
+    controller::{
+        AppController, PlatformEffect, StatusTone, VaultConnectionMode, WebViewStateUpdate,
+    },
     tabs::{ScrollPosition, TabId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
@@ -763,14 +765,25 @@ pub extern "C" fn ss_rust_on_workspace_confirm_delete(win_id: u64, workspace_uui
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_target_select(win_id: u64, mode_code: u32) {
+    let mode = VaultConnectionMode::from_code(mode_code);
+    let effects =
+        with_controller_mut(|ctrl| ctrl.select_vault_connection_mode(WindowId(win_id), mode))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_vault_unlock_submit(
     win_id: u64,
-    server_url: *const c_char,
+    mode_code: u32,
+    custom_server_url: *const c_char,
     email: *const c_char,
     master_password: *const c_char,
     two_factor_code: *const c_char,
 ) {
-    let srv = cstr_to_str(server_url).unwrap_or("").to_owned();
+    let mode = VaultConnectionMode::from_code(mode_code);
+    let srv = cstr_to_str(custom_server_url).unwrap_or("").to_owned();
     let em = cstr_to_str(email).unwrap_or("").to_owned();
     let pw = Zeroizing::new(cstr_to_str(master_password).unwrap_or("").to_owned());
     let tfa = cstr_to_str(two_factor_code)
@@ -778,7 +791,7 @@ pub extern "C" fn ss_rust_on_vault_unlock_submit(
         .map(|s| Zeroizing::new(s.to_owned()));
 
     let Some(begin_res) = with_controller_mut(|ctrl| {
-        ctrl.begin_vault_unlock(WindowId(win_id), &srv, &em, pw.is_empty())
+        ctrl.begin_vault_unlock_with_mode(WindowId(win_id), mode, &srv, &em, pw.is_empty())
     }) else {
         return;
     };

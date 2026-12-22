@@ -29,9 +29,11 @@ extern void ss_rust_on_workspace_select(uint64_t win_id, const char *workspace_u
 extern void ss_rust_on_workspace_request_delete(uint64_t win_id, const char *workspace_uuid);
 extern void ss_rust_on_workspace_cancel_delete(uint64_t win_id);
 extern void ss_rust_on_workspace_confirm_delete(uint64_t win_id, const char *workspace_uuid);
+extern void ss_rust_on_vault_target_select(uint64_t win_id, uint32_t mode_code);
 extern void ss_rust_on_vault_unlock_submit(
     uint64_t win_id,
-    const char *server_url,
+    uint32_t mode_code,
+    const char *custom_server_url,
     const char *email,
     const char *master_password,
     const char *two_factor_code
@@ -459,6 +461,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 // --- Custom 4-tier vector/text button with keyboard accessibility & focus ring ---
 @interface SSButton : NSView
 @property (nonatomic) SSButtonTier tier;
+@property (nonatomic) BOOL selectedChoice;
 @property (nonatomic) SSIconKind leadingIcon;
 @property (nonatomic) SSIconKind trailingIcon;
 @property (nonatomic, copy) NSString *title;
@@ -613,19 +616,38 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
                 break;
             }
             case SSButtonTierSecondary: {
-                [p.surfaceRaised setFill];
-                [bgPath fill];
-                if (self.pressed) {
-                    [p.active setFill];
+                if (self.selectedChoice) {
+                    [p.primarySubtle setFill];
                     [bgPath fill];
-                } else if (self.hovered) {
-                    [p.hover setFill];
+                    if (self.pressed) {
+                        [p.active setFill];
+                        [bgPath fill];
+                    } else if (self.hovered) {
+                        [p.hover setFill];
+                        [bgPath fill];
+                    }
+                    NSBezierPath *selPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.75, 0.75)
+                                                                            xRadius:6.0
+                                                                            yRadius:6.0];
+                    selPath.lineWidth = 1.5;
+                    [p.primary setStroke];
+                    [selPath stroke];
+                    fgColor = p.onSurface;
+                } else {
+                    [p.surfaceRaised setFill];
                     [bgPath fill];
+                    if (self.pressed) {
+                        [p.active setFill];
+                        [bgPath fill];
+                    } else if (self.hovered) {
+                        [p.hover setFill];
+                        [bgPath fill];
+                    }
+                    [p.borderControl setStroke];
+                    bgPath.lineWidth = 1.0;
+                    [bgPath stroke];
+                    fgColor = p.onSurface;
                 }
-                [p.borderControl setStroke];
-                bgPath.lineWidth = 1.0;
-                [bgPath stroke];
-                fgColor = p.onSurface;
                 break;
             }
             case SSButtonTierQuiet: {
@@ -704,7 +726,8 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
         para.alignment = (self.leadingIcon == SSIconNone && self.trailingIcon == SSIconNone)
             ? NSTextAlignmentCenter
             : NSTextAlignmentLeft;
-        NSFont *font = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightMedium];
+        NSFontWeight titleWeight = self.selectedChoice ? NSFontWeightSemibold : NSFontWeightMedium;
+        NSFont *font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:titleWeight];
         NSDictionary *attrs = @{
             NSFontAttributeName: font,
             NSForegroundColorAttributeName: fgColor,
@@ -1353,6 +1376,23 @@ static NSTextField *ssMakeLabel(NSRect frame, NSString *text, CGFloat size, NSFo
     return lbl;
 }
 
+static NSTextField *ssMakeWrappingLabel(NSRect frame, NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *lbl = [[NSTextField alloc] initWithFrame:frame];
+    lbl.stringValue = text ?: @"";
+    lbl.editable = NO;
+    lbl.selectable = NO;
+    lbl.bezeled = NO;
+    lbl.bordered = NO;
+    lbl.drawsBackground = NO;
+    lbl.font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
+    lbl.textColor = color;
+    lbl.usesSingleLineMode = NO;
+    lbl.lineBreakMode = NSLineBreakByWordWrapping;
+    lbl.cell.wraps = YES;
+    lbl.cell.scrollable = NO;
+    return lbl;
+}
+
 static CGFloat ssMeasureBadgeWidth(NSString *text, CGFloat minWidth, CGFloat maxWidth) {
     if (text.length == 0) {
         return minWidth;
@@ -1525,6 +1565,7 @@ static NSArray<NSString *> *ssWebViewObservedKeyPaths(void) {
 @property (nonatomic, strong) SSInputBoxView *vaultEmailInput;
 @property (nonatomic, strong) SSInputBoxView *vaultPasswordInput;
 @property (nonatomic, strong) SSInputBoxView *vaultTwoFactorInput;
+@property (nonatomic, copy) NSString *cachedCustomServerDraft;
 @property (nonatomic) BOOL suppressCloseCallback;
 
 - (instancetype)initWithWindowId:(uint64_t)winId
@@ -1912,7 +1953,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     };
 
     _vaultButton = [[SSButton alloc] initWithFrame:NSZeroRect];
-    _vaultButton.toolTip = @"Vaultwarden 解錠 / 自動入力 (Cmd+Shift+L)";
+    _vaultButton.toolTip = @"Bitwarden 解錠 / 自動入力 (Cmd+Shift+L)";
     _vaultButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultPrimary);
@@ -1921,7 +1962,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     _vaultManageButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _vaultManageButton.tier = SSButtonTierQuiet;
     _vaultManageButton.leadingIcon = SSIconShield;
-    _vaultManageButton.toolTip = @"Vault 状態と施錠 (Cmd+Option+L)";
+    _vaultManageButton.toolTip = @"Bitwarden 状態と施錠 (Cmd+Option+L)";
     _vaultManageButton.hidden = YES;
     _vaultManageButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
@@ -2182,7 +2223,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     NSDictionary *vaultDict = vm[@"vault"];
     self.vaultButton.frame = ssRectFromDict(vm[@"vault_rect"]);
     self.vaultButton.palette = p;
-    self.vaultButton.title = [vaultDict[@"label"] isKindOfClass:[NSString class]] ? vaultDict[@"label"] : @"Vault 解錠";
+    self.vaultButton.title = [vaultDict[@"label"] isKindOfClass:[NSString class]] ? vaultDict[@"label"] : @"Bitwarden 解錠";
     BOOL unlocked = [vaultDict[@"is_unlocked"] boolValue];
     self.vaultButton.leadingIcon = unlocked ? SSIconKey : SSIconVaultLocked;
     NSString *tierStr = vaultDict[@"tier"];
@@ -2345,6 +2386,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         sigObj[@"workspaces"] = vm[@"workspaces"] ?: @[];
     } else if ([overlay isEqualToString:@"vault_unlock_sheet"]) {
         NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+        sigObj[@"mode"] = vd[@"connection_mode"] ?: @"us";
         sigObj[@"needs_2fa"] = vd[@"needs_two_factor"] ?: @NO;
         sigObj[@"unlocking"] = vd[@"is_unlocking"] ?: @NO;
     } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
@@ -2407,6 +2449,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         self.vaultEmailInput = nil;
         self.vaultPasswordInput = nil;
         self.vaultTwoFactorInput = nil;
+        self.cachedCustomServerDraft = nil;
         return;
     }
 
@@ -2421,7 +2464,12 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
     NSString *savedWsName = sameOverlayKind && self.wsNameInput ? (self.wsNameInput.textField.stringValue ?: @"") : @"";
     NSString *savedWsFolder = sameOverlayKind && self.wsFolderInput ? (self.wsFolderInput.textField.stringValue ?: @"") : @"";
-    NSString *savedVaultServer = sameOverlayKind && self.vaultServerInput ? self.vaultServerInput.textField.stringValue : nil;
+    if (sameOverlayKind && self.vaultServerInput) {
+        self.cachedCustomServerDraft = self.vaultServerInput.textField.stringValue ?: @"";
+    } else if (!sameOverlayKind) {
+        self.cachedCustomServerDraft = nil;
+    }
+    NSString *savedVaultServer = sameOverlayKind ? self.cachedCustomServerDraft : nil;
     NSString *savedVaultEmail = sameOverlayKind && self.vaultEmailInput ? self.vaultEmailInput.textField.stringValue : nil;
     NSString *savedVaultPw = sameOverlayKind && self.vaultPasswordInput ? (self.vaultPasswordInput.textField.stringValue ?: @"") : @"";
     NSString *savedVault2fa = sameOverlayKind && self.vaultTwoFactorInput ? (self.vaultTwoFactorInput.textField.stringValue ?: @"") : @"";
@@ -2657,11 +2705,11 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     self.wsNameInput = nameInput;
     y += 40.0;
 
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 15.0), @"優先 Vault フォルダ（任意）", 12.0, NSFontWeightMedium, p.muted)];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 15.0), @"優先 Bitwarden フォルダ（任意）", 12.0, NSFontWeightMedium, p.muted)];
     y += 17.0;
     SSInputBoxView *folderInput = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0) secure:NO];
     folderInput.placeholderText = @"例: Work";
-    folderInput.textField.accessibilityLabel = @"優先 Vault フォルダ";
+    folderInput.textField.accessibilityLabel = @"優先 Bitwarden フォルダ";
     folderInput.textField.stringValue = savedFolder;
     [folderInput applyPalette:p];
     [card addSubview:folderInput];
@@ -2731,17 +2779,35 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
                                 priorFocusKey:(NSString *)priorFocusKey
                                 isInitialOpen:(BOOL)isInitialOpen {
     SSPalette *p = self.palette;
-    NSDictionary *vaultDict = vm[@"vault"];
+    NSDictionary *vaultDict = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+    NSString *connMode = [vaultDict[@"connection_mode"] isKindOfClass:[NSString class]] ? vaultDict[@"connection_mode"] : @"us";
+    BOOL isCustom = [connMode isEqualToString:@"custom"];
     BOOL needs2fa = [vaultDict[@"needs_two_factor"] boolValue];
     BOOL isUnlocking = [vaultDict[@"is_unlocking"] boolValue];
     NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
 
-    CGFloat cardW = 440.0;
-    CGFloat twoFaH = needs2fa ? 60.0 : 0.0;
-    CGFloat errH = (errText.length > 0) ? 38.0 : 0.0;
-    CGFloat cardH = 74.0 + 186.0 + twoFaH + errH + 56.0;
-
     NSSize rootSz = self.rootView.bounds.size;
+    CGFloat cardW = MIN(484.0, rootSz.width - 32.0);
+    CGFloat pad = 20.0;
+    CGFloat innerW = cardW - pad * 2.0;
+
+    CGFloat errBoxH = 0.0;
+    CGFloat errSectionH = 0.0;
+    if (errText.length > 0) {
+        NSDictionary *errAttrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium],
+        };
+        NSRect measured = [errText boundingRectWithSize:NSMakeSize(MAX(120.0, innerW - 20.0), 120.0)
+                                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                             attributes:errAttrs];
+        errBoxH = MAX(30.0, ceil(measured.size.height) + 12.0);
+        errSectionH = errBoxH + 10.0;
+    }
+
+    CGFloat customSrvH = isCustom ? 62.0 : 0.0;
+    CGFloat twoFaH = needs2fa ? 60.0 : 0.0;
+    CGFloat cardH = 72.0 + 60.0 + customSrvH + 124.0 + twoFaH + errSectionH + 54.0;
+
     NSRect cardRect = NSMakeRect(
         floor((rootSz.width - cardW) * 0.5),
         MAX(16.0, floor((rootSz.height - cardH) * 0.5)),
@@ -2757,31 +2823,79 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     self.overlayBackdrop.cardView = card;
     [self.overlayBackdrop addSubview:card];
 
-    CGFloat pad = 20.0;
-    CGFloat innerW = cardW - pad * 2.0;
     CGFloat y = 18.0;
-
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 22.0), @"Vaultwarden 解錠", 16.0, NSFontWeightSemibold, p.onSurface)];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 22.0), @"Bitwarden 解錠", 16.0, NSFontWeightSemibold, p.onSurface)];
     y += 24.0;
     [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 18.0),
                                  @"マスターパスワードと復号鍵はメモリ内のみに保持されます",
                                  12.0, NSFontWeightRegular, p.muted)];
     y += 28.0;
 
-    NSString *initialServer = savedServer ?: ([vaultDict[@"server_url"] isKindOfClass:[NSString class]] ? vaultDict[@"server_url"] : @"https://vault.sis.jp");
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"接続先", 12.0, NSFontWeightMedium, p.muted)];
+    y += 18.0;
+
+    CGFloat segGap = 8.0;
+    CGFloat segW = floor((innerW - segGap * 2.0) / 3.0);
+    CGFloat lastSegW = innerW - (segW + segGap) * 2.0;
+    __weak SSBrowserWindowController *weakSelf = self;
+
+    SSButton *usBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, y, segW, 30.0)];
+    usBtn.tier = SSButtonTierSecondary;
+    usBtn.selectedChoice = [connMode isEqualToString:@"us"];
+    usBtn.title = @"bitwarden.com (US)";
+    usBtn.enabled = !isUnlocking;
+    usBtn.palette = p;
+    usBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_target_select(s.windowId, 0);
+    };
+    [card addSubview:usBtn];
+
+    SSButton *euBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad + segW + segGap, y, segW, 30.0)];
+    euBtn.tier = SSButtonTierSecondary;
+    euBtn.selectedChoice = [connMode isEqualToString:@"eu"];
+    euBtn.title = @"bitwarden.eu (EU)";
+    euBtn.enabled = !isUnlocking;
+    euBtn.palette = p;
+    euBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_target_select(s.windowId, 1);
+    };
+    [card addSubview:euBtn];
+
+    SSButton *customBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad + (segW + segGap) * 2.0, y, lastSegW, 30.0)];
+    customBtn.tier = SSButtonTierSecondary;
+    customBtn.selectedChoice = isCustom;
+    customBtn.title = @"独自サーバー";
+    customBtn.enabled = !isUnlocking;
+    customBtn.palette = p;
+    customBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_target_select(s.windowId, 2);
+    };
+    [card addSubview:customBtn];
+    y += 42.0;
+
+    NSString *persistedCustom = [vaultDict[@"custom_server_url"] isKindOfClass:[NSString class]]
+        ? vaultDict[@"custom_server_url"]
+        : @"";
+    NSString *initialCustomServer = savedServer ?: persistedCustom;
     NSString *initialEmail = savedEmail ?: ([vaultDict[@"email"] isKindOfClass:[NSString class]] ? vaultDict[@"email"] : @"");
 
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"サーバー URL", 12.0, NSFontWeightMedium, p.muted)];
-    y += 18.0;
-    SSInputBoxView *srvBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 32.0) secure:NO];
-    srvBox.placeholderText = @"https://vault.sis.jp";
-    srvBox.textField.accessibilityLabel = @"サーバー URL";
-    srvBox.textField.stringValue = initialServer;
-    srvBox.textField.editable = !isUnlocking;
-    [srvBox applyPalette:p];
-    [card addSubview:srvBox];
-    self.vaultServerInput = srvBox;
-    y += 44.0;
+    SSInputBoxView *srvBox = nil;
+    if (isCustom) {
+        [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"サーバー URL", 12.0, NSFontWeightMedium, p.muted)];
+        y += 18.0;
+        srvBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 32.0) secure:NO];
+        srvBox.placeholderText = @"https://vault.example.com";
+        srvBox.textField.accessibilityLabel = @"サーバー URL";
+        srvBox.textField.stringValue = initialCustomServer;
+        srvBox.textField.editable = !isUnlocking;
+        [srvBox applyPalette:p];
+        [card addSubview:srvBox];
+        self.vaultServerInput = srvBox;
+        y += 44.0;
+    }
 
     [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"メールアドレス", 12.0, NSFontWeightMedium, p.muted)];
     y += 18.0;
@@ -2805,7 +2919,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [pwBox applyPalette:p];
     [card addSubview:pwBox];
     self.vaultPasswordInput = pwBox;
-    y += 44.0;
+    y += 42.0;
 
     if (needs2fa) {
         [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), @"二要素認証コード", 12.0, NSFontWeightMedium, p.muted)];
@@ -2822,29 +2936,31 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     }
 
     if (errText.length > 0) {
-        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0)];
+        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, errBoxH)];
         errBox.fillColor = p.dangerSubtle;
         errBox.boxBorderColor = p.danger;
         errBox.cornerRadius = 6.0;
-        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 6.0, innerW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
+        [errBox addSubview:ssMakeWrappingLabel(NSMakeRect(10.0, 6.0, innerW - 20.0, errBoxH - 12.0),
+                                               errText, 12.0, NSFontWeightMedium, p.danger)];
         [card addSubview:errBox];
-        y += 38.0;
+        y += errSectionH;
     }
 
-    __weak SSBrowserWindowController *weakSelf = self;
+    uint32_t modeCode = [connMode isEqualToString:@"eu"] ? 1 : (isCustom ? 2 : 0);
     void (^submitUnlock)(void) = ^{
         if (isUnlocking) {
             return;
         }
         SSBrowserWindowController *s = weakSelf;
         if (!s) return;
-        NSString *srv = s.vaultServerInput.textField.stringValue ?: @"";
+        NSString *srv = (modeCode == 2 && s.vaultServerInput) ? (s.vaultServerInput.textField.stringValue ?: @"") : @"";
         NSString *em = s.vaultEmailInput.textField.stringValue ?: @"";
         NSString *pw = s.vaultPasswordInput.textField.stringValue ?: @"";
         NSString *tfa = s.vaultTwoFactorInput ? (s.vaultTwoFactorInput.textField.stringValue ?: @"") : @"";
         s.vaultPasswordInput.textField.stringValue = @"";
         ss_rust_on_vault_unlock_submit(
             s.windowId,
+            modeCode,
             srv.UTF8String ?: "",
             em.UTF8String ?: "",
             pw.UTF8String ?: "",
@@ -2852,32 +2968,32 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         );
     };
 
-    srvBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
-    emailBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
-    pwBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
-    srvBox.onEscape = ^{
+    void (^dismissEscape)(void) = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_overlay_dismiss(s.windowId);
     };
-    emailBox.onEscape = srvBox.onEscape;
-    pwBox.onEscape = srvBox.onEscape;
+    if (srvBox) {
+        srvBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
+        srvBox.onEscape = dismissEscape;
+    }
+    emailBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
+    pwBox.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
+    emailBox.onEscape = dismissEscape;
+    pwBox.onEscape = dismissEscape;
     if (self.vaultTwoFactorInput) {
         self.vaultTwoFactorInput.onSubmit = ^(NSString *v) { (void)v; submitUnlock(); };
-        self.vaultTwoFactorInput.onEscape = srvBox.onEscape;
+        self.vaultTwoFactorInput.onEscape = dismissEscape;
     }
 
     CGFloat unlockBtnW = isUnlocking ? 116.0 : 104.0;
-    SSButton *cancelBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW - 12.0 - 96.0, y + 6.0, 96.0, 32.0)];
+    SSButton *cancelBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW - 12.0 - 96.0, y + 4.0, 96.0, 32.0)];
     cancelBtn.tier = SSButtonTierSecondary;
     cancelBtn.title = @"キャンセル";
     cancelBtn.palette = p;
-    cancelBtn.onClick = ^{
-        SSBrowserWindowController *s = weakSelf;
-        if (s) ss_rust_on_overlay_dismiss(s.windowId);
-    };
+    cancelBtn.onClick = dismissEscape;
     [card addSubview:cancelBtn];
 
-    SSButton *unlockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW, y + 6.0, unlockBtnW, 32.0)];
+    SSButton *unlockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - unlockBtnW, y + 4.0, unlockBtnW, 32.0)];
     unlockBtn.tier = SSButtonTierPrimary;
     unlockBtn.leadingIcon = SSIconKey;
     unlockBtn.title = isUnlocking ? @"解錠中…" : @"解錠";
@@ -2886,8 +3002,12 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     unlockBtn.onClick = submitUnlock;
     [card addSubview:unlockBtn];
 
-    NSMutableArray<NSView *> *loopViews = [NSMutableArray arrayWithObjects:
-        srvBox.textField, emailBox.textField, pwBox.textField, nil];
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray arrayWithObjects:usBtn, euBtn, customBtn, nil];
+    if (srvBox) {
+        [loopViews addObject:srvBox.textField];
+    }
+    [loopViews addObject:emailBox.textField];
+    [loopViews addObject:pwBox.textField];
     if (self.vaultTwoFactorInput) {
         [loopViews addObject:self.vaultTwoFactorInput.textField];
     }
@@ -2901,6 +3021,8 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
     } else if (needs2fa && self.vaultTwoFactorInput) {
         [self.window makeFirstResponder:self.vaultTwoFactorInput.textField];
+    } else if (isCustom && srvBox && initialCustomServer.length == 0) {
+        [self.window makeFirstResponder:srvBox.textField];
     } else if (isInitialOpen || self.window.firstResponder == self.window) {
         if (initialEmail.length == 0) {
             [self.window makeFirstResponder:emailBox.textField];
@@ -2933,7 +3055,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
     CGFloat pad = 20.0;
     CGFloat innerW = cardW - pad * 2.0;
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, 18.0, innerW, 22.0), @"Vaultwarden 接続中", 16.0, NSFontWeightSemibold, p.onSurface)];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, 18.0, innerW, 22.0), @"Bitwarden 接続中", 16.0, NSFontWeightSemibold, p.onSurface)];
 
     SSSurfaceBandView *infoBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, 52.0, innerW, 102.0)];
     infoBox.fillColor = p.surfaceSunken;
@@ -2946,7 +3068,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     NSInteger count = [vaultDict[@"item_count"] integerValue];
 
     [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 10.0, innerW - 24.0, 18.0),
-                                    [NSString stringWithFormat:@"サーバー: %@", srv], 13.0, NSFontWeightRegular, p.onSurface)];
+                                    [NSString stringWithFormat:@"接続先: %@", srv], 13.0, NSFontWeightRegular, p.onSurface)];
     [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 40.0, innerW - 24.0, 18.0),
                                     [NSString stringWithFormat:@"アカウント: %@", em], 13.0, NSFontWeightRegular, p.onSurface)];
     [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 70.0, innerW - 24.0, 18.0),
@@ -3404,13 +3526,13 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     histRoot.submenu = histMenu;
     [mainMenu addItem:histRoot];
 
-    // 6. Vault Menu
-    NSMenuItem *vaultRoot = [[NSMenuItem alloc] initWithTitle:@"Vault" action:nil keyEquivalent:@""];
-    NSMenu *vaultMenu = [[NSMenu alloc] initWithTitle:@"Vault"];
-    NSMenuItem *vPrimary = [vaultMenu addItemWithTitle:@"Vault 解錠 / 自動入力" action:@selector(menuVaultPrimary:) keyEquivalent:@"L"];
+    // 6. Bitwarden Menu
+    NSMenuItem *vaultRoot = [[NSMenuItem alloc] initWithTitle:@"Bitwarden" action:nil keyEquivalent:@""];
+    NSMenu *vaultMenu = [[NSMenu alloc] initWithTitle:@"Bitwarden"];
+    NSMenuItem *vPrimary = [vaultMenu addItemWithTitle:@"Bitwarden 解錠 / 自動入力" action:@selector(menuVaultPrimary:) keyEquivalent:@"L"];
     vPrimary.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     vPrimary.target = target;
-    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Vault 管理シートを開く…" action:@selector(menuVaultSheet:) keyEquivalent:@"l"];
+    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Bitwarden 管理シートを開く…" action:@selector(menuVaultSheet:) keyEquivalent:@"l"];
     vSheet.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     vSheet.target = target;
     [vaultMenu addItem:[NSMenuItem separatorItem]];

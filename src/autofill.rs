@@ -409,13 +409,8 @@ mod tests {
         let master_key = derive_master_key(master_pw, email, kdf).unwrap();
         let stretched = stretch_master_key(&master_key);
 
-        let user_key = SymmetricKey {
-            enc: [0x11; 32],
-            mac: Some([0x22; 32]),
-        };
-        let mut raw_key = Vec::with_capacity(64);
-        raw_key.extend_from_slice(&user_key.enc);
-        raw_key.extend_from_slice(user_key.mac.as_ref().unwrap());
+        let user_key = SymmetricKey::aes256_cbc_hmac([0x11; 32], [0x22; 32]);
+        let raw_key = user_key.to_encoded_bytes();
         let enc_user_key = encrypt_type2(&raw_key, &[0x01; 16], &stretched).unwrap();
 
         let payload = SyncPayload {
@@ -424,6 +419,7 @@ mod tests {
                 email: email.into(),
                 key: Some(enc_user_key),
                 private_key: None,
+                account_keys: None,
                 organizations: Vec::new(),
                 kdf: Some(0),
                 kdf_iterations: Some(1_000),
@@ -437,7 +433,7 @@ mod tests {
         let mut vault = VaultwardenVault::new();
         vault
             .unlock_from_sync_payload(
-                "https://vault.sis.jp",
+                "https://vault.bitwarden.com",
                 &payload,
                 None,
                 Zeroizing::new(master_pw.into()),

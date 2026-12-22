@@ -1,4 +1,4 @@
-//! Atomic JSON persistence (`temp write + fsync + rename`) and corruption-safe recovery.
+//! Atomic JSON persistence (`temp write + fsync + rename`), v1->v2 migration, and corruption recovery.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,22 +11,32 @@ use uuid::Uuid;
 
 use crate::{
     theme::ThemeMode,
-    vaultwarden::{DEFAULT_VAULTWARDEN_URL, VaultwardenClient},
+    vaultwarden::{
+        BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, VaultwardenClient,
+    },
     workspace::WorkspaceRegistry,
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Non-secret local browser state persisted across restarts.
 ///
-/// Vaultwarden master passwords, derived keys, access tokens, and decrypted items are
+/// Bitwarden master passwords, derived keys, access tokens, and decrypted items are
 /// intentionally excluded from this type and never written to disk.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedBrowserState {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
-    pub vaultwarden_server_url: String,
-    pub vaultwarden_email: Option<String>,
+    #[serde(default)]
+    pub bitwarden_region: BitwardenRegion,
+    #[serde(default)]
+    pub use_custom_server: bool,
+    #[serde(default)]
+    pub custom_server_url: Option<String>,
+    #[serde(default)]
+    pub bitwarden_email: Option<String>,
+    #[serde(default = "Uuid::new_v4")]
+    pub vault_device_id: Uuid,
     pub registry: WorkspaceRegistry,
 }
 
@@ -35,9 +45,24 @@ impl Default for PersistedBrowserState {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             theme_mode: ThemeMode::default(),
-            vaultwarden_server_url: DEFAULT_VAULTWARDEN_URL.to_owned(),
-            vaultwarden_email: None,
+            bitwarden_region: BitwardenRegion::Us,
+            use_custom_server: false,
+            custom_server_url: None,
+            bitwarden_email: None,
+            vault_device_id: Uuid::new_v4(),
             registry: WorkspaceRegistry::new(),
+        }
+    }
+}
+
+impl PersistedBrowserState {
+    pub fn effective_server_url(&self) -> &str {
+        if self.use_custom_server {
+            self.custom_server_url
+                .as_deref()
+                .unwrap_or(BITWARDEN_US_VAULT_URL)
+        } else {
+            self.bitwarden_region.vault_url()
         }
     }
 }
@@ -109,6 +134,27 @@ pub fn save_state_atomic(path: &Path, state: &PersistedBrowserState) -> Result<(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct RawPersistedBrowserState {
+    schema_version: u32,
+    theme_mode: ThemeMode,
+    #[serde(default)]
+    bitwarden_region: Option<BitwardenRegion>,
+    #[serde(default)]
+    use_custom_server: Option<bool>,
+    #[serde(default)]
+    custom_server_url: Option<String>,
+    #[serde(default)]
+    bitwarden_email: Option<String>,
+    #[serde(default)]
+    vault_device_id: Option<Uuid>,
+    #[serde(default)]
+    vaultwarden_server_url: Option<String>,
+    #[serde(default)]
+    vaultwarden_email: Option<String>,
+    registry: WorkspaceRegistry,
+}
+
 pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -118,31 +164,79 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         Err(err) => return Err(StorageError::Io(err)),
     };
 
-    let mut state: PersistedBrowserState = serde_json::from_slice(&bytes)
+    let raw: RawPersistedBrowserState = serde_json::from_slice(&bytes)
         .map_err(|e| StorageError::Corrupted(format!("invalid JSON: {e}")))?;
 
-    if state.schema_version != CURRENT_SCHEMA_VERSION {
+    if raw.schema_version != 1 && raw.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(StorageError::Corrupted(format!(
             "unsupported schema_version: {}",
-            state.schema_version
+            raw.schema_version
         )));
     }
 
-    let clean_server = VaultwardenClient::validate_server_url(&state.vaultwarden_server_url)
-        .map_err(|e| StorageError::Corrupted(format!("invalid vaultwarden_server_url: {e}")))?;
-    state.vaultwarden_server_url = clean_server;
-    state.vaultwarden_email = state
-        .vaultwarden_email
-        .take()
+    let clean_email = raw
+        .bitwarden_email
+        .or(raw.vaultwarden_email)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    state
-        .registry
+    let vault_device_id = raw
+        .vault_device_id
+        .filter(|id| !id.is_nil())
+        .unwrap_or_else(Uuid::new_v4);
+
+    let is_legacy_v1 = raw.schema_version == 1
+        && raw.bitwarden_region.is_none()
+        && raw.use_custom_server.is_none();
+
+    let (bitwarden_region, use_custom_server, custom_server_url) = if is_legacy_v1 {
+        if clean_email.is_none() {
+            (BitwardenRegion::Us, false, None)
+        } else {
+            let legacy_raw = raw
+                .vaultwarden_server_url
+                .as_deref()
+                .unwrap_or(BITWARDEN_US_VAULT_URL);
+            let clean_srv = VaultwardenClient::validate_server_url(legacy_raw).map_err(|e| {
+                StorageError::Corrupted(format!("invalid legacy vaultwarden_server_url: {e}"))
+            })?;
+            if clean_srv == BITWARDEN_US_VAULT_URL {
+                (BitwardenRegion::Us, false, None)
+            } else if clean_srv == BITWARDEN_EU_VAULT_URL {
+                (BitwardenRegion::Eu, false, None)
+            } else {
+                (BitwardenRegion::Us, true, Some(clean_srv))
+            }
+        }
+    } else {
+        let region = raw.bitwarden_region.unwrap_or_default();
+        let clean_custom = match raw.custom_server_url.as_deref().map(str::trim) {
+            Some(u) if !u.is_empty() => {
+                Some(VaultwardenClient::validate_server_url(u).map_err(|e| {
+                    StorageError::Corrupted(format!("invalid custom_server_url: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        let use_custom = raw.use_custom_server.unwrap_or(false) && clean_custom.is_some();
+        (region, use_custom, clean_custom)
+    };
+
+    let mut registry = raw.registry;
+    registry
         .validate_invariants()
         .map_err(StorageError::Corrupted)?;
 
-    Ok(state)
+    Ok(PersistedBrowserState {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        theme_mode: raw.theme_mode,
+        bitwarden_region,
+        use_custom_server,
+        custom_server_url,
+        bitwarden_email: clean_email,
+        vault_device_id,
+        registry,
+    })
 }
 
 pub fn load_state_or_recover(path: &Path) -> RecoveredState {
@@ -168,14 +262,100 @@ mod tests {
     use crate::{tabs::ScrollPosition, workspace::WindowRect};
 
     #[test]
-    fn saves_atomically_and_round_trips_workspaces_and_virtual_tabs() {
+    fn defaults_to_official_bitwarden_us_cloud_without_custom_server() {
+        let fresh = PersistedBrowserState::default();
+        assert_eq!(fresh.bitwarden_region, BitwardenRegion::Us);
+        assert!(!fresh.use_custom_server);
+        assert_eq!(fresh.custom_server_url, None);
+        assert_eq!(fresh.effective_server_url(), "https://vault.bitwarden.com");
+    }
+
+    #[test]
+    fn migrates_legacy_schema_v1_state_normalizing_unlogged_server_to_bitwarden_us() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry_json = serde_json::to_value(WorkspaceRegistry::new()).unwrap();
+
+        // Case 1: Legacy v1 state that never logged in (`vaultwarden_email: null` or `""`) ->
+        // MUST discard legacy default server URL and normalize to Bitwarden US default.
+        let unlogged_v1 = serde_json::json!({
+            "schema_version": 1,
+            "theme_mode": "sumi",
+            "vaultwarden_server_url": "https://legacy-default.example.com",
+            "vaultwarden_email": null,
+            "registry": registry_json,
+        });
+        let unlogged_path = dir.path().join("legacy-unlogged.json");
+        std::fs::write(
+            &unlogged_path,
+            serde_json::to_vec_pretty(&unlogged_v1).unwrap(),
+        )
+        .unwrap();
+
+        let migrated_unlogged = load_state(&unlogged_path).unwrap();
+        assert_eq!(migrated_unlogged.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrated_unlogged.bitwarden_region, BitwardenRegion::Us);
+        assert!(!migrated_unlogged.use_custom_server);
+        assert_eq!(migrated_unlogged.custom_server_url, None);
+        assert_eq!(migrated_unlogged.bitwarden_email, None);
+        assert_ne!(migrated_unlogged.vault_device_id, Uuid::nil());
+
+        // Case 2: Legacy v1 state where user had logged into a self-hosted server ->
+        // preserves custom server URL and email.
+        let logged_custom_v1 = serde_json::json!({
+            "schema_version": 1,
+            "theme_mode": "yuki",
+            "vaultwarden_server_url": "https://vault.example.com/",
+            "vaultwarden_email": "alice@example.com",
+            "registry": registry_json,
+        });
+        let custom_path = dir.path().join("legacy-custom.json");
+        std::fs::write(
+            &custom_path,
+            serde_json::to_vec_pretty(&logged_custom_v1).unwrap(),
+        )
+        .unwrap();
+
+        let migrated_custom = load_state(&custom_path).unwrap();
+        assert!(migrated_custom.use_custom_server);
+        assert_eq!(
+            migrated_custom.custom_server_url.as_deref(),
+            Some("https://vault.example.com")
+        );
+        assert_eq!(
+            migrated_custom.bitwarden_email.as_deref(),
+            Some("alice@example.com")
+        );
+
+        // Case 3: Legacy v1 state logged into official EU cloud -> maps to BitwardenRegion::Eu.
+        let logged_eu_v1 = serde_json::json!({
+            "schema_version": 1,
+            "theme_mode": "auto",
+            "vaultwarden_server_url": "https://vault.bitwarden.eu/",
+            "vaultwarden_email": "eu@example.com",
+            "registry": registry_json,
+        });
+        let eu_path = dir.path().join("legacy-eu.json");
+        std::fs::write(&eu_path, serde_json::to_vec_pretty(&logged_eu_v1).unwrap()).unwrap();
+
+        let migrated_eu = load_state(&eu_path).unwrap();
+        assert_eq!(migrated_eu.bitwarden_region, BitwardenRegion::Eu);
+        assert!(!migrated_eu.use_custom_server);
+        assert_eq!(migrated_eu.custom_server_url, None);
+    }
+
+    #[test]
+    fn saves_atomically_and_round_trips_device_id_workspaces_and_virtual_tabs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("browser-state.json");
+        let fixed_device_id = Uuid::new_v4();
 
         let mut state = PersistedBrowserState {
             theme_mode: ThemeMode::Auto,
-            vaultwarden_server_url: "https://vault.sis.jp".into(),
-            vaultwarden_email: Some("user@example.com".into()),
+            bitwarden_region: BitwardenRegion::Eu,
+            use_custom_server: true,
+            custom_server_url: Some("https://vault.example.com".into()),
+            bitwarden_email: Some("user@example.com".into()),
+            vault_device_id: fixed_device_id,
             ..PersistedBrowserState::default()
         };
 
@@ -192,7 +372,7 @@ mod tests {
             let ws = state.registry.workspace_mut(ws2).unwrap();
             let first_tab = ws.active_tab_id();
             ws.tabs_mut()
-                .update_url(first_tab, "https://vault.sis.jp/")
+                .update_url(first_tab, "https://vault.example.com/")
                 .unwrap();
             ws.tabs_mut().update_title(first_tab, "Vault").unwrap();
             ws.tabs_mut()
@@ -204,7 +384,6 @@ mod tests {
 
         save_state_atomic(&path, &state).unwrap();
 
-        // Overwrite existing file atomically with updated state.
         state.theme_mode = ThemeMode::Yuki;
         save_state_atomic(&path, &state).unwrap();
         state.theme_mode = ThemeMode::Auto;
@@ -230,7 +409,16 @@ mod tests {
         let loaded = load_state(&path).unwrap();
         assert_eq!(loaded.theme_mode, ThemeMode::Auto, "theme mode persisted");
         assert_eq!(
-            loaded.vaultwarden_email.as_deref(),
+            loaded.vault_device_id, fixed_device_id,
+            "persistent vault_device_id preserved across restarts"
+        );
+        assert!(loaded.use_custom_server);
+        assert_eq!(
+            loaded.custom_server_url.as_deref(),
+            Some("https://vault.example.com")
+        );
+        assert_eq!(
+            loaded.bitwarden_email.as_deref(),
             Some("user@example.com"),
             "non-secret email hint persisted"
         );
@@ -244,7 +432,7 @@ mod tests {
         assert_eq!(
             restored_ws.preferred_vault_folder(),
             Some("Infra"),
-            "preferred Vaultwarden folder restored"
+            "preferred Bitwarden folder restored"
         );
         assert_eq!(
             restored_ws.virtual_tabs().len(),
@@ -275,7 +463,7 @@ mod tests {
         );
 
         let broken_path = dir.path().join("corrupted.json");
-        std::fs::write(&broken_path, b"{\"schema_version\": 1, \"broken").unwrap();
+        std::fs::write(&broken_path, b"{\"schema_version\": 2, \"broken").unwrap();
         assert!(
             matches!(load_state(&broken_path), Err(StorageError::Corrupted(_))),
             "load_state returns Corrupted on truncated JSON"

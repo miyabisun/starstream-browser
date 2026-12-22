@@ -22,7 +22,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    controller::AppController,
+    controller::{AppController, VaultConnectionMode},
     macos::{
         execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
         ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
@@ -49,13 +49,14 @@ use crate::{
     },
     ui_state::{ActiveOverlay, ShortcutCommand, parse_png_dimensions},
     vaultwarden::{
-        KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
-        SyncUri, derive_master_key, derive_master_password_hash, encrypt_type2, stretch_master_key,
+        BITWARDEN_CLIENT_NAME, BITWARDEN_CLIENT_VERSION, KdfConfig, SymmetricKey, SyncCipher,
+        SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, derive_master_key,
+        derive_master_password_hash, encrypt_cose_type7_utf8, encrypt_type2, stretch_master_key,
     },
     workspace::WindowId,
 };
 
-const SMOKE_PASTEBOARD_NAME: &str = "jp.sis.starstream-browser.smoke-verify";
+const SMOKE_PASTEBOARD_NAME: &str = "io.github.miyabisun.starstream-browser.smoke-verify";
 
 #[derive(Debug, Serialize)]
 pub struct TabLruStepMetric {
@@ -445,25 +446,23 @@ fn build_mock_vault_responses(
     let expected_hash = (*derive_master_password_hash(&master_key, master_password)).clone();
     let stretched = stretch_master_key(&master_key);
 
-    let user_key = SymmetricKey {
-        enc: [0x31; 32],
-        mac: Some([0x42; 32]),
-    };
-    let mut raw_key = Vec::with_capacity(64);
-    raw_key.extend_from_slice(&user_key.enc);
-    raw_key.extend_from_slice(user_key.mac.as_ref().ok_or("missing mac")?);
-    let enc_user_key =
-        encrypt_type2(&raw_key, &[0x01; 16], &stretched).map_err(|e| e.to_string())?;
+    let user_key = SymmetricKey::xaes256_gcm([0x31; 16], [0x42; 32]);
+    let enc_user_key = encrypt_type2(&user_key.to_encoded_bytes(), &[0x01; 16], &stretched)
+        .map_err(|e| e.to_string())?;
 
     let folders = vec![
         SyncFolder {
             id: "f-work".into(),
-            name: Some(encrypt_type2(b"Work", &[0x02; 16], &user_key).map_err(|e| e.to_string())?),
+            name: Some(
+                encrypt_cose_type7_utf8("Work", &[0x02; 24], &user_key)
+                    .map_err(|e| e.to_string())?,
+            ),
         },
         SyncFolder {
             id: "f-personal".into(),
             name: Some(
-                encrypt_type2(b"Personal", &[0x03; 16], &user_key).map_err(|e| e.to_string())?,
+                encrypt_cose_type7_utf8("Personal", &[0x03; 24], &user_key)
+                    .map_err(|e| e.to_string())?,
             ),
         },
     ];
@@ -488,6 +487,7 @@ fn build_mock_vault_responses(
             email: email.to_owned(),
             key: Some(enc_user_key),
             private_key: None,
+            account_keys: None,
             organizations: Vec::new(),
             kdf: Some(0),
             kdf_iterations: Some(2_000),
@@ -561,15 +561,25 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
     let method = parts[0].to_owned();
     let path = parts[1].to_owned();
     let mut content_len = 0_usize;
+    let mut client_name = String::new();
+    let mut client_ver = String::new();
+    let mut device_type = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            let trimmed = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = trimmed.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("bitwarden-client-name") {
+                trimmed.clone_into(&mut client_name);
+            } else if k.eq_ignore_ascii_case("bitwarden-client-version") {
+                trimmed.clone_into(&mut client_ver);
+            } else if k.eq_ignore_ascii_case("device-type") {
+                trimmed.clone_into(&mut device_type);
+            }
         }
     }
     let mut body = vec![0_u8; content_len];
@@ -578,23 +588,34 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
     }
     let body_str = String::from_utf8_lossy(&body);
 
-    let (status, payload) = match (method.as_str(), path.as_str()) {
-        ("POST", "/identity/accounts/prelogin") => ("200 OK", data.prelogin_json.clone()),
-        ("POST", "/identity/connect/token") => {
-            let form: std::collections::HashMap<String, String> =
-                url::form_urlencoded::parse(body_str.as_bytes())
-                    .into_owned()
-                    .collect();
-            if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
-                && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
-            {
-                ("200 OK", data.token_json.clone())
-            } else {
-                ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+    let has_required_client_headers = client_name == BITWARDEN_CLIENT_NAME
+        && client_ver == BITWARDEN_CLIENT_VERSION
+        && device_type == "7";
+
+    let (status, payload) = if has_required_client_headers {
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/identity/accounts/prelogin") => ("200 OK", data.prelogin_json.clone()),
+            ("POST", "/identity/connect/token") => {
+                let form: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(body_str.as_bytes())
+                        .into_owned()
+                        .collect();
+                if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
+                    && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
+                {
+                    ("200 OK", data.token_json.clone())
+                } else {
+                    ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#.to_owned())
+                }
             }
+            ("GET", "/api/sync") => ("200 OK", data.sync_json.clone()),
+            _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
         }
-        ("GET", "/api/sync") => ("200 OK", data.sync_json.clone()),
-        _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+    } else {
+        (
+            "400 Bad Request",
+            r#"{"error":"version_header_missing","error_description":"No client version header found"}"#.to_owned(),
+        )
     };
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -609,8 +630,8 @@ fn build_smoke_ciphers(
     login_uri: &str,
     single_uri: &str,
 ) -> Result<Vec<SyncCipher>, String> {
-    let enc = |plain: &[u8], iv_byte: u8| -> Result<String, String> {
-        encrypt_type2(plain, &[iv_byte; 16], user_key).map_err(|e| e.to_string())
+    let enc = |plain: &str, iv_byte: u8| -> Result<String, String> {
+        encrypt_cose_type7_utf8(plain, &[iv_byte; 24], user_key).map_err(|e| e.to_string())
     };
 
     Ok(vec![
@@ -618,19 +639,19 @@ fn build_smoke_ciphers(
             id: "cipher-personal".into(),
             cipher_type: 1,
             folder_id: Some("f-personal".into()),
-            name: Some(enc(b"Portal Personal", 0x10)?),
+            name: Some(enc("Portal Personal", 0x10)?),
             key: None,
             organization_id: None,
             deleted_date: None,
             login: Some(SyncLogin {
-                username: Some(enc(b"miyabi@personal.example", 0x11)?),
-                password: Some(enc(b"Personal-Pass-88!", 0x12)?),
+                username: Some(enc("miyabi@personal.example", 0x11)?),
+                password: Some(enc("Personal-Pass-88!", 0x12)?),
                 totp: Some(enc(
-                    b"otpauth://totp/Portal:personal?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+                    "otpauth://totp/Portal:personal?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
                     0x13,
                 )?),
                 uris: Some(vec![SyncUri {
-                    uri: Some(enc(login_uri.as_bytes(), 0x14)?),
+                    uri: Some(enc(login_uri, 0x14)?),
                     match_mode: Some(3),
                 }]),
             }),
@@ -639,19 +660,19 @@ fn build_smoke_ciphers(
             id: "cipher-work".into(),
             cipher_type: 1,
             folder_id: Some("f-work".into()),
-            name: Some(enc(b"Portal Work Admin", 0x20)?),
+            name: Some(enc("Portal Work Admin", 0x20)?),
             key: None,
             organization_id: None,
             deleted_date: None,
             login: Some(SyncLogin {
-                username: Some(enc(b"miyabi-admin@work.example", 0x21)?),
-                password: Some(enc(b"Work-S3cret-2026!", 0x22)?),
+                username: Some(enc("miyabi-admin@work.example", 0x21)?),
+                password: Some(enc("Work-S3cret-2026!", 0x22)?),
                 totp: Some(enc(
-                    b"otpauth://totp/Portal:work?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30",
+                    "otpauth://totp/Portal:work?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30",
                     0x23,
                 )?),
                 uris: Some(vec![SyncUri {
-                    uri: Some(enc(login_uri.as_bytes(), 0x24)?),
+                    uri: Some(enc(login_uri, 0x24)?),
                     match_mode: Some(3),
                 }]),
             }),
@@ -660,16 +681,16 @@ fn build_smoke_ciphers(
             id: "cipher-single".into(),
             cipher_type: 1,
             folder_id: Some("f-work".into()),
-            name: Some(enc(b"Single Console Account", 0x30)?),
+            name: Some(enc("Single Console Account", 0x30)?),
             key: None,
             organization_id: None,
             deleted_date: None,
             login: Some(SyncLogin {
-                username: Some(enc(b"ops@work.example", 0x31)?),
-                password: Some(enc(b"Single-Ops-Pass-42!", 0x32)?),
+                username: Some(enc("ops@work.example", 0x31)?),
+                password: Some(enc("Single-Ops-Pass-42!", 0x32)?),
                 totp: None,
                 uris: Some(vec![SyncUri {
-                    uri: Some(enc(single_uri.as_bytes(), 0x34)?),
+                    uri: Some(enc(single_uri, 0x34)?),
                     match_mode: Some(3),
                 }]),
             }),
@@ -906,11 +927,26 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
         with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default();
     execute_effects(fx);
     wait_until_loaded(win_work, 4_000);
+    capture_png(win_work, env, "sumi-locked-toolbar-1280x800.png")?;
 
     let fx = with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultUnlockSheet))
         .unwrap_or_default();
     execute_effects(fx);
-    capture_png(win_work, env, "sumi-vault-unlock-sheet.png")?;
+    capture_png(win_work, env, "sumi-bitwarden-unlock-default.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Yuki)).unwrap_or_default());
+    capture_png(win_work, env, "yuki-bitwarden-unlock-default.png")?;
+
+    execute_effects(
+        with_controller_mut(|c| {
+            c.select_vault_connection_mode(win_work, VaultConnectionMode::Custom)
+        })
+        .unwrap_or_default(),
+    );
+    capture_png(win_work, env, "yuki-bitwarden-unlock-custom.png")?;
+
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    capture_png(win_work, env, "sumi-bitwarden-unlock-custom.png")?;
 
     let srv_c = CString::new(env.vault_url.as_str()).map_err(|e| e.to_string())?;
     let email_c = CString::new(env.vault_email.as_str()).map_err(|e| e.to_string())?;
@@ -920,6 +956,7 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     // Exercise real asynchronous background-thread unlock + `dispatch_async(dispatch_get_main_queue(), ...)`.
     ss_rust_on_vault_unlock_submit(
         win_work.0,
+        2,
         srv_c.as_ptr(),
         email_c.as_ptr(),
         pw_c.as_ptr(),
@@ -943,6 +980,12 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     }
     let clear_fx = with_controller_mut(|c| c.clear_window_notice(win_work)).unwrap_or_default();
     execute_effects(clear_fx);
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultManageSheet))
+            .unwrap_or_default(),
+    );
+    capture_png(win_work, env, "sumi-bitwarden-manage-sheet.png")?;
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
     Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
 }
 

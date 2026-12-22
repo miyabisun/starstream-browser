@@ -620,8 +620,8 @@ mod tests {
     #[test]
     fn completes_https_for_hostnames_and_public_ips() {
         assert_eq!(
-            normalize_user_input("vault.sis.jp").unwrap(),
-            NavigationTarget::Url("https://vault.sis.jp/".into()),
+            normalize_user_input("vault.bitwarden.com").unwrap(),
+            NavigationTarget::Url("https://vault.bitwarden.com/".into()),
             "bare domain completes to https"
         );
         assert_eq!(
@@ -669,8 +669,8 @@ mod tests {
             "IPv6 loopback with port completes to http"
         );
         assert_eq!(
-            normalize_user_input("homeserver:5006").unwrap(),
-            NavigationTarget::Url("http://homeserver:5006/".into()),
+            normalize_user_input("intranet:5006").unwrap(),
+            NavigationTarget::Url("http://intranet:5006/".into()),
             "single-label LAN host with explicit port completes to http"
         );
     }
@@ -783,7 +783,8 @@ mod tests {
         );
 
         let userinfo_phish =
-            WebOrigin::from_url_str("https://vault.sis.jp@phishing.evil.example/login").unwrap();
+            WebOrigin::from_url_str("https://vault.bitwarden.com@phishing.evil.example/login")
+                .unwrap();
         assert_eq!(
             userinfo_phish.host, "phishing.evil.example",
             "userinfo prefix never spoofs WebOrigin host"
