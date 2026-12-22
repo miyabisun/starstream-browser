@@ -19,6 +19,7 @@ coset = "0.4.2"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 pbkdf2 = "0.13.0"
+png = "0.18"
 psl = "2.1.282"
 rsa = { version = "0.10.0", features = ["sha1"] }
 serde = { version = "1.0.229", features = ["derive"] }

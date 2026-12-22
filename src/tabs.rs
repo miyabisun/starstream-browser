@@ -106,6 +106,8 @@ pub struct VirtualTab {
     pub id: TabId,
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub favicon_key: Option<String>,
     pub scroll: ScrollPosition,
     pub residency: TabResidency,
     #[serde(default)]
@@ -129,6 +131,7 @@ impl VirtualTab {
             id: TabId::new(),
             url: BLANK_TAB_URL.to_owned(),
             title: String::new(),
+            favicon_key: None,
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
             pinned: false,
@@ -198,6 +201,7 @@ impl std::error::Error for TabError {}
 /// Transient state of one native view, including its LRU timestamp.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveView {
+    pub favicon_key: Option<String>,
     pub url: String,
     pub title: String,
     pub is_loading: bool,
@@ -206,11 +210,17 @@ pub(crate) struct LiveView {
     seq: u64,
 }
 
+pub(crate) fn same_http_origin(a: &str, b: &str) -> bool {
+    use crate::url_input::WebOrigin;
+    WebOrigin::from_url_str(a).is_some_and(|origin| Some(origin) == WebOrigin::from_url_str(b))
+}
+
 impl LiveView {
     fn restored(tab: &VirtualTab) -> Self {
         Self {
             url: tab.url.clone(),
             title: tab.title.clone(),
+            favicon_key: tab.favicon_key.clone(),
             ..Self::default()
         }
     }
@@ -227,6 +237,9 @@ impl LiveView {
         }
         let tab = tabs.tab_mut(id)?;
         if url.is_some() && self.url != tab.url {
+            if !same_http_origin(&self.url, &tab.url) {
+                self.favicon_key = None;
+            }
             self.url.clone_from(&tab.url);
             self.title.clear();
         }
@@ -235,6 +248,9 @@ impl LiveView {
         }
         if self.url == tab.url {
             tab.title.clone_from(&self.title);
+            if url.is_some() {
+                tab.favicon_key.clone_from(&self.favicon_key);
+            }
         }
         Ok(())
     }
@@ -809,6 +825,7 @@ impl TabManager {
             id: TabId::new(),
             url: clean_url.clone(),
             title: String::new(),
+            favicon_key: None,
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
             pinned: false,
@@ -947,6 +964,7 @@ impl TabManager {
             id: TabId::new(),
             url: clean_url.clone(),
             title: String::new(),
+            favicon_key: None,
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
             pinned: false,
@@ -1002,6 +1020,7 @@ impl TabManager {
             id: TabId::new(),
             url: clean_url.clone(),
             title: String::new(),
+            favicon_key: None,
             scroll: ScrollPosition::default(),
             residency: TabResidency::Live,
             pinned: false,
@@ -1040,6 +1059,7 @@ impl TabManager {
             id: TabId::new(),
             url: clean_url,
             title: String::new(),
+            favicon_key: None,
             scroll: ScrollPosition::default(),
             residency: TabResidency::Suspended,
             pinned: false,
@@ -1150,10 +1170,24 @@ impl TabManager {
         let clean = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
         let tab = self.tab_mut(id)?;
         if tab.url != clean {
+            if !same_http_origin(&tab.url, &clean) {
+                tab.favicon_key = None;
+            }
             tab.url = clean;
             tab.scroll = ScrollPosition::default();
         }
         Ok(())
+    }
+
+    pub fn update_favicon(&mut self, id: TabId, key: Option<String>) -> bool {
+        let Ok(tab) = self.tab_mut(id) else {
+            return false;
+        };
+        if tab.favicon_key == key {
+            return false;
+        }
+        tab.favicon_key = key;
+        true
     }
 
     pub fn update_title(&mut self, id: TabId, title: impl Into<String>) -> Result<(), TabError> {
@@ -1243,6 +1277,9 @@ impl TabManager {
             }
             let clean_url = sanitize_navigable_url(&tab.url)
                 .map_err(|e| format!("unsafe persisted tab URL: {e}"))?;
+            if clean_url == BLANK_TAB_URL {
+                tab.favicon_key = None;
+            }
             tab.url = clean_url;
             tab.scroll = ScrollPosition::new(tab.scroll.x, tab.scroll.y);
             max_seq = max_seq.max(tab.last_active_seq);

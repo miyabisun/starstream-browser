@@ -596,6 +596,7 @@ mod tests {
             let obj = tab_val.as_object_mut().unwrap();
             obj.remove("pinned");
             obj.remove("stack_id");
+            obj.remove("favicon_key");
         }
         let legacy_tabs_path = dir.path().join("legacy-no-pin-no-stack.json");
         std::fs::write(

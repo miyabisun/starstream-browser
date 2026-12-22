@@ -401,6 +401,7 @@ pub struct VaultStatusViewModel {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabViewModel {
+    pub favicon_path: Option<String>,
     pub id: String,
     pub title: String,
     pub url: String,
@@ -430,6 +431,7 @@ pub struct StackRailViewModel {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SidebarRowViewModel {
     Tab {
+        favicon_path: Option<String>,
         tab_id: String,
         stack_id: Option<String>,
         title: String,
@@ -1596,6 +1598,90 @@ impl AppController {
         Vec::new()
     }
 
+    fn favicon_keys(&self) -> std::collections::BTreeSet<String> {
+        let shared = self
+            .persisted
+            .registry
+            .workspaces()
+            .iter()
+            .flat_map(|w| w.tabs().tabs())
+            .filter_map(|t| t.favicon_key.clone());
+        let live = self
+            .sessions
+            .values()
+            .filter_map(|s| s.live.as_ref())
+            .flat_map(|l| l.views.values())
+            .filter_map(|v| v.favicon_key.clone());
+        shared.chain(live).collect()
+    }
+
+    pub fn on_tab_favicon_png(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        page_url: &str,
+        png_bytes: &[u8],
+    ) -> Vec<PlatformEffect> {
+        self.update_tab_favicon(window_id, tab_id, page_url, Some(png_bytes))
+    }
+
+    pub fn on_tab_favicon_cleared(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        page_url: &str,
+    ) -> Vec<PlatformEffect> {
+        self.update_tab_favicon(window_id, tab_id, page_url, None)
+    }
+
+    fn update_tab_favicon(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        page_url: &str,
+        png_bytes: Option<&[u8]>,
+    ) -> Vec<PlatformEffect> {
+        let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        let png = png_bytes.map(|bytes| (bytes, self.favicon_keys()));
+        let Some(view) = self
+            .sessions
+            .get_mut(&window_id)
+            .and_then(|s| s.live.as_mut())
+            .and_then(|l| l.views.get_mut(&tab_id))
+        else {
+            return Vec::new();
+        };
+        if !crate::tabs::same_http_origin(&view.url, page_url) {
+            return Vec::new();
+        }
+        let key = match png {
+            Some((bytes, refs)) => {
+                let Ok(key) = crate::favicon::save_favicon_png_with_references(
+                    &self.state_path,
+                    bytes,
+                    &refs,
+                ) else {
+                    return Vec::new();
+                };
+                Some(key)
+            }
+            None => None,
+        };
+        let live_changed = view.favicon_key != key;
+        view.favicon_key.clone_from(&key);
+        if let Some(ws) = self.persisted.registry.workspace_mut(ws_id)
+            && ws.tabs().tab(tab_id).is_some_and(|t| t.url == view.url)
+            && ws.tabs_mut().update_favicon(tab_id, key)
+        {
+            self.persist();
+        } else if !live_changed && png_bytes.is_none() {
+            return Vec::new();
+        }
+        self.sync_workspace(ws_id)
+    }
+
     pub fn on_webview_state_changed(
         &mut self,
         window_id: WindowId,
@@ -1883,6 +1969,7 @@ impl AppController {
         for w in outcome.affected_window_ids {
             effects.extend(self.restore_workspace(w, outcome.fallback_workspace_id));
         }
+        crate::favicon::prune_unreferenced_favicons(&self.state_path, &self.favicon_keys());
         effects.push(PlatformEffect::RemoveWebsiteDataStore { workspace_id });
         self.persist();
         effects.extend(self.sync_all_windows_effects());
@@ -2536,7 +2623,7 @@ impl AppController {
             session.overlay,
             settings.update_primary,
         );
-        let (layout, stacks, stack_rails, sidebar_rows, tabs) = Self::build_sidebar_projection(
+        let (layout, stacks, stack_rails, sidebar_rows, tabs) = self.build_sidebar_projection(
             ws,
             live,
             content_width,
@@ -2746,7 +2833,23 @@ impl AppController {
             .collect()
     }
 
+    fn favicon_path(
+        &self,
+        live: &WindowLiveState,
+        tab: &crate::tabs::VirtualTab,
+    ) -> Option<String> {
+        let key = live
+            .views
+            .get(&tab.id)
+            .map_or(&tab.favicon_key, |view| &view.favicon_key);
+        crate::favicon::resolve_favicon_path(&self.state_path, key.as_deref()?)?
+            .into_os_string()
+            .into_string()
+            .ok()
+    }
+
     fn build_sidebar_projection(
+        &self,
         ws: &crate::workspace::Workspace,
         live: &WindowLiveState,
         content_width: f64,
@@ -2808,6 +2911,7 @@ impl AppController {
                 RowProto::Tab(tab) => {
                     visible_tab_rects.insert(tab.id, srect);
                     sidebar_rows.push(SidebarRowViewModel::Tab {
+                        favicon_path: self.favicon_path(live, tab),
                         tab_id: tab.id.to_string(),
                         stack_id: tab.stack_id.map(|s| s.to_string()),
                         title: Self::format_tab_display_title(tab, live),
@@ -2848,6 +2952,7 @@ impl AppController {
             .tabs()
             .iter()
             .map(|tab| TabViewModel {
+                favicon_path: self.favicon_path(live, tab),
                 id: tab.id.to_string(),
                 title: Self::format_tab_display_title(tab, live),
                 url: tab.page_in(Some(live)).0.to_owned(),
@@ -3044,7 +3149,7 @@ mod tests {
                 tab,
                 "NSURLErrorDomain",
                 -1004,
-                Some("http://studio:5028/?secret"),
+                Some("http://intranet:5028/?secret"),
                 ""
             ),
             sync
@@ -3057,10 +3162,10 @@ mod tests {
             notice(&ctrl),
             Some(StatusNotice {
                 tone: StatusTone::Danger,
-                message: "http://studio:5028：サーバーへ接続できません".into()
+                message: "http://intranet:5028：サーバーへ接続できません".into()
             })
         );
-        ctrl.submit_address_bar(w, "http://studio:5028/retry");
+        ctrl.submit_address_bar(w, "http://intranet:5028/retry");
         assert_eq!(notice(&ctrl).unwrap().tone, StatusTone::Danger);
         assert_eq!(ctrl.on_webview_navigation_committed(w, tab), sync);
         assert_eq!(notice(&ctrl), None);
@@ -4080,6 +4185,157 @@ mod tests {
         assert!(row.is_suspended, "The old page has been evicted");
         assert_eq!(row.url, "https://b.example.com/");
         assert_eq!(row.title, "New page");
+    }
+
+    #[test]
+    fn suspended_favicon_survives_restart_and_ignores_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let w = WindowId(1);
+        let tab = ctrl.active_tab_id(w).unwrap();
+        let url = "https://example.org/";
+        ctrl.submit_address_bar(w, url);
+        ctrl.on_tab_favicon_png(w, tab, url, &crate::favicon::sample_png([10, 20, 30]));
+        let icon = ctrl.build_window_view_model(w, 800., 560.).unwrap().tabs[0]
+            .favicon_path
+            .clone()
+            .unwrap();
+        for _ in 0..2 {
+            ctrl.open_new_tab(w, None);
+        }
+        assert!(
+            ctrl.on_tab_favicon_png(w, tab, url, &crate::favicon::sample_png([15, 25, 35]))
+                .is_empty(),
+            "drop late results"
+        );
+        let mut restarted = AppController::load_from_disk(state, SystemAppearance::Dark);
+        restarted.bootstrap_initial_window();
+        let vm = restarted.build_window_view_model(w, 800., 560.).unwrap();
+        assert!(vm.sidebar_rows.iter().any(|row|matches!(row,SidebarRowViewModel::Tab{tab_id,favicon_path:Some(path),is_suspended:true,..} if tab_id==&tab.to_string() && path==&icon)),"suspended sidebar row shows the saved icon");
+        restarted.select_tab(w, tab);
+        restarted.on_webview_state_changed(
+            w,
+            tab,
+            WebViewStateUpdate {
+                url: Some(BLANK_TAB_URL),
+                title: None,
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            },
+        );
+        let vm = restarted.build_window_view_model(w, 800., 560.).unwrap();
+        assert_eq!(
+            vm.tabs.iter().find(|t| t.is_active).unwrap().favicon_path,
+            None
+        );
+    }
+
+    #[test]
+    fn favicon_clear_tracks_live_and_shared_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let (first, second) = (WindowId(1), WindowId(2));
+        let tab = ctrl.active_tab_id(first).unwrap();
+        let login = "https://example.org/login";
+        let missing = "https://example.org/missing-icon";
+        let saved_key = || {
+            crate::storage::load_state(&state)
+                .unwrap()
+                .registry
+                .workspaces()[0]
+                .tabs()
+                .tab(tab)
+                .unwrap()
+                .favicon_key
+                .clone()
+        };
+        let live_key = |ctrl: &AppController, window| {
+            ctrl.sessions[&window].live.as_ref().unwrap().views[&tab]
+                .favicon_key
+                .clone()
+        };
+        ctrl.submit_address_bar(first, login);
+        ctrl.on_tab_favicon_png(first, tab, login, &crate::favicon::sample_png([10, 20, 30]));
+        ctrl.open_new_window(Some(first));
+        ctrl.select_tab(second, tab);
+        ctrl.submit_address_bar(first, missing);
+        let key = saved_key().unwrap();
+        assert_eq!(
+            ctrl.on_tab_favicon_cleared(first, tab, "http://example.org/login"),
+            []
+        );
+        assert_eq!(live_key(&ctrl, first).as_ref(), Some(&key));
+        assert!(
+            ctrl.on_tab_favicon_cleared(second, tab, login)
+                .contains(&PlatformEffect::SyncWindowUi { window_id: second })
+        );
+        assert_eq!(live_key(&ctrl, second), None);
+        assert_eq!(saved_key(), Some(key));
+        let effects = ctrl.on_tab_favicon_cleared(first, tab, missing);
+        for window in [first, second] {
+            assert!(effects.contains(&PlatformEffect::SyncWindowUi { window_id: window }));
+        }
+        assert_eq!(live_key(&ctrl, first), None);
+        assert_eq!(saved_key(), None);
+        assert_eq!(ctrl.on_tab_favicon_cleared(first, tab, missing), []);
+    }
+
+    #[test]
+    fn favicon_follows_live_origin_and_restores_shared_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let (first, second) = (WindowId(1), WindowId(2));
+        let tab = ctrl.active_tab_id(first).unwrap();
+        let a = "http://intranet:5028/";
+        let b = "https://example.org/";
+        let png = crate::favicon::sample_png([11, 22, 33]);
+        let path = |c: &AppController, w| {
+            c.build_window_view_model(w, 1280., 800.)
+                .unwrap()
+                .tabs
+                .into_iter()
+                .find(|t| t.id == tab.to_string())
+                .unwrap()
+                .favicon_path
+        };
+        ctrl.submit_address_bar(first, a);
+        ctrl.on_tab_favicon_png(first, tab, "http://intranet:5028/page", &png);
+        let first_path = path(&ctrl, first).unwrap();
+        ctrl.open_new_window(Some(first));
+        ctrl.select_tab(second, tab);
+        assert_eq!(path(&ctrl, second).as_ref(), Some(&first_path));
+        ctrl.submit_address_bar(first, b);
+        assert_eq!(path(&ctrl, first), None);
+        assert!(
+            ctrl.on_tab_favicon_png(first, tab, a, &png).is_empty(),
+            "ignore stale response"
+        );
+        assert_eq!(path(&ctrl, first), None);
+        ctrl.on_tab_favicon_png(first, tab, b, &crate::favicon::sample_png([33, 22, 11]));
+        let second_path = path(&ctrl, first).unwrap();
+        assert_ne!(second_path, first_path);
+        ctrl.on_tab_favicon_png(second, tab, a, &png);
+        assert_eq!(path(&ctrl, second), Some(first_path.clone()));
+        let restored = crate::storage::load_state(&state).unwrap();
+        let ws = &restored.registry.workspaces()[0];
+        let key = ws.tabs().tab(tab).unwrap().favicon_key.as_deref().unwrap();
+        assert_eq!(
+            crate::favicon::resolve_favicon_path(&state, key).unwrap(),
+            std::path::PathBuf::from(&second_path)
+        );
+        ctrl.confirm_delete_workspace(first, ws.id());
+        assert!(
+            !std::path::Path::new(&first_path).exists()
+                && !std::path::Path::new(&second_path).exists(),
+            "remove deleted workspace icons"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -77,6 +78,8 @@ extern void ss_rust_on_stack_ungroup(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_stack_close_all_tabs(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_webview_navigation_failed(uint64_t win_id, const char *tab_uuid,
     const char *domain, int64_t code, const char *failed_url, const char *description);
+extern void ss_rust_on_tab_favicon_cleared(uint64_t win_id, const char *tab_uuid, const char *page_url);
+extern void ss_rust_on_tab_favicon_png(uint64_t win_id, const char *tab_uuid, const char *page_url, const uint8_t *png_bytes, size_t png_len);
 extern void ss_rust_on_webview_navigation_committed(uint64_t win_id, const char *tab_uuid);
 extern bool ss_rust_on_popup_navigation_failed(const char *domain, int64_t code,
     const char *failed_url, const char *description, char *out, size_t cap);
@@ -1050,7 +1053,7 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 @property (nonatomic, copy) NSString *stackId;
 @property (nonatomic, copy) NSString *titleText;
 @property (nonatomic) BOOL isActiveTab;
-@property (nonatomic) BOOL isSuspendedTab;
+@property (nonatomic, strong) NSImage *favicon;
 @property (nonatomic) BOOL isPinnedTab;
 @property (nonatomic, strong) SSPalette *palette;
 @property (nonatomic, copy) void (^onSelect)(NSString *tabId);
@@ -1339,6 +1342,8 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, copy) NSString *tabId;
 @property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, copy) NSString *committedURL;
+@property (nonatomic) NSUInteger iconGeneration;
+@property (nonatomic) BOOL hasPageIcon;
 @property (nonatomic, copy) NSString *lastContextMenuLinkURL;
 @property (nonatomic) BOOL lastContextMenuWasLink;
 @property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
@@ -1807,14 +1812,49 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
 @end
 
+static NSImage *ssCachedFavicon(id path) {
+    if (![path isKindOfClass:NSString.class]) return nil;
+    static NSCache<NSString *, NSImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 256;
+    });
+    NSImage *image = [cache objectForKey:path];
+    if (!image) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSBitmapImageRep *rep = data ? [NSBitmapImageRep imageRepWithData:data] : nil;
+        if (!rep || !rep.CGImage) return nil;
+        image = [[NSImage alloc] initWithCGImage:rep.CGImage size:NSMakeSize(16, 16)];
+        [cache setObject:image forKey:path];
+    }
+    return image;
+}
+
+static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
+    if (image) {
+        [NSGraphicsContext saveGraphicsState];
+        [[NSBezierPath bezierPathWithRoundedRect:slot xRadius:3 yRadius:3] addClip];
+        [image drawInRect:slot fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                 fraction:1 respectFlipped:YES hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
+    NSRect globe = NSInsetRect(slot, 1.5, 1.5);
+    NSBezierPath *path = [NSBezierPath bezierPathWithOvalInRect:globe];
+    [path appendBezierPathWithOvalInRect:NSInsetRect(globe, 3.5, 0)];
+    [path moveToPoint:NSMakePoint(NSMinX(globe), NSMidY(globe))];
+    [path lineToPoint:NSMakePoint(NSMaxX(globe), NSMidY(globe))];
+    path.lineWidth = 1.2;
+    [muted setStroke];
+    [path stroke];
+}
+
 @implementation SSTabRowView {
     NSTrackingArea *_trackingArea;
 }
 
 - (NSRect)closeHitRect {
-    if (self.isPinnedTab) {
-        return NSZeroRect;
-    }
     CGFloat sz = 24.0;
     return NSMakeRect(self.bounds.size.width - sz - 3.0, (self.bounds.size.height - sz) * 0.5, sz, sz);
 }
@@ -2017,24 +2057,15 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
     [self drawFocusRingWithPalette:p];
 
-    CGFloat leftX = 9.0;
+    // The row frame already includes the stack indentation.
+    NSRect slot = NSMakeRect(9, NSMidY(self.bounds) - 8, 16, 16);
+    ssDrawFavicon(self.favicon, slot, p.muted);
+    CGFloat leftX = NSMaxX(slot) + 8;
+    NSRect closeBox = [self closeHitRect];
+    CGFloat textRight = NSMinX(closeBox) - 4;
     if (self.isPinnedTab) {
-        CGFloat pinSz = 14.0;
-        NSRect pinRect = NSMakeRect(leftX, (self.bounds.size.height - pinSz) * 0.5, pinSz, pinSz);
-        ssDrawVectorIcon(SSIconPin, pinRect, self.isActiveTab ? p.primary : p.muted);
-        leftX += pinSz + 6.0;
-    } else if (self.isSuspendedTab && !self.isActiveTab) {
-        NSRect dotRect = NSMakeRect(leftX, (self.bounds.size.height - 6.0) * 0.5, 6.0, 6.0);
-        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
-        dot.lineWidth = 1.4;
-        [p.muted setStroke];
-        [dot stroke];
-        leftX += 11.0;
-    }
-
-    CGFloat textRight = self.bounds.size.width - 8.0;
-    if (!self.isPinnedTab) {
-        NSRect closeBox = [self closeHitRect];
+        ssDrawVectorIcon(SSIconPin, NSInsetRect(closeBox, 6, 6), p.muted);
+    } else {
         if (self.closeHovered) {
             NSBezierPath *closeBg = [NSBezierPath bezierPathWithRoundedRect:closeBox xRadius:4.0 yRadius:4.0];
             [p.hover setFill];
@@ -2042,7 +2073,6 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         }
         NSRect closeIconRect = NSInsetRect(closeBox, 6.5, 6.5);
         ssDrawVectorIcon(SSIconClose, closeIconRect, self.isActiveTab ? p.onSurface : p.muted);
-        textRight = closeBox.origin.x - 4.0;
     }
 
     if (textRight > leftX && self.titleText.length > 0) {
@@ -2537,7 +2567,197 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 }
 @end
 
+static const NSUInteger SSIconByteLimit = 512 * 1024;
+
+static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
+    if (!rawData.length || rawData.length > SSIconByteLimit) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)rawData, NULL);
+    if (!source) return nil;
+    NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
+    NSArray *raster = @[@"public.png", @"public.jpeg", @"public.webp", @"com.compuserve.gif", @"com.microsoft.ico"];
+    CGImageRef image = NULL;
+    if (type && [raster containsObject:type] && CGImageSourceGetCount(source)) {
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+        NSInteger w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue];
+        NSInteger h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] integerValue];
+        if (w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+            image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+        }
+    }
+    CFRelease(source);
+    if (!image) return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:32 pixelsHigh:32 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    NSGraphicsContext *context = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
+    if (context) {
+        CGFloat width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+        CGFloat scale = 32 / MAX(width, height);
+        NSRect target = NSMakeRect((32 - width * scale) / 2, (32 - height * scale) / 2,
+                                   width * scale, height * scale);
+        context.imageInterpolation = NSImageInterpolationHigh;
+        CGContextClearRect(context.CGContext, CGRectMake(0, 0, 32, 32));
+        CGContextDrawImage(context.CGContext, target, image);
+    }
+    CGImageRelease(image);
+    if (!context) return nil;
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return png.length && png.length <= 65536 ? png : nil;
+}
+
+// Stream responses so an unknown or deceptive Content-Length cannot bypass the limit.
+@interface SSIconDownload : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, strong) NSMutableData *bytes;
+@property (nonatomic, copy) void (^completion)(NSData *);
+@end
+
+@implementation SSIconDownload
+- (void)start:(NSURL *)url completion:(void (^)(NSData *))completion {
+    self.completion = completion;
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.HTTPCookieStorage = nil;
+    config.HTTPShouldSetCookies = NO;
+    config.URLCredentialStorage = nil;
+    config.URLCache = nil;
+    config.timeoutIntervalForRequest = 5;
+    config.timeoutIntervalForResource = 5;
+    config.HTTPAdditionalHeaders = @{@"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"};
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:self
+                                                    delegateQueue:NSOperationQueue.mainQueue];
+    [[session dataTaskWithURL:url] resume];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+        willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+        completionHandler:(void (^)(NSURLRequest *))complete {
+    NSURL *url = request.URL;
+    complete([url.scheme.lowercaseString isEqualToString:@"https"] && !url.user && !url.password ? request : nil);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
+        didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))complete {
+    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+    BOOL valid = status >= 200 && status < 300 && response.expectedContentLength <= (int64_t)SSIconByteLimit
+        && ![response.MIMEType.lowercaseString containsString:@"svg"];
+    if (valid) self.bytes = [NSMutableData data];
+    complete(valid ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    if (!self.bytes || data.length > SSIconByteLimit - self.bytes.length) {
+        self.bytes = nil;
+        [task cancel];
+        return;
+    }
+    [self.bytes appendData:data];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    [session finishTasksAndInvalidate];
+    self.completion(error ? nil : self.bytes);
+}
+@end
+
 @implementation SSTabWebViewEntry
+
+- (BOOL)acceptsIcon:(NSUInteger)generation page:(NSString *)page {
+    return generation == self.iconGeneration && !self.isProvisionalNavigation &&
+        self.ownerWindow.liveWebViews[self.tabId] == self && [self.committedURL isEqualToString:page] &&
+        [self.webView.URL.absoluteString isEqualToString:page];
+}
+
+- (void)tryIcons:(NSArray<NSString *> *)icons index:(NSUInteger)index page:(NSString *)page
+      generation:(NSUInteger)generation {
+    if (![self acceptsIcon:generation page:page]) return;
+    if (index >= icons.count) {
+        if (!self.hasPageIcon) {
+            ss_rust_on_tab_favicon_cleared(self.ownerWindow.windowId, self.tabId.UTF8String, page.UTF8String);
+        }
+        return;
+    }
+    __weak SSTabWebViewEntry *weakSelf = self;
+    void (^consume)(NSData *) = ^(NSData *raw) {
+        SSTabWebViewEntry *entry = weakSelf;
+        if (![entry acceptsIcon:generation page:page]) return;
+        NSData *png = ssRasterizeFaviconToPNG(raw);
+        if (!png) {
+            [entry tryIcons:icons index:index + 1 page:page generation:generation];
+            return;
+        }
+        entry.hasPageIcon = YES;
+        ss_rust_on_tab_favicon_png(entry.ownerWindow.windowId, entry.tabId.UTF8String,
+                                   page.UTF8String, png.bytes, png.length);
+    };
+    NSString *candidate = icons[index];
+    if ([candidate.lowercaseString hasPrefix:@"data:"]) {
+        NSRange comma = [candidate rangeOfString:@","];
+        if (comma.location == NSNotFound || candidate.length - NSMaxRange(comma) > 4 * ((SSIconByteLimit + 2) / 3)) {
+            consume(nil);
+            return;
+        }
+        NSString *payload = [candidate substringFromIndex:NSMaxRange(comma)];
+        consume([[NSData alloc] initWithBase64EncodedString:payload options:0]);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:candidate];
+    if (!url.host.length || url.user || url.password) {
+        consume(nil);
+        return;
+    }
+    if (!ssUrlsShareHttpOrigin(url, [NSURL URLWithString:page])) {
+        if ([url.scheme.lowercaseString isEqualToString:@"https"]) {
+            [[SSIconDownload new] start:url completion:consume];
+        } else {
+            consume(nil);
+        }
+        return;
+    }
+    NSString *fetchIcon =
+        @"if(new URL(candidate).origin !== location.origin) return null;"
+        @"const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),5000);"
+        @"try { const r=await fetch(candidate,{credentials:'same-origin',redirect:'manual',signal:controller.signal});"
+        @"if(r.type==='opaqueredirect')return 'REDIRECT';"
+        @"if(new URL(r.url).origin!==location.origin)return null;"
+        @"if(!r.ok || /svg/i.test(r.headers.get('content-type')) || +r.headers.get('content-length')>524288) return null;"
+        @"const reader=r.body.getReader(); let text='';"
+        @"while(true){const {value,done}=await reader.read(); if(done)break;"
+        @"if(text.length+value.length>524288)return null;"
+        @"for(let i=0;i<value.length;i+=8192)text+=String.fromCharCode(...value.subarray(i,i+8192));}"
+        @"return btoa(text); } finally {clearTimeout(timer);controller.abort();}";
+    [self.webView callAsyncJavaScript:fetchIcon arguments:@{@"candidate":candidate} inFrame:nil
+        inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
+        if (![weakSelf acceptsIcon:generation page:page]) return;
+        if (error || [@"REDIRECT" isEqual:result]) {
+            // Only the cookie-free session may follow redirects.
+            [[SSIconDownload new] start:url completion:consume];
+        } else {
+            consume([result isKindOfClass:NSString.class] ?
+                [[NSData alloc] initWithBase64EncodedString:result options:0] : nil);
+        }
+    }];
+}
+
+- (void)discoverIcons {
+    NSString *page = self.committedURL;
+    if (self.isProvisionalNavigation || !page.length ||
+        !ssUrlsShareHttpOrigin(self.webView.URL, [NSURL URLWithString:page])) return;
+    NSUInteger generation = ++self.iconGeneration;
+    __weak SSTabWebViewEntry *weakSelf = self;
+    NSString *collectIcons =
+        @"const icons=[[],[],[]]; let dataCount=0;"
+        @"for(const link of document.querySelectorAll('link[rel][href]')){"
+        @"const rel=link.rel.trim().toLowerCase().split(/\\s+/);"
+        @"const rank=rel.includes('icon')?(rel.includes('shortcut')?1:0):rel.includes('apple-touch-icon')?2:-1;"
+        @"if(rank<0 || icons[rank].length>=8)continue;"
+        @"try{const u=new URL(link.getAttribute('href'),document.baseURI);"
+        @"if(u.protocol==='data:'){if(u.href.length>699100 || dataCount>=2 || "
+        @"!/^data:image\\/(png|jpeg|jpg|webp|gif|x-icon|vnd\\.microsoft\\.icon);base64,[a-z0-9+/]+=*$/i.test(u.href))continue; dataCount++;}"
+        @"else if(u.href.length>8192 || (u.protocol!=='https:' && (u.protocol!=='http:' || u.origin!==location.origin)) || u.username || u.password)continue;"
+        @"icons[rank].push(u.href);}catch{}}"
+        @"return [...new Set([...icons.flat(),location.origin+'/favicon.ico'])];";
+    [self.webView callAsyncJavaScript:collectIcons arguments:@{} inFrame:nil
+        inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
+        if (!error && [result isKindOfClass:NSArray.class])
+            [weakSelf tryIcons:result index:0 page:page generation:generation];
+    }];
+}
+
 
 - (void)clearContextMenuCapture {
     self.lastContextMenuWasLink = NO;
@@ -2610,6 +2830,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
                 NSString *liveStr = wv.URL.absoluteString;
                 if (liveStr.length > 0 && ![liveStr isEqualToString:s.committedURL]) {
                     s.committedURL = liveStr;
+                    if (!s.hasPageIcon) [s discoverIcons];
                 }
             }
         }
@@ -2664,6 +2885,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     [self clearContextMenuCapture];
     (void)navigation;
+    self.iconGeneration++;
     self.isProvisionalNavigation = YES;
     [self reportStateToRustWithWebView:webView];
 }
@@ -2673,6 +2895,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     (void)navigation;
     self.isProvisionalNavigation = NO;
     NSString *live = webView.URL.absoluteString;
+    self.hasPageIcon = NO;
     self.committedURL = (live.length > 0) ? live : @"about:blank";
     SSBrowserWindowController *owner = self.ownerWindow;
     if (owner) ss_rust_on_webview_navigation_committed(owner.windowId, self.tabId.UTF8String);
@@ -2688,6 +2911,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
         }
     }
     [self reportStateToRustWithWebView:webView];
+    [self discoverIcons];
     __weak SSTabWebViewEntry *weakTitleSelf = self;
     [webView evaluateJavaScript:@"document.title || ''" completionHandler:^(id titleRes, NSError *err) {
         (void)err;
@@ -3667,7 +3891,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
                 tabRow.stackId = [row[@"stack_id"] isKindOfClass:[NSString class]] ? row[@"stack_id"] : nil;
                 tabRow.titleText = row[@"title"];
                 tabRow.isActiveTab = [row[@"is_active"] boolValue];
-                tabRow.isSuspendedTab = [row[@"is_suspended"] boolValue];
+                tabRow.favicon = ssCachedFavicon(row[@"favicon_path"]);
                 tabRow.isPinnedTab = [row[@"is_pinned"] boolValue];
                 tabRow.palette = self.palette;
                 tabRow.onSelect = ^(NSString *tid) {

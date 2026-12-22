@@ -420,7 +420,58 @@ if (window.opener !== null) {
 }
 </script>"#;
 
-fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHandle, String> {
+fn with_mock_icon(raw_target: &str, body: &str) -> String {
+    let icon = match raw_target {
+        "/missing-icon" => "/missing-icon.png",
+        "/http-redirect-icon" => "/icon-to-origin-b",
+        _ => "/favicon.png",
+    };
+    body.replacen(
+        "<head>",
+        &format!(r#"<head><link rel="icon" href="{icon}">"#),
+        1,
+    )
+}
+
+fn serve_mock_icon(
+    mut stream: &std::net::TcpStream,
+    raw_target: &str,
+    redirect: Option<&str>,
+) -> bool {
+    if raw_target == "/icon-to-origin-b"
+        && let Some(location) = redirect
+    {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return true;
+    }
+
+    if raw_target == "/favicon.png" {
+        let png = crate::favicon::sample_png([35, 112, 210]);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        let _ = stream.write_all(&png);
+        return true;
+    }
+    if matches!(raw_target, "/missing-icon.png" | "/favicon.ico") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return true;
+    }
+
+    false
+}
+
+fn spawn_mock_web_server(
+    server_title: &'static str,
+    redirect_origin: Option<&str>,
+) -> Result<LoopbackServerHandle, String> {
+    let redirect = redirect_origin.map(|origin| format!("{origin}/favicon.png"));
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock web failed: {e}"))?;
     let addr = listener
@@ -440,6 +491,7 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
                 break;
             }
             let hits_conn = Arc::clone(&hits_bg);
+            let redirect = redirect.clone();
             thread::spawn(move || {
                 let Ok(cloned) = stream.try_clone() else {
                     return;
@@ -469,6 +521,10 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
                     {
                         content_length = v.trim().parse::<usize>().ok();
                     }
+                }
+
+                if serve_mock_icon(&stream, raw_target, redirect.as_deref()) {
+                    return;
                 }
 
                 if raw_target.starts_with("/oauth/") {
@@ -501,6 +557,7 @@ fn spawn_mock_web_server(server_title: &'static str) -> Result<LoopbackServerHan
 
                 let (extra_headers, body) =
                     build_mock_web_response(raw_target, &cookie_hdr, server_title);
+                let body = with_mock_icon(raw_target, &body);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -974,8 +1031,8 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     let temp_dir = TempSmokeDir::create()?;
     let state_path = custom_state_path.unwrap_or_else(|| temp_dir.path().join("smoke-state.json"));
 
-    let web_a = spawn_mock_web_server("Starstream Cloud Portal")?;
-    let web_b = spawn_mock_web_server("Untrusted External Site")?;
+    let web_b = spawn_mock_web_server("Untrusted External Site", None)?;
+    let web_a = spawn_mock_web_server("Starstream Cloud Portal", Some(&web_b.base_url))?;
     let vault_email = "miyabi@work.example";
     let vault_pw = "smoke-master-horse-2026";
     let mock_vw = spawn_smoke_vaultwarden_server(&web_a.base_url, vault_email, vault_pw)?;
@@ -1440,6 +1497,7 @@ fn execute_smoke_phases(
     let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
     let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
     let oauth = verify_oauth(win_work, env)?;
+    verify_favicon_fallback(win_work, env)?;
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
@@ -2310,6 +2368,122 @@ struct TabLruPhaseOutcome {
     tab_restore: TabRestoreMetrics,
 }
 
+fn verify_favicon_fallback(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let login = format!("{}/login", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.open_new_tab(win, Some(&login))).unwrap_or_default());
+    let tab = active_tab_of(win)?;
+    for (page, candidate) in [
+        ("/missing-icon", "/missing-icon.png"),
+        ("/http-redirect-icon", "/icon-to-origin-b"),
+    ] {
+        if page == "/http-redirect-icon" {
+            execute_effects(
+                with_controller_mut(|c| c.submit_address_bar(win, &login)).unwrap_or_default(),
+            );
+        }
+        wait_until_loaded(win, 4000);
+        wait_for_favicon(win, tab, false)?;
+        env.origin_b_hits
+            .lock()
+            .map_err(|e| e.to_string())?
+            .remove("/favicon.png");
+        let url = format!("{}{page}", env.origin_a);
+        execute_effects(
+            with_controller_mut(|c| c.submit_address_bar(win, &url)).unwrap_or_default(),
+        );
+        wait_until_loaded(win, 4000);
+        let start = Instant::now();
+        loop {
+            let cleared = with_controller(|c| {
+                c.build_window_view_model(win, 1280., 800.)
+                    .is_some_and(|vm| {
+                        vm.tabs.iter().any(|t| {
+                            t.id == tab.to_string()
+                                && t.is_active
+                                && !t.is_suspended
+                                && t.url == url
+                                && t.favicon_path.is_none()
+                        })
+                    })
+            });
+            if cleared == Some(true)
+                && env.has_origin_a_hit(candidate)
+                && env.has_origin_a_hit("/favicon.ico")
+            {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(4) {
+                return Err(format!("favicon fallback failed for {page}"));
+            }
+            pump_ms(30);
+        }
+        let restored = load_state(&env.state_path).map_err(|e| e.to_string())?;
+        let saved = restored
+            .registry
+            .workspaces()
+            .iter()
+            .find_map(|ws| ws.tabs().tab(tab))
+            .ok_or("missing persisted favicon test tab")?;
+        if saved.url != url || saved.favicon_key.is_some() {
+            return Err(format!("stale persisted favicon for {page}"));
+        }
+        if env
+            .origin_b_hits
+            .lock()
+            .map_err(|e| e.to_string())?
+            .contains("/favicon.png")
+        {
+            return Err(format!(
+                "unexpected cross-origin HTTP favicon request for {page}"
+            ));
+        }
+    }
+    capture_png(win, env, "favicon-fallback.png")?;
+    execute_effects(with_controller_mut(|c| c.close_tab(win, tab)).unwrap_or_default());
+    Ok(())
+}
+
+fn wait_for_favicon(win: WindowId, tab: TabId, suspended: bool) -> Result<PathBuf, String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        if let Some(path) = with_controller(|c| {
+            let vm = c.build_window_view_model(win, 1280., 800.)?;
+            vm.tabs
+                .into_iter()
+                .find(|t| t.id == tab.to_string() && t.is_suspended == suspended)?
+                .favicon_path
+        })
+        .flatten()
+        {
+            return Ok(PathBuf::from(path));
+        }
+        pump_ms(30);
+    }
+    Err(format!("missing favicon for {tab}, suspended={suspended}"))
+}
+
+fn verify_suspended_favicon(
+    win: WindowId,
+    tab: TabId,
+    path: &Path,
+    env: &SmokeEnv,
+) -> Result<(), String> {
+    let restored = load_state(&env.state_path).map_err(|e| e.to_string())?;
+    let restored_path = restored.registry.workspaces().iter().find_map(|ws| {
+        let key = ws.tabs().tab(tab)?.favicon_key.as_deref()?;
+        crate::favicon::resolve_favicon_path(&env.state_path, key)
+    });
+    if !env.has_origin_a_hit("/favicon.png")
+        || wait_for_favicon(win, tab, true)? != path
+        || restored_path.as_deref() != Some(path)
+        || !path.starts_with(env.state_path.with_file_name("favicons"))
+        || parse_png_dimensions(&fs::read(path).map_err(|e| e.to_string())?)? != (32, 32)
+    {
+        return Err("favicon rasterization, eviction or state restore failed".into());
+    }
+    Ok(())
+}
+
 fn phase_verify_tab_lru_and_scroll(
     win_work: WindowId,
     env: &mut SmokeEnv,
@@ -2321,6 +2495,7 @@ fn phase_verify_tab_lru_and_scroll(
     );
     wait_until_loaded(win_work, 4_000);
 
+    let icon = wait_for_favicon(win_work, tab1_id, false)?;
     let target_scroll_y = 640.0_f64;
     let _ = eval_js(
         win_work,
@@ -2355,6 +2530,7 @@ fn phase_verify_tab_lru_and_scroll(
     let tab5_id = active_tab_of(win_work)?;
     record_lru_step(win_work, "tab_5_opened", &mut lru_steps, &mut max_live)?;
 
+    verify_suspended_favicon(win_work, tab1_id, &icon, env)?;
     let mut extra_tabs = Vec::new();
     let (scroll_16_min, scroll_22_def) = verify_vertical_sidebar_scrolling_16_and_22(
         win_work,
@@ -2546,6 +2722,7 @@ fn verify_webview_link_context_menu_and_build_stack(
         with_controller_mut(|c| c.open_new_tab(win_work, Some(&hub_url))).unwrap_or_default(),
     );
     wait_until_loaded(win_work, 4_000);
+    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
     let hub_tab = active_tab_of(win_work)?;
 
     // 1. Non-link paragraph right-click must NOT expose link items and must strip *InNewWindow.
@@ -2591,6 +2768,7 @@ fn verify_webview_link_context_menu_and_build_stack(
         Some("タブスタックで開く"),
     )?;
     wait_until_loaded(win_work, 4_000);
+    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
     let normal_ok = normal_menu["invoked"].as_bool() == Some(true)
         && normal_menu["titles"].as_array().is_some_and(|a| {
             a.first().and_then(|v| v.as_str()) == Some("新しいタブで開く")
@@ -2603,6 +2781,7 @@ fn verify_webview_link_context_menu_and_build_stack(
     // 4. Shadow DOM `<a href="/article/3"><span id="shadow-inner">` right-click -> "タブスタックで開く".
     execute_effects(with_controller_mut(|c| c.select_tab(win_work, hub_tab)).unwrap_or_default());
     wait_until_loaded(win_work, 4_000);
+    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
     let shadow_menu = dispatch_webview_right_click_and_inspect_menu(
         win_work,
         hub_tab,
@@ -2611,6 +2790,7 @@ fn verify_webview_link_context_menu_and_build_stack(
         Some("タブスタックで開く"),
     )?;
     wait_until_loaded(win_work, 4_000);
+    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
     let shadow_ok = shadow_menu["invoked"].as_bool() == Some(true);
     // SAFETY: Verify native live WebView count never exceeds 2 after stack openings.
     let live_wv = unsafe { ss_macos_window_live_webview_count(win_work.0) };
@@ -2641,11 +2821,20 @@ fn capture_expanded_and_collapsed_matrix(
     // 1. Expanded stack matrix (`tab5_id` /login active so unlocked Bitwarden button is also visible).
     execute_effects(with_controller_mut(|c| c.select_tab(win_work, tab5_id)).unwrap_or_default());
     wait_until_loaded(win_work, 4_000);
+    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
 
     execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
     // SAFETY: Set 1280x800 content size.
     unsafe {
         ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    if !with_controller(|c| {
+        c.build_window_view_model(win_work, 1280., 800.)
+            .is_some_and(|vm| vm.tabs.iter().all(|t| t.favicon_path.is_some()))
+    })
+    .unwrap_or(false)
+    {
+        return Err("missing sidebar favicon in expanded matrix".into());
     }
     capture_png(win_work, env, "sumi-default-1280x800.png")?;
 
@@ -4116,8 +4305,40 @@ mod tests {
     }
 
     #[test]
+    fn favicon_loopback_serves_raster_and_missing_icons() {
+        let other = spawn_mock_web_server("other", None).unwrap();
+        let server = spawn_mock_web_server("favicon", Some(&other.base_url)).unwrap();
+        let get = |path: &str| ureq::get(format!("{}{path}", server.base_url)).call();
+        let page = get("/http-redirect-icon")
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        assert!(page.contains(r#"<link rel="icon" href="/icon-to-origin-b">"#));
+        let redirected = get("/icon-to-origin-b").unwrap();
+        assert_eq!(redirected.status(), 200);
+        assert!(
+            other
+                .observed_paths
+                .lock()
+                .unwrap()
+                .contains("/favicon.png")
+        );
+        let mut response = get("/favicon.png").unwrap();
+        assert_eq!(response.headers()["content-type"], "image/png");
+        let bytes = response.body_mut().read_to_vec().unwrap();
+        assert_eq!(parse_png_dimensions(&bytes).unwrap(), (8, 8));
+        for path in ["/missing-icon.png", "/favicon.ico"] {
+            assert!(
+                matches!(get(path), Err(ureq::Error::StatusCode(404))),
+                "expected a missing icon at {path}"
+            );
+        }
+    }
+
+    #[test]
     fn oauth_loopback_requires_redirects_and_exact_post_body() {
-        let server = spawn_mock_web_server("test").unwrap();
+        let server = spawn_mock_web_server("test", None).unwrap();
         let request = |method: &str, path: &str, body: &str| {
             let mut socket =
                 std::net::TcpStream::connect(server.base_url.trim_start_matches("http://"))

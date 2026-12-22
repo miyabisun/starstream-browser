@@ -1215,6 +1215,46 @@ pub extern "C" fn ss_rust_on_webview_navigation_failed(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_favicon_cleared(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    page_url: *const c_char,
+) {
+    let (Some(tid), Some(url)) = (parse_uuid_cstr(tab_uuid), cstr_to_str(page_url)) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.on_tab_favicon_cleared(WindowId(win_id), TabId(tid), url))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+/// # Safety
+/// Strings must be NUL-terminated and the PNG buffer readable for its declared length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_on_tab_favicon_png(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    page_url: *const c_char,
+    png_bytes: *const u8,
+    png_len: usize,
+) {
+    let (Some(tid), Some(url)) = (parse_uuid_cstr(tab_uuid), cstr_to_str(page_url)) else {
+        return;
+    };
+    if png_bytes.is_null() || !(1..=crate::favicon::MAX_PNG_BYTES).contains(&png_len) {
+        return;
+    }
+    // SAFETY: The bridge retains the NSData for this synchronous callback.
+    let bytes = unsafe { std::slice::from_raw_parts(png_bytes, png_len) };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.on_tab_favicon_png(WindowId(win_id), TabId(tid), url, bytes)
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_webview_navigation_committed(win_id: u64, tab_uuid: *const c_char) {
     let Some(tid) = parse_uuid_cstr(tab_uuid) else {
         return;
