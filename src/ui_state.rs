@@ -154,6 +154,10 @@ impl KeyModifiers {
         Self(bits & 0x0f)
     }
 
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self::from_bits(bits)
+    }
+
     pub const fn bits(self) -> u8 {
         self.0
     }
@@ -493,6 +497,34 @@ impl ChromeLayout {
     }
 }
 
+fn primary_and_other(is_macos: bool) -> (KeyModifiers, KeyModifiers) {
+    if is_macos {
+        (KeyModifiers::CMD, KeyModifiers::CTRL)
+    } else {
+        (KeyModifiers::CTRL, KeyModifiers::CMD)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkClickAction {
+    Normal,
+    OpenInNewTab,
+    OpenInTabStack,
+}
+
+pub fn resolve_link_click_action(mods: KeyModifiers, is_macos: bool) -> LinkClickAction {
+    let (primary, other) = primary_and_other(is_macos);
+    if mods.contains(other) || mods.contains(KeyModifiers::ALT) {
+        LinkClickAction::Normal
+    } else if mods.contains(primary) {
+        LinkClickAction::OpenInNewTab
+    } else if mods == KeyModifiers::SHIFT {
+        LinkClickAction::OpenInTabStack
+    } else {
+        LinkClickAction::Normal
+    }
+}
+
 pub fn resolve_shortcut(key: &str, mods: KeyModifiers) -> Option<ShortcutCommand> {
     resolve_shortcut_for_platform(key, mods, true)
 }
@@ -502,11 +534,7 @@ pub fn resolve_shortcut_for_platform(
     mods: KeyModifiers,
     is_macos: bool,
 ) -> Option<ShortcutCommand> {
-    let (primary, other) = if is_macos {
-        (KeyModifiers::CMD, KeyModifiers::CTRL)
-    } else {
-        (KeyModifiers::CTRL, KeyModifiers::CMD)
-    };
+    let (primary, other) = primary_and_other(is_macos);
     if !mods.contains(primary) || mods.contains(other) {
         return None;
     }
@@ -814,6 +842,25 @@ pub fn macos_info_plist_xml(version: &str) -> String {
 mod tests {
     use super::*;
     use crate::theme::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+
+    #[test]
+    fn link_clicks_cover_every_modifier_combination_on_both_platforms() {
+        use LinkClickAction::{Normal, OpenInNewTab, OpenInTabStack};
+        for is_macos in [true, false] {
+            for bits in 0..=15 {
+                let expected = match (is_macos, bits) {
+                    (_, 2) => OpenInTabStack,
+                    (true, 1 | 3) | (false, 8 | 10) => OpenInNewTab,
+                    _ => Normal,
+                };
+                assert_eq!(
+                    resolve_link_click_action(KeyModifiers::from_bits_truncate(bits), is_macos),
+                    expected,
+                    "is_macos={is_macos}, bits={bits:#06b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn popup_dimensions_default_and_clamp_independently() {

@@ -349,6 +349,7 @@ fn links_hub_page_html() -> String {
     <h1 style="margin:0 0 12px 0;font-size:18px;">ドキュメント参照リンク一覧</h1>
     <p id="plain-paragraph" style="margin:0 0 14px 0;color:#97a0aa;font-size:13px;">右クリックのタブスタック起動検証ページです。</p>
     <p style="margin:0 0 10px 0;"><a id="normal-link" href="/article/2" style="color:#7fb0e5;">Spec Note #2 を開く</a></p>
+    <p><a id="blank-link" href="/article/3" target="_blank">Spec Note #3 を開く</a></p>
     <div id="shadow-host" style="margin:0 0 10px 0;"></div>
     <p style="margin:0;"><a id="js-link" href="javascript:void(0)" style="color:#97a0aa;">JavaScript アクション</a></p>
   </div>
@@ -1499,6 +1500,7 @@ fn execute_smoke_phases(
     let oauth = verify_oauth(win_work, env)?;
     verify_favicon_fallback(win_work, env)?;
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
+    phase_verify_modifier_clicks(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
@@ -2620,6 +2622,134 @@ fn invoke_stack_menu_item(win_id: WindowId, stack_uuid: &str, title: &str) -> Re
         ));
     }
     Ok(())
+}
+
+fn click_hub_link(
+    win: WindowId,
+    hub: TabId,
+    link: &str,
+    shift: bool,
+    destination: Option<&str>,
+) -> Result<crate::controller::WindowViewModel, String> {
+    execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
+    wait_until_loaded(win, 4_000);
+    let before = update_view(win)?;
+    let script = format!(
+        r"(() => {{
+        const el = document.getElementById('{link}');
+        el.scrollIntoView({{block:'center'}});
+        window.linkClick = '';
+        el.addEventListener('click', e => {{
+            if (e.isTrusted) window.linkClick = e.shiftKey ? 'shift' : e.metaKey ? 'cmd' : '';
+        }}, {{once:true}});
+        const r = el.getBoundingClientRect();
+        return JSON.stringify([r.left + r.width/2, r.top + r.height/2]);
+    }})()"
+    );
+    let [x, y]: [f64; 2] = serde_json::from_str(&eval_js(win, hub, &script))
+        .map_err(|e| format!("missing link coordinates for {link}: {e}"))?;
+    // SAFETY: Dispatch directly to the active WebView on the main thread.
+    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, shift) } {
+        return Err(format!("could not dispatch click on {link}"));
+    }
+    let key = if shift { "shift" } else { "cmd" };
+    let start = Instant::now();
+    while eval_js(win, hub, "window.linkClick") != key {
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err(format!("{key} click did not reach {link}"));
+        }
+        pump_ms(30);
+    }
+    // Let WebKit finish navigation and any pending new-window request before counting.
+    wait_until_loaded(win, 4_000);
+    let after = update_view(win)?;
+    let expected = before.tabs.len() + usize::from(destination.is_some());
+    if after.tabs.len() != expected {
+        return Err(format!(
+            "{key} click on {link}: expected {expected} tabs, got {}",
+            after.tabs.len()
+        ));
+    }
+    if let Some(url) = destination {
+        let opened = after
+            .tabs
+            .iter()
+            .find(|t| t.is_active)
+            .ok_or("no active tab")?;
+        if before.tabs.iter().any(|t| t.id == opened.id)
+            || opened.url != url
+            || opened.stack_id.is_some() != shift
+            || opened.is_pinned
+        {
+            return Err(format!(
+                "unexpected {key} click result for {link}: {opened:?}"
+            ));
+        }
+    } else if active_tab_of(win)? != hub {
+        return Err(format!("{key} click on {link} changed tabs"));
+    }
+    Ok(after)
+}
+
+fn phase_verify_modifier_clicks(win: WindowId, env: &SmokeEnv) -> Result<(), String> {
+    let url = format!("{}/links-hub", env.origin_a);
+    let normal = format!("{}/article/2", env.origin_a);
+    let blank = format!("{}/article/3", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.open_new_tab(win, Some(&url))).unwrap_or_default());
+    let hub = active_tab_of(win)?;
+    let hub_id = hub.to_string();
+    let before = update_view(win)?;
+    if !before
+        .tabs
+        .iter()
+        .any(|t| t.id == hub_id && !t.is_pinned && t.stack_id.is_none())
+    {
+        return Err("expected unstacked links hub".into());
+    }
+
+    let first = click_hub_link(win, hub, "normal-link", true, Some(&normal))?;
+    let stack = first
+        .stacks
+        .iter()
+        .find(|s| s.contains_active_tab && s.tab_count == 2)
+        .ok_or("expected a two-tab stack after Shift click")?;
+    if !first
+        .tabs
+        .iter()
+        .any(|t| t.id == hub_id && t.stack_id.as_ref() == Some(&stack.id))
+    {
+        return Err("Shift click omitted source from stack".into());
+    }
+    let second = click_hub_link(win, hub, "blank-link", true, Some(&blank))?;
+    if !second
+        .stacks
+        .iter()
+        .any(|s| s.id == stack.id && s.contains_active_tab && s.tab_count == 3)
+    {
+        return Err("Shift click on target=_blank did not extend the original stack".into());
+    }
+
+    click_hub_link(win, hub, "normal-link", false, Some(&normal))?;
+    click_hub_link(win, hub, "blank-link", false, Some(&blank))?;
+    for shift in [true, false] {
+        click_hub_link(win, hub, "js-link", shift, None)?;
+    }
+
+    invoke_tab_menu_item(win, hub, "タブを固定")?;
+    let pinned = click_hub_link(win, hub, "normal-link", true, Some(&normal))?;
+    if !pinned
+        .tabs
+        .iter()
+        .any(|t| t.id == hub_id && t.is_pinned && t.stack_id.is_none())
+        || !pinned
+            .stacks
+            .iter()
+            .any(|s| s.id != stack.id && s.contains_active_tab && s.tab_count == 1)
+    {
+        return Err("Shift click failed to preserve pin and create a separate stack".into());
+    }
+    // The next phase closes all temporary tabs before capturing the sidebar.
+    invoke_tab_menu_item(win, hub, "タブの固定を解除")
 }
 
 fn dispatch_webview_right_click_and_inspect_menu(

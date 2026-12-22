@@ -29,6 +29,7 @@ extern void ss_rust_on_address_submitted(uint64_t win_id, const char *raw_text);
 extern void ss_rust_on_tab_selected(uint64_t win_id, const char *tab_uuid);
 extern void ss_rust_on_tab_closed(uint64_t win_id, const char *tab_uuid);
 extern void ss_rust_on_new_window(uint64_t win_id);
+extern uint8_t ss_rust_link_click_action(uint8_t modifiers);
 extern void ss_rust_on_shortcut_key(uint64_t win_id, const char *key_utf8, uint8_t modifiers);
 extern void ss_rust_on_menu_theme(uint32_t theme_code);
 extern void ss_rust_on_menu_lock_vault(void);
@@ -1389,6 +1390,15 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic) BOOL settingsOpen;
 @end
 
+static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
+    uint8_t bits = 0;
+    if (flags & NSEventModifierFlagCommand) bits |= 0x01;
+    if (flags & NSEventModifierFlagShift) bits |= 0x02;
+    if (flags & NSEventModifierFlagOption) bits |= 0x04;
+    if (flags & NSEventModifierFlagControl) bits |= 0x08;
+    return bits;
+}
+
 @implementation SSBrowserWindow
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -1421,9 +1431,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
         }
 
         if (chars.length > 0) {
-            uint8_t mask = 0x01;
-            if (shift) mask |= 0x02;
-            if (alt) mask |= 0x04;
+            uint8_t mask = ssModifierBitsFromNSEventFlags(flags);
             const char *utf8 = chars.UTF8String;
             if (utf8) {
                 BOOL isBrowserShortcut =
@@ -2381,6 +2389,29 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     return allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
 }
 
+static WKNavigationActionPolicy ssLinkNavigationPolicy(WKNavigationAction *action,
+                                                        SSBrowserWindowController *owner,
+                                                        NSString *sourceTabId) {
+    WKNavigationActionPolicy policy = ssNavigationPolicy(action);
+    if (policy == WKNavigationActionPolicyCancel || !owner ||
+        action.navigationType != WKNavigationTypeLinkActivated) return policy;
+
+    NSString *url = action.request.URL.absoluteString;
+    if (!ssIsHttpOrHttpsUrlString(url)) return policy;
+
+    // Cancel handled links here, before WebKit can request a second view for target="_blank".
+    uint8_t act = ss_rust_link_click_action(ssModifierBitsFromNSEventFlags(action.modifierFlags));
+    if (act == 2) {
+        ss_rust_on_open_link_in_tab_stack(owner.windowId, sourceTabId.UTF8String, url.UTF8String);
+        return WKNavigationActionPolicyCancel;
+    }
+    if (act == 1) {
+        ss_rust_on_open_new_tab_url(owner.windowId, url.UTF8String);
+        return WKNavigationActionPolicyCancel;
+    }
+    return policy;
+}
+
 static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     id text = error.userInfo[NSURLErrorFailingURLStringErrorKey];
     if ([text isKindOfClass:NSString.class] && [text length]) return text;
@@ -2528,7 +2559,11 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
-    decisionHandler(ssNavigationPolicy(action));
+    SSBrowserWindowController *owner = self.ownerWindow;
+    NSString *opener = self.openerTabId;
+    // Popup openers stay live until closed.
+    NSString *source = opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
+    decisionHandler(ssLinkNavigationPolicy(action, owner, source));
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -2864,7 +2899,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
-    decisionHandler(ssNavigationPolicy(action));
+    decisionHandler(ssLinkNavigationPolicy(action, self.ownerWindow, self.tabId));
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -6453,6 +6488,35 @@ bool ss_macos_window_invoke_stack_context_menu_title(
             return false;
         }
         return ssInvokeMenuByTitleOrRep([hdr buildContextMenu], title);
+    }
+}
+
+bool ss_macos_webview_modifier_click(uint64_t win_id, double x, double y, bool shift) {
+    @autoreleasepool {
+        SSBrowserWindowController *owner = gWindows[@(win_id)];
+        if (!owner.activeTabId) return false;
+        WKWebView *view = owner.liveWebViews[owner.activeTabId].webView;
+        if (!view.window || view.hidden) return false;
+        NSPoint point = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
+        if (!NSPointInRect(point, view.visibleRect)) return false;
+        NSPoint location = [view convertPoint:point toView:nil];
+        NSEventModifierFlags flags = shift ? NSEventModifierFlagShift : NSEventModifierFlagCommand;
+        for (NSInteger i = 0; i < 2; i++) {
+            NSEvent *event = [NSEvent mouseEventWithType:i == 0 ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp
+                                                location:location
+                                           modifierFlags:flags
+                                               timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:view.window.windowNumber
+                                                 context:nil
+                                             eventNumber:i + 1
+                                              clickCount:1
+                                                pressure:i == 0 ? 1.0 : 0.0];
+            if (!event) return false;
+            // Bypass window hit testing in background smoke mode without activating the app.
+            if (i == 0) [view mouseDown:event];
+            else [view mouseUp:event];
+        }
+        return true;
     }
 }
 

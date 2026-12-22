@@ -21,7 +21,9 @@ use crate::{
     },
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
-    ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
+    ui_state::{
+        ActiveOverlay, KeyModifiers, LinkClickAction, resolve_link_click_action, resolve_shortcut,
+    },
     updater::{BASE, Release, Staged, Updater, UpdaterError},
     url_input::{SearchEnginePreset, sanitize_navigable_url},
     vaultwarden::{SecretString, VaultError, VaultwardenVault},
@@ -171,6 +173,8 @@ unsafe extern "C" {
         stack_uuid: *const c_char,
         item_title_utf8: *const c_char,
     ) -> bool;
+    pub(crate) fn ss_macos_webview_modifier_click(win_id: u64, x: f64, y: f64, shift: bool)
+    -> bool;
     pub(crate) fn ss_macos_webview_test_context_menu_json(
         win_id: u64,
         tab_uuid: *const c_char,
@@ -783,6 +787,15 @@ pub extern "C" fn ss_rust_on_new_window(win_id: u64) {
     })
     .unwrap_or_default();
     execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_link_click_action(modifiers: u8) -> u8 {
+    match resolve_link_click_action(KeyModifiers::from_bits_truncate(modifiers), true) {
+        LinkClickAction::Normal => 0,
+        LinkClickAction::OpenInNewTab => 1,
+        LinkClickAction::OpenInTabStack => 2,
+    }
 }
 
 #[unsafe(no_mangle)]
