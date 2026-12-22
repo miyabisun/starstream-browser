@@ -26,7 +26,8 @@ use crate::{
     },
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, MatchedVaultItem,
-        VaultError, VaultwardenClient, VaultwardenVault,
+        VaultError, VaultRestoreOutcome, VaultSessionResumeMaterial, VaultwardenClient,
+        VaultwardenVault,
     },
     workspace::{WindowId, WindowRect, WorkspaceRegistry},
 };
@@ -387,7 +388,9 @@ pub struct NavStateViewModel {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultStatusViewModel {
-    pub label: String,
+    pub tooltip: String,
+    pub accessibility_label: String,
+    pub badge: Option<String>,
     pub tier: String,
     pub is_unlocked: bool,
     pub is_unlocking: bool,
@@ -473,6 +476,7 @@ pub struct VaultCandidateViewModel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
+    pub persist_vault_session: bool,
     pub search_engine_preset: SearchEnginePreset,
     pub custom_search_template: Option<String>,
     pub search_error: String,
@@ -504,7 +508,6 @@ pub struct WindowViewModel {
     pub reload_stop_rect: SerializedRect,
     pub address_rect: SerializedRect,
     pub vault_rect: SerializedRect,
-    pub vault_manage_rect: Option<SerializedRect>,
     pub settings_open: bool,
     pub hamburger_update_highlight: bool,
     pub settings: SettingsPaneViewModel,
@@ -533,6 +536,28 @@ pub struct WindowViewModel {
     pub candidates: Vec<VaultCandidateViewModel>,
 }
 
+pub trait VaultSessionStore {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
+    fn save(&self, data: &[u8]) -> Result<(), String>;
+    fn delete(&self) -> Result<(), String>;
+}
+
+#[derive(Clone, Default)]
+pub struct InMemoryVaultSessionStore(std::rc::Rc<std::cell::RefCell<Option<Zeroizing<Vec<u8>>>>>);
+impl VaultSessionStore for InMemoryVaultSessionStore {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        Ok(self.0.borrow().clone())
+    }
+    fn save(&self, data: &[u8]) -> Result<(), String> {
+        self.0.replace(Some(Zeroizing::new(data.to_vec())));
+        Ok(())
+    }
+    fn delete(&self) -> Result<(), String> {
+        self.0.replace(None);
+        Ok(())
+    }
+}
+
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
     update: SettingsPaneViewModel,
@@ -541,6 +566,10 @@ pub struct AppController {
     state_dirty: bool,
     system_appearance: SystemAppearance,
     vault: VaultwardenVault,
+    session_store: Box<dyn VaultSessionStore>,
+    session_device_binding: Option<[u8; 16]>,
+    resume_material: Option<VaultSessionResumeMaterial>,
+    restore_job: Option<u64>,
     vault_unlock_seq: u64,
     active_vault_unlock_job: Option<ActiveUnlockJob>,
     next_window_seq: u64,
@@ -568,6 +597,10 @@ impl AppController {
             state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
+            session_store: Box::<InMemoryVaultSessionStore>::default(),
+            session_device_binding: None,
+            resume_material: None,
+            restore_job: None,
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
             next_window_seq: 0,
@@ -585,12 +618,142 @@ impl AppController {
             state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
+            session_store: Box::<InMemoryVaultSessionStore>::default(),
+            session_device_binding: None,
+            resume_material: None,
+            restore_job: None,
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
             next_window_seq: 0,
             last_workspace: None,
             sessions: BTreeMap::new(),
         }
+    }
+
+    pub fn set_session_store(&mut self, store: Box<dyn VaultSessionStore>) {
+        self.session_store = store;
+    }
+
+    pub fn set_session_device_binding(&mut self, binding: Option<[u8; 16]>) {
+        if self.session_device_binding != binding {
+            self.restore_job = None;
+            self.session_device_binding = binding;
+        }
+    }
+
+    fn clear_saved_session(&self) {
+        if let Err(err) = self.session_store.delete() {
+            eprintln!("Bitwarden session deletion failed: {err}");
+        }
+    }
+
+    fn sync_saved_session(&self) {
+        if self.persisted.persist_vault_session
+            && let Some(resume) = &self.resume_material
+        {
+            self.save_session(resume);
+        } else {
+            self.clear_saved_session();
+        }
+    }
+
+    fn save_session(&self, resume: &VaultSessionResumeMaterial) {
+        let Some(device) = &self.session_device_binding else {
+            return;
+        };
+        if let Err(err) = resume
+            .seal_for_device(device)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| self.session_store.save(&bytes))
+        {
+            eprintln!("Bitwarden session save failed: {err}");
+            self.clear_saved_session();
+        }
+    }
+
+    fn install_unlocked(
+        &mut self,
+        vault: VaultwardenVault,
+        resume: Option<VaultSessionResumeMaterial>,
+    ) {
+        self.vault = vault;
+        self.resume_material = resume;
+        self.sync_saved_session();
+    }
+
+    pub fn set_persist_vault_session(&mut self, enabled: bool) -> Vec<PlatformEffect> {
+        self.persisted.persist_vault_session = enabled;
+        if enabled {
+            self.sync_saved_session();
+        } else {
+            self.lock_vault(None);
+        }
+        self.persist();
+        self.sync_all_windows_effects()
+    }
+
+    pub fn start_async_vault_restore(
+        &mut self,
+    ) -> Option<(u64, VaultwardenClient, VaultSessionResumeMaterial)> {
+        if !self.persisted.persist_vault_session {
+            self.clear_saved_session();
+            return None;
+        }
+        if self.is_vault_unlock_in_progress() || self.vault.is_unlocked() {
+            return None;
+        }
+        let device = self.session_device_binding.as_ref()?;
+        let bytes = match self.session_store.load() {
+            Ok(value) => value?,
+            Err(err) => {
+                eprintln!("Bitwarden session load failed: {err}");
+                return None;
+            }
+        };
+        let server = self.persisted.effective_server_url();
+        let Ok(resume) = VaultSessionResumeMaterial::open_for_device(&bytes, device) else {
+            self.clear_saved_session();
+            return None;
+        };
+        if resume.server_url != server
+            || self
+                .persisted
+                .bitwarden_email
+                .as_ref()
+                .is_none_or(|email| email.trim().to_lowercase() != resume.email_lower)
+            || resume.device_id != self.persisted.vault_device_id.to_string()
+        {
+            self.clear_saved_session();
+            return None;
+        }
+        let client =
+            VaultwardenClient::new_with_device_id(server, self.persisted.vault_device_id).ok()?;
+        self.vault_unlock_seq += 1;
+        self.restore_job = Some(self.vault_unlock_seq);
+        Some((self.vault_unlock_seq, client, resume))
+    }
+
+    pub fn finish_async_vault_restore(
+        &mut self,
+        id: u64,
+        outcome: VaultRestoreOutcome,
+    ) -> Vec<PlatformEffect> {
+        if self.restore_job != Some(id) {
+            return vec![];
+        }
+        self.restore_job = None;
+        match outcome.result {
+            Ok(vault) => self.install_unlocked(vault, outcome.updated_resume),
+            Err(VaultError::SessionExpired | VaultError::Crypto(_)) => self.clear_saved_session(),
+            Err(_) => {
+                if self.persisted.persist_vault_session
+                    && let Some(resume) = outcome.updated_resume
+                {
+                    self.save_session(&resume);
+                }
+            }
+        }
+        self.sync_all_windows_effects()
     }
 
     pub fn restart_cli_args(&self) -> Result<[String; 2], String> {
@@ -643,7 +806,7 @@ impl AppController {
     }
 
     pub const fn is_vault_unlock_in_progress(&self) -> bool {
-        self.active_vault_unlock_job.is_some()
+        self.active_vault_unlock_job.is_some() || self.restore_job.is_some()
     }
 
     pub fn persist(&mut self) {
@@ -2028,12 +2191,15 @@ impl AppController {
         if self.active_vault_unlock_job.is_some() {
             return Vec::new();
         }
+        if mode != VaultConnectionMode::from_persisted(&self.persisted) {
+            self.lock_vault(None);
+        }
         let session = self.sessions.entry(window_id).or_default();
         session.clear_pending_two_factor();
         session.vault_connection_mode = Some(mode);
         session.overlay_error = None;
         session.vault_needs_two_factor = false;
-        vec![PlatformEffect::SyncWindowUi { window_id }]
+        self.sync_all_windows_effects()
     }
 
     fn resolve_unlock_credentials(
@@ -2136,6 +2302,16 @@ impl AppController {
             return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
         }
 
+        self.restore_job = None;
+        if client.server_url() != self.persisted.effective_server_url()
+            || self
+                .persisted
+                .bitwarden_email
+                .as_ref()
+                .is_some_and(|v| v.trim().to_lowercase() != email_lower)
+        {
+            self.lock_vault(None);
+        }
         if let Some(prov) = inherited_provider {
             client.set_two_factor_provider(&email_lower, prov);
         }
@@ -2202,12 +2378,12 @@ impl AppController {
         window_id: WindowId,
         mode: VaultConnectionMode,
         email: &str,
-        unlocked_vault: VaultwardenVault,
+        mut unlocked_vault: VaultwardenVault,
         clean_server_url: String,
         count: usize,
     ) {
-        self.vault.lock();
-        self.vault = unlocked_vault;
+        let resume = unlocked_vault.take_resume_material();
+        self.install_unlocked(unlocked_vault, resume);
         match mode {
             VaultConnectionMode::Us => {
                 self.persisted.bitwarden_region = BitwardenRegion::Us;
@@ -2389,7 +2565,10 @@ impl AppController {
 
     pub fn lock_vault(&mut self, caller_window_id: Option<WindowId>) -> Vec<PlatformEffect> {
         self.active_vault_unlock_job = None;
+        self.restore_job = None;
+        self.resume_material = None;
         self.vault.lock();
+        self.clear_saved_session();
         for session in self.sessions.values_mut() {
             session.clear_pending_two_factor();
             session.vault_needs_two_factor = false;
@@ -2495,7 +2674,7 @@ impl AppController {
             .sessions
             .get(&window_id)
             .map_or(ActiveOverlay::None, |s| s.overlay);
-        if active_overlay.is_modal_sheet() {
+        if active_overlay.is_modal_sheet() && cmd != ShortcutCommand::LockVault {
             return Vec::new();
         }
 
@@ -2547,7 +2726,7 @@ impl AppController {
                 self.open_overlay(window_id, ActiveOverlay::WorkspaceSheet)
             }
             ShortcutCommand::VaultPrimaryAction => self.trigger_vault_primary_action(window_id),
-            ShortcutCommand::OpenVaultSheet => self.open_vault_manage_or_unlock_sheet(window_id),
+            ShortcutCommand::LockVault => self.lock_vault(Some(window_id)),
         }
     }
 
@@ -2577,6 +2756,7 @@ impl AppController {
         folder: Option<&str>,
     ) -> SettingsPaneViewModel {
         SettingsPaneViewModel {
+            persist_vault_session: self.persisted.persist_vault_session,
             search_engine_preset: if session.search_edit == SearchEdit::Inactive {
                 self.persisted.search_engine_preset
             } else {
@@ -2617,23 +2797,12 @@ impl AppController {
 
         let hamburger_update_highlight = self.available_tag().is_some();
         let settings = self.settings_model(session, ws.preferred_vault_folder());
-        let vault_ctrl = resolve_vault_toolbar_control(
-            self.vault.is_unlocked(),
-            matched.len(),
-            session.overlay,
-            settings.update_primary,
-        );
-        let (layout, stacks, stack_rails, sidebar_rows, tabs) = self.build_sidebar_projection(
-            ws,
-            live,
-            content_width,
-            content_height,
-            vault_ctrl.show_manage_quiet_button,
-        );
+        let vault_ctrl = resolve_vault_toolbar_control(self.vault.is_unlocked(), matched.len());
+        let (layout, stacks, stack_rails, sidebar_rows, tabs) =
+            self.build_sidebar_projection(ws, live, content_width, content_height);
 
         let vault_vm = self.build_vault_status_vm(
-            vault_ctrl.label,
-            vault_ctrl.tier,
+            vault_ctrl,
             session.vault_connection_mode,
             session.vault_needs_two_factor,
         );
@@ -2670,7 +2839,6 @@ impl AppController {
             reload_stop_rect: layout.reload_stop_button.into(),
             address_rect: layout.address_bar.into(),
             vault_rect: layout.vault_button.into(),
-            vault_manage_rect: layout.vault_manage_button.map(Into::into),
             settings_open: session.settings_open,
             settings,
             hamburger_update_highlight,
@@ -2727,12 +2895,11 @@ impl AppController {
 
     fn build_vault_status_vm(
         &self,
-        label: String,
-        tier: ButtonTier,
+        control: crate::ui_state::VaultToolbarControl,
         session_mode: Option<VaultConnectionMode>,
         needs_two_factor: bool,
     ) -> VaultStatusViewModel {
-        let tier_str = match tier {
+        let tier_str = match control.tier {
             ButtonTier::Primary => "primary",
             ButtonTier::Secondary => "secondary",
             ButtonTier::Quiet => "quiet",
@@ -2748,9 +2915,11 @@ impl AppController {
             }
         };
         VaultStatusViewModel {
-            label,
+            tooltip: control.tooltip,
+            accessibility_label: control.accessibility_label,
+            badge: control.badge,
             tier: tier_str.into(),
-            is_unlocked: self.vault.is_unlocked(),
+            is_unlocked: control.icon != crate::ui_state::VaultIcon::Locked,
             is_unlocking: self.active_vault_unlock_job.is_some(),
             connection_mode: mode.as_str().into(),
             custom_server_url: self.persisted.custom_server_url.clone().unwrap_or_default(),
@@ -2854,7 +3023,6 @@ impl AppController {
         live: &WindowLiveState,
         content_width: f64,
         content_height: f64,
-        show_manage_quiet_button: bool,
     ) -> (
         ChromeLayout,
         Vec<TabStackViewModel>,
@@ -2896,12 +3064,8 @@ impl AppController {
             }
         }
 
-        let layout = ChromeLayout::compute_with_sidebar(
-            content_width,
-            content_height,
-            &entry_specs,
-            show_manage_quiet_button,
-        );
+        let layout =
+            ChromeLayout::compute_with_sidebar(content_width, content_height, &entry_specs);
 
         let mut visible_tab_rects = BTreeMap::new();
         let mut sidebar_rows = Vec::with_capacity(protos.len());
@@ -3454,11 +3618,13 @@ mod tests {
             ActiveOverlay::VaultUnlockSheet,
             ActiveOverlay::VaultManageSheet,
         ] {
+            seed_session(&mut ctrl);
             ctrl.open_overlay(win, sheet);
             for cmd in [
                 ShortcutCommand::NewWindow,
                 ShortcutCommand::NewTab,
                 ShortcutCommand::CloseTab,
+                ShortcutCommand::CloseWindow,
                 ShortcutCommand::FocusAddressBar,
                 ShortcutCommand::ReloadTab,
                 ShortcutCommand::StopLoading,
@@ -3468,13 +3634,20 @@ mod tests {
                 ShortcutCommand::SelectLastTab,
                 ShortcutCommand::OpenWorkspaceSheet,
                 ShortcutCommand::VaultPrimaryAction,
-                ShortcutCommand::OpenVaultSheet,
             ] {
                 let fx = ctrl.dispatch_shortcut(win, cmd);
                 assert!(
                     fx.is_empty(),
                     "shortcut {cmd:?} must be blocked while modal sheet {sheet:?} is active"
                 );
+            }
+            assert!(ctrl.vault.is_unlocked() && ctrl.session_store.load().unwrap().is_some());
+            assert_eq!(ctrl.sessions[&win].overlay, sheet);
+            ctrl.dispatch_shortcut(win, ShortcutCommand::LockVault);
+            assert!(!ctrl.vault.is_unlocked(), "{sheet:?}");
+            assert!(ctrl.session_store.load().unwrap().is_none(), "{sheet:?}");
+            if sheet == ActiveOverlay::VaultManageSheet {
+                assert_eq!(ctrl.sessions[&win].overlay, ActiveOverlay::None);
             }
             assert_eq!(
                 ctrl.persisted()
@@ -4051,6 +4224,231 @@ mod tests {
         );
     }
 
+    const TEST_DEVICE: [u8; 16] = [0x11; 16];
+
+    fn seed_session(ctrl: &mut AppController) {
+        ctrl.set_session_device_binding(Some(TEST_DEVICE));
+        unlock_session(ctrl);
+    }
+
+    fn unlock_session(ctrl: &mut AppController) {
+        let resume = VaultSessionResumeMaterial::test_resume(ctrl.persisted.vault_device_id);
+        let vault = build_shared_two_folder_test_vault(
+            &resume.email_lower,
+            "master-secret",
+            ["https://portal.example.com"; 2],
+        );
+        ctrl.persisted.bitwarden_email = Some(resume.email_lower.clone());
+        ctrl.persist();
+        ctrl.install_unlocked(vault, Some(resume));
+    }
+
+    #[test]
+    fn corrupted_in_memory_user_key_fails_before_refresh_and_deletes_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        c.set_session_device_binding(Some(TEST_DEVICE));
+        let mut original = VaultSessionResumeMaterial::test_resume(c.persisted.vault_device_id);
+        original.server_url = "http://127.0.0.1:1".into();
+        c.persisted.use_custom_server = true;
+        c.persisted.custom_server_url = Some(original.server_url.clone());
+        c.persisted.bitwarden_email = Some(original.email_lower.clone());
+        c.save_session(&original);
+
+        let (id, client, mut resume) = c.start_async_vault_restore().unwrap();
+        resume.flip_user_key_bit();
+        let outcome = client.refresh_and_sync(&resume);
+        assert_eq!(
+            outcome.result.as_ref().unwrap_err(),
+            &VaultError::Crypto("resume user key integrity check failed".into())
+        );
+        assert!(outcome.updated_resume.is_none());
+        c.finish_async_vault_restore(id, outcome);
+        assert!(!c.vault.is_unlocked() && c.session_store.load().unwrap().is_none());
+        assert_eq!(c.sessions[&WindowId(1)].overlay, ActiveOverlay::None);
+
+        // Even an authenticated record must agree with the original key commitment.
+        let sealed = resume.seal_for_device(&TEST_DEVICE).unwrap();
+        assert!(matches!(
+            VaultSessionResumeMaterial::open_for_device(&sealed, &TEST_DEVICE),
+            Err(VaultError::Crypto(_))
+        ));
+        c.session_store.save(&sealed).unwrap();
+        assert!(c.start_async_vault_restore().is_none());
+        assert!(!c.vault.is_unlocked() && c.session_store.load().unwrap().is_none());
+        assert_eq!(c.sessions[&WindowId(1)].overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn session_lifetime_and_disk_separation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        seed_session(&mut c);
+        let stored = c.session_store.load().unwrap().unwrap();
+        for secret in ["refresh_token", "refresh-secret", "user_key", "AQEBAQ"] {
+            assert!(!stored.windows(secret.len()).any(|b| b == secret.as_bytes()));
+        }
+        let disk = std::fs::read_to_string(&path).unwrap();
+        for secret in [
+            "master-secret",
+            "refresh-secret",
+            "AQEBAQ",
+            "pw-shared",
+            "access_token",
+            "refresh_token",
+            "master_password",
+            "user_key",
+        ] {
+            assert!(!disk.contains(secret), "leaked {secret}");
+        }
+        c.set_persist_vault_session(false);
+        assert!(
+            c.session_store.load().unwrap().is_none()
+                && !c.vault.is_unlocked()
+                && c.resume_material.is_none()
+        );
+        assert!(
+            !crate::storage::load_state(&path)
+                .unwrap()
+                .persist_vault_session
+        );
+        seed_session(&mut c);
+        assert!(c.session_store.load().unwrap().is_none() && c.vault.is_unlocked());
+        c.set_persist_vault_session(true);
+        assert!(c.session_store.load().unwrap().is_some());
+        c.open_overlay(WindowId(1), ActiveOverlay::VaultManageSheet);
+        c.dispatch_shortcut(WindowId(1), ShortcutCommand::LockVault);
+        assert!(
+            !c.vault.is_unlocked()
+                && c.resume_material.is_none()
+                && c.session_store.load().unwrap().is_none()
+        );
+        seed_session(&mut c);
+        c.select_vault_connection_mode(WindowId(1), VaultConnectionMode::Eu);
+        assert!(c.session_store.load().unwrap().is_none() && !c.vault.is_unlocked());
+        seed_session(&mut c);
+        c.begin_vault_unlock(
+            WindowId(1),
+            BITWARDEN_US_VAULT_URL,
+            "other@example.com",
+            "new".to_owned(),
+        )
+        .unwrap();
+        assert!(c.session_store.load().unwrap().is_none() && !c.vault.is_unlocked());
+    }
+
+    #[test]
+    fn missing_device_binding_disables_session_io_and_migration_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut first = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        first.set_session_device_binding(None);
+        unlock_session(&mut first);
+        assert!(first.vault.is_unlocked() && first.session_store.load().unwrap().is_none());
+        first.set_session_device_binding(Some([1; 16]));
+        first.sync_saved_session();
+        let blob = first.session_store.load().unwrap().unwrap();
+        let mut c = AppController::load_from_disk(path, SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        c.session_store = first.session_store;
+        c.set_session_device_binding(None);
+        assert!(c.start_async_vault_restore().is_none());
+        assert_eq!(c.session_store.load().unwrap().unwrap(), blob);
+        c.set_session_device_binding(Some([2; 16]));
+        assert!(c.start_async_vault_restore().is_none());
+        assert!(!c.vault.is_unlocked() && c.session_store.load().unwrap().is_none());
+        assert_eq!(c.sessions[&WindowId(1)].overlay, ActiveOverlay::None);
+        assert!(!c.is_vault_unlock_in_progress());
+    }
+
+    #[test]
+    fn restore_rejects_mismatched_account_server_and_device_before_network_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut first = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        seed_session(&mut first);
+        let bytes = first.session_store.load().unwrap().unwrap();
+        for mismatch in ["email", "server", "device"] {
+            let mut c = AppController::load_from_disk(path.clone(), SystemAppearance::Dark);
+            c.set_session_device_binding(Some(TEST_DEVICE));
+            c.session_store.save(&bytes).unwrap();
+            match mismatch {
+                "email" => c.persisted.bitwarden_email = Some("bob@example.com".into()),
+                "server" => c.persisted.bitwarden_region = BitwardenRegion::Eu,
+                _ => c.persisted.vault_device_id = Uuid::new_v4(),
+            }
+            assert!(
+                c.start_async_vault_restore().is_none()
+                    && c.session_store.load().unwrap().is_none(),
+                "rejected {mismatch}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_restore_handles_offline_revocation_corruption_success_and_late_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut first = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        seed_session(&mut first);
+        let mut c = AppController::load_from_disk(path, SystemAppearance::Dark);
+        c.session_store = first.session_store;
+        c.set_session_device_binding(Some(TEST_DEVICE));
+        c.bootstrap_initial_window();
+        let (id, _, resume) = c.start_async_vault_restore().unwrap();
+        c.finish_async_vault_restore(
+            id,
+            VaultRestoreOutcome {
+                result: Err(VaultError::Network("offline".into())),
+                updated_resume: None,
+            },
+        );
+        assert!(!c.vault.is_unlocked() && c.sessions[&WindowId(1)].overlay == ActiveOverlay::None);
+        let (id, _, _) = c.start_async_vault_restore().unwrap();
+        c.finish_async_vault_restore(
+            id,
+            VaultRestoreOutcome {
+                result: Err(VaultError::SessionExpired),
+                updated_resume: None,
+            },
+        );
+        assert!(
+            c.session_store.load().unwrap().is_none()
+                && c.sessions[&WindowId(1)].overlay == ActiveOverlay::None
+        );
+        c.session_store.save(b"broken").unwrap();
+        assert!(
+            c.start_async_vault_restore().is_none() && c.session_store.load().unwrap().is_none()
+        );
+        c.save_session(&resume);
+        let result = || VaultRestoreOutcome {
+            result: Ok(build_shared_two_folder_test_vault(
+                "alice@example.com",
+                "master-secret",
+                ["https://portal.example.com"; 2],
+            )),
+            updated_resume: Some(resume.clone()),
+        };
+        let (id, _, _) = c.start_async_vault_restore().unwrap();
+        let effects = c.finish_async_vault_restore(id, result());
+        assert!(c.vault.is_unlocked() && c.sessions[&WindowId(1)].overlay == ActiveOverlay::None);
+        assert_eq!(
+            effects,
+            vec![PlatformEffect::SyncWindowUi {
+                window_id: WindowId(1)
+            }]
+        );
+        c.vault.lock();
+        let (id, _, _) = c.start_async_vault_restore().unwrap();
+        c.lock_vault(None);
+        c.finish_async_vault_restore(id, result());
+        assert!(!c.vault.is_unlocked() && c.session_store.load().unwrap().is_none());
+    }
+
     fn build_shared_two_folder_test_vault(
         email: &str,
         pw: &str,
@@ -4465,8 +4863,8 @@ mod tests {
             personal_vm.active_overlay, "none",
             "Personal window unlock sheet dismissed"
         );
-        assert_eq!(work_vm.vault.label, "自動入力 (2)");
-        assert_eq!(personal_vm.vault.label, "自動入力 (2)");
+        assert_eq!(work_vm.vault.badge.as_deref(), Some("2"));
+        assert_eq!(personal_vm.vault.badge.as_deref(), Some("2"));
         assert_eq!(work_vm.candidates[0].cipher_id, "c-work");
         assert_eq!(personal_vm.candidates[0].cipher_id, "c-personal");
 
@@ -4486,7 +4884,7 @@ mod tests {
             .build_window_view_model(win_personal, 1280.0, 800.0)
             .unwrap();
         assert!(!work_after_lock.vault.is_unlocked && !personal_after_lock.vault.is_unlocked);
-        assert_eq!(work_after_lock.vault.label, "Bitwarden 解錠");
+        assert_eq!(work_after_lock.vault.badge, None);
         assert!(work_after_lock.candidates.is_empty() && personal_after_lock.candidates.is_empty());
     }
 
@@ -4666,12 +5064,12 @@ mod tests {
             );
         }
         assert!(
-            vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "secondary",
+            vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "quiet",
             "only update primary"
         );
         c.open_overlay(w, ActiveOverlay::WorkspaceSheet);
         assert!(
-            !vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "secondary",
+            !vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "quiet",
             "only sheet primary"
         );
         c.dismiss_overlay(w);

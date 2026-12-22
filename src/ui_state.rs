@@ -63,12 +63,20 @@ impl ActiveOverlay {
     }
 }
 
-/// Resolved Vaultwarden main toolbar control state and button tier.
+pub const ICON_BUTTON_SIZE: f64 = 30.0;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultIcon {
+    Locked,
+    UnlockedIdle,
+    UnlockedCandidates(usize),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultToolbarControl {
-    pub label: String,
+    pub icon: VaultIcon,
     pub tier: ButtonTier,
-    pub show_manage_quiet_button: bool,
+    pub badge: Option<String>,
+    pub tooltip: String,
+    pub accessibility_label: String,
 }
 
 /// Axis-aligned rectangle in top-left logical window coordinates (`isFlipped = true`).
@@ -121,7 +129,6 @@ pub struct ChromeLayout {
     pub reload_stop_button: RectF,
     pub address_bar: RectF,
     pub vault_button: RectF,
-    pub vault_manage_button: Option<RectF>,
     pub hamburger_button: RectF,
     pub workspace_select_button: RectF,
     pub workspace_add_button: RectF,
@@ -187,7 +194,7 @@ pub enum ShortcutCommand {
     SelectLastTab,
     OpenWorkspaceSheet,
     VaultPrimaryAction,
-    OpenVaultSheet,
+    LockVault,
 }
 
 /// Parsed command-line action for `starstream-browser`.
@@ -207,52 +214,37 @@ pub enum CliAction {
     },
 }
 
-/// Resolves the Vaultwarden toolbar action label and button tier.
-///
-/// Whenever any sheet or popover is open (`overlay != ActiveOverlay::None`), the toolbar button
-/// drops from `Primary` to `Secondary` so at most one `Primary` button exists across the window.
 pub fn resolve_vault_toolbar_control(
     is_unlocked: bool,
     candidate_count: usize,
-    overlay: ActiveOverlay,
-    update_primary: bool,
 ) -> VaultToolbarControl {
-    let allow_primary = !update_primary && overlay == ActiveOverlay::None;
-
-    if !is_unlocked {
-        return VaultToolbarControl {
-            label: "Bitwarden 解錠".to_owned(),
-            tier: if allow_primary {
-                ButtonTier::Primary
-            } else {
-                ButtonTier::Secondary
-            },
-            show_manage_quiet_button: false,
-        };
-    }
-
-    if candidate_count == 0 {
-        return VaultToolbarControl {
-            label: "Bitwarden".to_owned(),
-            tier: ButtonTier::Secondary,
-            show_manage_quiet_button: false,
-        };
-    }
-
-    let label = if candidate_count == 1 {
-        "自動入力".to_owned()
-    } else {
-        format!("自動入力 ({candidate_count})")
+    let count = if is_unlocked { candidate_count } else { 0 };
+    let (icon, tier, state) = match (is_unlocked, count) {
+        (false, _) => (VaultIcon::Locked, ButtonTier::Quiet, "施錠中・解錠"),
+        (true, 0) => (
+            VaultIcon::UnlockedIdle,
+            ButtonTier::Secondary,
+            "解錠済み・管理",
+        ),
+        (true, n) => (
+            VaultIcon::UnlockedCandidates(n),
+            ButtonTier::Secondary,
+            "解錠済み・自動入力",
+        ),
     };
-
+    let tooltip = format!("Bitwarden {state}（候補 {count} 件） Cmd+Shift+L");
     VaultToolbarControl {
-        label,
-        tier: if allow_primary {
-            ButtonTier::Primary
-        } else {
-            ButtonTier::Secondary
-        },
-        show_manage_quiet_button: true,
+        icon,
+        tier,
+        badge: (count > 0).then(|| {
+            if count > 9 {
+                "9+".into()
+            } else {
+                count.to_string()
+            }
+        }),
+        accessibility_label: tooltip.clone(),
+        tooltip,
     }
 }
 
@@ -264,26 +256,15 @@ struct SidebarEntriesGeometry {
 }
 
 impl ChromeLayout {
-    pub fn compute(
-        window_width: f64,
-        window_height: f64,
-        tab_count: usize,
-        show_vault_manage_button: bool,
-    ) -> Self {
+    pub fn compute(window_width: f64, window_height: f64, tab_count: usize) -> Self {
         let entries = vec![SidebarEntrySpec::UnpinnedTab; tab_count];
-        Self::compute_with_sidebar(
-            window_width,
-            window_height,
-            &entries,
-            show_vault_manage_button,
-        )
+        Self::compute_with_sidebar(window_width, window_height, &entries)
     }
 
     pub fn compute_with_sidebar(
         window_width: f64,
         window_height: f64,
         entries: &[SidebarEntrySpec],
-        show_vault_manage_button: bool,
     ) -> Self {
         let w = window_width.max(MIN_WINDOW_WIDTH);
         let h = window_height.max(MIN_WINDOW_HEIGHT);
@@ -305,7 +286,7 @@ impl ChromeLayout {
         );
 
         let pad_x = 8.0;
-        let nav_size = 30.0;
+        let nav_size = ICON_BUTTON_SIZE;
         let nav_gap = 4.0;
         let group_gap = 8.0;
         let ctrl_y = (toolbar_h - nav_size) * 0.5;
@@ -316,26 +297,12 @@ impl ChromeLayout {
             RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
 
         let hamburger_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
-        let (vault_manage_button, right_anchor_x) = if show_vault_manage_button {
-            let mgr = RectF::new(
-                hamburger_button.x - nav_gap - nav_size,
-                ctrl_y,
-                nav_size,
-                nav_size,
-            );
-            (Some(mgr), mgr.x)
-        } else {
-            (None, hamburger_button.x)
-        };
-
-        let vault_width = if w >= 1040.0 { 150.0 } else { 140.0 };
         let vault_button = RectF::new(
-            right_anchor_x - group_gap - vault_width,
+            hamburger_button.x - nav_gap - nav_size,
             ctrl_y,
-            vault_width,
+            nav_size,
             nav_size,
         );
-
         let addr_x = reload_stop_button.right() + group_gap;
         let addr_w = (vault_button.x - group_gap - addr_x).max(160.0);
         let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
@@ -383,7 +350,6 @@ impl ChromeLayout {
             reload_stop_button,
             address_bar,
             vault_button,
-            vault_manage_button,
             hamburger_button,
             workspace_select_button,
             workspace_add_button,
@@ -553,7 +519,7 @@ pub fn resolve_shortcut_for_platform(
 
     if has_alt && !has_shift {
         return match lower.as_str() {
-            "l" => Some(ShortcutCommand::OpenVaultSheet),
+            "l" => Some(ShortcutCommand::LockVault),
             _ => None,
         };
     }
@@ -881,67 +847,36 @@ mod tests {
     }
 
     #[test]
-    fn enforces_single_primary_and_max_two_bordered_buttons_in_toolbar() {
-        let locked = resolve_vault_toolbar_control(false, 0, ActiveOverlay::None, false);
-        assert_eq!(
-            locked.tier,
-            ButtonTier::Primary,
-            "locked vault button is Primary"
-        );
-        assert_eq!(locked.label, "Bitwarden 解錠", "locked vault label");
-        assert!(
-            !locked.show_manage_quiet_button,
-            "locked state does not need separate manage button"
-        );
-
-        let unlocked_zero = resolve_vault_toolbar_control(true, 0, ActiveOverlay::None, false);
-        assert_eq!(
-            unlocked_zero.tier,
-            ButtonTier::Secondary,
-            "unlocked with 0 matches downgrades to Secondary"
-        );
-        assert_eq!(
-            unlocked_zero.label, "Bitwarden",
-            "unlocked zero-match label"
-        );
-
-        let unlocked_one = resolve_vault_toolbar_control(true, 1, ActiveOverlay::None, false);
-        assert_eq!(unlocked_one.tier, ButtonTier::Primary, "1 match is Primary");
-        assert_eq!(unlocked_one.label, "自動入力", "1 match concise label");
-        assert!(
-            unlocked_one.show_manage_quiet_button,
-            "separate Quiet manage/lock icon shown alongside autofill"
-        );
-
-        let unlocked_multi = resolve_vault_toolbar_control(true, 2, ActiveOverlay::None, false);
-        assert_eq!(
-            unlocked_multi.tier,
-            ButtonTier::Primary,
-            "multiple matches is Primary"
-        );
-        assert_eq!(
-            unlocked_multi.label, "自動入力 (2)",
-            "candidate count displayed in label"
-        );
-
-        for overlay in [
-            ActiveOverlay::WorkspaceSheet,
-            ActiveOverlay::VaultUnlockSheet,
-            ActiveOverlay::VaultManageSheet,
-            ActiveOverlay::VaultCandidatePopover,
+    fn compact_icon_reports_state_and_uncapped_accessible_count() {
+        for (unlocked, count, icon, badge) in [
+            (false, 3, VaultIcon::Locked, None),
+            (true, 0, VaultIcon::UnlockedIdle, None),
+            (true, 1, VaultIcon::UnlockedCandidates(1), Some("1")),
+            (true, 2, VaultIcon::UnlockedCandidates(2), Some("2")),
+            (true, 10, VaultIcon::UnlockedCandidates(10), Some("9+")),
         ] {
-            let bg_locked = resolve_vault_toolbar_control(false, 0, overlay, false);
+            let control = resolve_vault_toolbar_control(unlocked, count);
+            assert_eq!(control.icon, icon);
+            assert_eq!(control.badge.as_deref(), badge);
             assert_eq!(
-                bg_locked.tier,
-                ButtonTier::Secondary,
-                "toolbar drops Primary while {overlay:?} is open"
+                control.tier,
+                if unlocked {
+                    ButtonTier::Secondary
+                } else {
+                    ButtonTier::Quiet
+                }
             );
-            let bg_matched = resolve_vault_toolbar_control(true, 3, overlay, false);
-            assert_eq!(
-                bg_matched.tier,
-                ButtonTier::Secondary,
-                "toolbar drops autofill Primary while {overlay:?} is open"
-            );
+            for label in [control.tooltip, control.accessibility_label] {
+                assert!(
+                    label.contains("Cmd+Shift+L")
+                        && label.contains(if unlocked {
+                            "解錠済み"
+                        } else {
+                            "施錠中"
+                        })
+                );
+                assert!(label.contains(&format!("{} 件", if unlocked { count } else { 0 })));
+            }
         }
     }
 
@@ -992,34 +927,25 @@ mod tests {
                 && layout.reload_stop_button.right() < layout.address_bar.x
                 && layout.address_bar.width >= 400.0
                 && layout.address_bar.right() < layout.vault_button.x
-                && layout.vault_button.width >= 140.0
+                && (layout.vault_button.width - 30.0).abs() < 0.01
+                && (layout.vault_button.height - 30.0).abs() < 0.01
+                && layout.address_bar.width >= w - 200.0
                 && layout.hamburger_button.right() <= w - 8.0 + 0.01,
             "toolbar controls ordered cleanly without Workspace button"
         );
-        if let Some(mgr_rect) = layout.vault_manage_button {
-            assert!(
-                layout.vault_button.right() < mgr_rect.x
-                    && mgr_rect.right() < layout.hamburger_button.x,
-                "vault -> manage -> theme ordered cleanly"
-            );
-        } else {
-            assert!(
-                layout.vault_button.right() < layout.hamburger_button.x,
-                "vault -> theme ordered cleanly"
-            );
-        }
+        assert!(layout.vault_button.right() < layout.hamburger_button.x);
     }
 
     #[test]
     fn computes_single_row_toolbar_and_vertical_sidebar_layout_at_default_and_min_sizes() {
-        for (w, h, expected_sidebar_w, tabs, manage) in [
-            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 224.0, 5, true),
-            (960.0, 700.0, 224.0, 3, false),
-            (959.0, 700.0, 188.0, 3, true),
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 1, false),
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 8, true),
+        for (w, h, expected_sidebar_w, tabs) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 224.0, 5),
+            (960.0, 700.0, 224.0, 3),
+            (959.0, 700.0, 188.0, 3),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 1),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 8),
         ] {
-            let layout = ChromeLayout::compute(w, h, tabs, manage);
+            let layout = ChromeLayout::compute(w, h, tabs);
             assert_toolbar_and_sidebar_invariants(&layout, w, h, expected_sidebar_w);
             assert!(
                 layout.workspace_select_button.x >= 6.0
@@ -1049,7 +975,7 @@ mod tests {
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         ] {
-            let many = ChromeLayout::compute(w, h, 22, true);
+            let many = ChromeLayout::compute(w, h, 22);
             assert_eq!(many.entry_rects.len(), 22);
             assert!(
                 many.tabs_content_height > many.tabs_viewport_rect.height,
@@ -1064,7 +990,6 @@ mod tests {
                 w,
                 h,
                 &[SidebarEntrySpec::PinnedTab, SidebarEntrySpec::PinnedTab],
-                false,
             );
             assert!(
                 only_pinned.pinned_divider_rect.is_none(),
@@ -1082,7 +1007,6 @@ mod tests {
                     SidebarEntrySpec::StackHeader { collapsed: true },
                     SidebarEntrySpec::UnpinnedTab,
                 ],
-                false,
             );
             let div = mixed
                 .pinned_divider_rect
@@ -1126,7 +1050,7 @@ mod tests {
             ("]", cmd, ShortcutCommand::NavigateForward),
             ("N", cmd_shift, ShortcutCommand::OpenWorkspaceSheet),
             ("L", cmd_shift, ShortcutCommand::VaultPrimaryAction),
-            ("l", cmd_alt, ShortcutCommand::OpenVaultSheet),
+            ("l", cmd_alt, ShortcutCommand::LockVault),
             ("1", cmd, ShortcutCommand::SelectTabSlot(0)),
             ("8", cmd, ShortcutCommand::SelectTabSlot(7)),
             ("9", cmd, ShortcutCommand::SelectLastTab),
@@ -1416,8 +1340,12 @@ mod tests {
         );
         for unlocked in [true, false] {
             assert_eq!(
-                resolve_vault_toolbar_control(unlocked, 1, ActiveOverlay::None, true).tier,
-                ButtonTier::Secondary,
+                resolve_vault_toolbar_control(unlocked, 1).tier,
+                if unlocked {
+                    ButtonTier::Secondary
+                } else {
+                    ButtonTier::Quiet
+                },
                 "update owns primary"
             );
         }

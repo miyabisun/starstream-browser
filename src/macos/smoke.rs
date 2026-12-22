@@ -22,7 +22,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    controller::{AppController, PlatformEffect, StatusTone, VaultConnectionMode},
+    controller::{
+        AppController, PlatformEffect, StatusTone, VaultConnectionMode, VaultSessionStore,
+    },
     macos::{
         execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
         ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
@@ -58,8 +60,9 @@ use crate::{
     ui_state::{ActiveOverlay, ShortcutCommand, parse_png_dimensions},
     vaultwarden::{
         BITWARDEN_CLIENT_NAME, BITWARDEN_CLIENT_VERSION, KdfConfig, SymmetricKey, SyncCipher,
-        SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, derive_master_key,
-        derive_master_password_hash, encrypt_cose_type7_utf8, encrypt_type2, stretch_master_key,
+        SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, VaultError,
+        VaultSessionResumeMaterial, derive_master_key, derive_master_password_hash,
+        encrypt_cose_type7_utf8, encrypt_type2, stretch_master_key,
     },
     workspace::WindowId,
 };
@@ -237,7 +240,52 @@ impl Drop for LoopbackServerHandle {
     }
 }
 
+struct SmokeKeychain {
+    store: super::MacosKeychainSessionStore,
+    path: String,
+}
+
+impl SmokeKeychain {
+    fn create(path: &Path) -> Result<Self, String> {
+        let service = CString::new(format!(
+            "dev.starstream.browser.smoke.{}",
+            std::process::id()
+        ))
+        .map_err(|e| e.to_string())?;
+        let store = super::MacosKeychainSessionStore::new(service, Some(path))?;
+        let path = path
+            .to_str()
+            .ok_or("non-UTF-8 smoke keychain path")?
+            .to_owned();
+        run_checked_cmd(
+            "/usr/bin/security",
+            &["create-keychain", "-p", "starstream-smoke", &path],
+        )?;
+        // Install the cleanup guard before unlocking so failures also remove the file.
+        let guard = Self { store, path };
+        run_checked_cmd(
+            "/usr/bin/security",
+            &["unlock-keychain", "-p", "starstream-smoke", &guard.path],
+        )?;
+        Ok(guard)
+    }
+}
+
+impl Drop for SmokeKeychain {
+    fn drop(&mut self) {
+        if let Err(error) = self.store.delete() {
+            eprintln!("Smoke Keychain cleanup failed: {error}");
+        }
+        if let Err(error) = run_checked_cmd("/usr/bin/security", &["delete-keychain", &self.path])
+            && Path::new(&self.path).exists()
+        {
+            eprintln!("Smoke Keychain removal failed: {error}");
+        }
+    }
+}
+
 struct SmokeEnv {
+    keychain: SmokeKeychain,
     frontmost: i32,
     temp_dir: PathBuf,
     state_path: PathBuf,
@@ -666,7 +714,7 @@ fn build_mock_vault_responses(
 
     let prelogin_json = serde_json::json!({ "kdf": 0, "kdfIterations": 2000 }).to_string();
     let token_json = serde_json::json!({
-        "access_token": "smoke-vault-token",
+        "access_token": "smoke-vault-token","refresh_token":"smoke-initial-refresh",
         "token_type": "Bearer",
         "expires_in": 3600,
         "Key": enc_user_key,
@@ -738,6 +786,45 @@ fn spawn_smoke_vaultwarden_server(
     })
 }
 
+fn smoke_token_response(body_str: &str, data: &MockVaultResponses) -> (&'static str, String) {
+    let form: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes())
+            .into_owned()
+            .collect();
+    if form.get("grant_type").map(String::as_str) == Some("refresh_token")
+        && form.get("refresh_token").map(String::as_str) == Some("smoke-initial-refresh")
+    {
+        (
+            "200 OK",
+            r#"{"access_token":"smoke-new-access","refresh_token":"smoke-rotated-refresh"}"#.into(),
+        )
+    } else if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
+        && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
+    {
+        let tfa_tok = form.get("twoFactorToken").map(String::as_str);
+        let tfa_prov = form.get("twoFactorProvider").map(String::as_str);
+        if tfa_tok.is_none() {
+            (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["7","1"],"TwoFactorProviders2":{"1":{"Email":"m***@example.com"},"7":{}}}"#.to_owned(),
+                        )
+        } else if tfa_tok == Some("654321") && tfa_prov == Some("1") {
+            ("200 OK", data.token_json.clone())
+        } else {
+            (
+                            "400 Bad Request",
+                            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Invalid token.","Object":"error"}}"#.to_owned(),
+                        )
+        }
+    } else {
+        (
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#
+                .to_owned(),
+        )
+    }
+}
+
 fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVaultResponses) {
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -757,6 +844,7 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
     let mut client_name = String::new();
     let mut client_ver = String::new();
     let mut device_type = String::new();
+    let mut bearer = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -770,6 +858,8 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
                 trimmed.clone_into(&mut client_name);
             } else if k.eq_ignore_ascii_case("bitwarden-client-version") {
                 trimmed.clone_into(&mut client_ver);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                trimmed.clone_into(&mut bearer);
             } else if k.eq_ignore_ascii_case("device-type") {
                 trimmed.clone_into(&mut device_type);
             }
@@ -788,34 +878,15 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
     let (status, payload) = if has_required_client_headers {
         match (method.as_str(), path.as_str()) {
             ("POST", "/identity/accounts/prelogin") => ("200 OK", data.prelogin_json.clone()),
-            ("POST", "/identity/connect/token") => {
-                let form: std::collections::HashMap<String, String> =
-                    url::form_urlencoded::parse(body_str.as_bytes())
-                        .into_owned()
-                        .collect();
-                if form.get("username").map(String::as_str) == Some(data.expected_email.as_str())
-                    && form.get("password").map(String::as_str) == Some(data.expected_hash.as_str())
-                {
-                    let tfa_tok = form.get("twoFactorToken").map(String::as_str);
-                    let tfa_prov = form.get("twoFactorProvider").map(String::as_str);
-                    if tfa_tok.is_none() {
-                        (
-                            "400 Bad Request",
-                            r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["7","1"],"TwoFactorProviders2":{"1":{"Email":"m***@example.com"},"7":{}}}"#.to_owned(),
-                        )
-                    } else if tfa_tok == Some("654321") && tfa_prov == Some("1") {
-                        ("200 OK", data.token_json.clone())
-                    } else {
-                        (
-                            "400 Bad Request",
-                            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Invalid token.","Object":"error"}}"#.to_owned(),
-                        )
-                    }
-                } else {
-                    ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#.to_owned())
-                }
+            ("POST", "/identity/connect/token") => smoke_token_response(&body_str, data),
+            ("GET", "/api/sync")
+                if matches!(
+                    bearer.as_str(),
+                    "Bearer smoke-vault-token" | "Bearer smoke-new-access"
+                ) =>
+            {
+                ("200 OK", data.sync_json.clone())
             }
-            ("GET", "/api/sync") => ("200 OK", data.sync_json.clone()),
             _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
         }
     } else {
@@ -1044,8 +1115,14 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     ctrl.configure_workspace(work_ws_id, "Work", Some("Work".into()))
         .map_err(|e| e.to_string())?;
 
+    let keychain = SmokeKeychain::create(&temp_dir.path().join("smoke.keychain-db"))?;
+    ctrl.set_session_device_binding(Some(
+        super::hardware_uuid().ok_or("hardware UUID unavailable")?,
+    ));
+    ctrl.set_session_store(Box::new(keychain.store.clone()));
     install_runtime(ctrl, Some(pb_cstr.clone()), true);
     let mut env = SmokeEnv {
+        keychain,
         frontmost,
         temp_dir: temp_dir.path().to_path_buf(),
         state_path,
@@ -1093,6 +1170,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
             super::ss_macos_focus_changes(),
         )
     };
+    env.keychain.store.delete()?;
     let mut metrics = result?;
     metrics.final_frontmost_app_pid = final_frontmost_app_pid;
     metrics.frontmost_changes = frontmost_changes;
@@ -1496,6 +1574,7 @@ fn execute_smoke_phases(
     }
 
     let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
+    verify_session_restart(win_work, env)?;
     let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
     let oauth = verify_oauth(win_work, env)?;
     verify_favicon_fallback(win_work, env)?;
@@ -1659,7 +1738,7 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
         with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default();
     execute_effects(fx);
     wait_until_loaded(win_work, 4_000);
-    capture_png(win_work, env, "sumi-locked-toolbar-1280x800.png")?;
+    capture_vault_matrix(win_work, env, "locked")?;
 
     let fx = with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultUnlockSheet))
         .unwrap_or_default();
@@ -1698,6 +1777,203 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
     capture_png(win_work, env, "sumi-bitwarden-manage-sheet.png")?;
     execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
     Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
+}
+
+fn capture_vault_matrix(win: WindowId, env: &mut SmokeEnv, state: &str) -> Result<(), String> {
+    for (theme, name) in [(ThemeMode::Yuki, "yuki"), (ThemeMode::Sumi, "sumi")] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(theme)).unwrap_or_default());
+        for (w, h) in [(800, 560), (1280, 800)] {
+            // SAFETY: Resizes the live background window on the main thread.
+            unsafe {
+                ss_macos_window_set_content_size(win.0, f64::from(w), f64::from(h));
+            }
+            sync_window_ui_now(win);
+            capture_png(win, env, &format!("{name}-{state}-toolbar-{w}x{h}.png"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_saved_session(env: &SmokeEnv, expected: Option<&str>) -> Result<(), String> {
+    let data = env.keychain.store.load()?;
+    match (data, expected) {
+        (None, None) => {}
+        (Some(bytes), Some(value)) => {
+            #[derive(serde::Deserialize)]
+            struct Secrets<'a> {
+                refresh_token: &'a str,
+                user_key: &'a str,
+            }
+            let device = super::hardware_uuid().ok_or("hardware UUID unavailable")?;
+            let resume = VaultSessionResumeMaterial::open_for_device(&bytes, &device)
+                .map_err(|_| "could not open session on this Mac")?;
+            let json = resume
+                .to_bytes()
+                .map_err(|_| "could not serialize session")?;
+            let secrets: Secrets = serde_json::from_slice(&json).map_err(|_| "invalid session")?;
+            if secrets.refresh_token != value || secrets.user_key.is_empty() {
+                return Err("unexpected Keychain credentials".into());
+            }
+            for secret in ["refresh_token", "user_key", value, secrets.user_key] {
+                if bytes.windows(secret.len()).any(|w| w == secret.as_bytes()) {
+                    return Err("plaintext credentials in Keychain".into());
+                }
+            }
+        }
+        _ => return Err("unexpected Keychain session".into()),
+    }
+    let state = fs::read_to_string(&env.state_path).map_err(|e| e.to_string())?;
+    for secret in [
+        env.vault_pw.as_str(),
+        "smoke-vault-token",
+        "smoke-initial-refresh",
+        "smoke-new-access",
+        "smoke-rotated-refresh",
+        "Personal-Pass-88!",
+        "Work-S3cret-2026!",
+        "Single-Ops-Pass-42!",
+        "refresh_token",
+        "access_token",
+        "user_key",
+        "master_password",
+    ] {
+        if state.contains(secret) {
+            return Err("secret found in browser state".into());
+        }
+    }
+    Ok(())
+}
+
+fn toggle_persistence(win: WindowId, env: &SmokeEnv, enabled: bool) -> Result<(), String> {
+    settings_probe(win, 1)?;
+    settings_probe(win, 18)?;
+    settings_probe(win, 19)?;
+    settings_probe(win, 2)?;
+    if load_state(&env.state_path)
+        .map_err(|e| e.to_string())?
+        .persist_vault_session
+        != enabled
+    {
+        return Err("persistence checkbox was not saved".into());
+    }
+    Ok(())
+}
+
+fn verify_device_migration(
+    env: &SmokeEnv,
+    ctrl: &mut AppController,
+    win: WindowId,
+) -> Result<(), String> {
+    let device = super::hardware_uuid().ok_or("hardware UUID unavailable")?;
+    let blob = env
+        .keychain
+        .store
+        .load()?
+        .ok_or("missing migration fixture")?;
+    let mut other = device;
+    other[0] ^= 1;
+    if !matches!(
+        VaultSessionResumeMaterial::open_for_device(&blob, &other),
+        Err(VaultError::SessionExpired)
+    ) {
+        return Err("migrated session passed device check".into());
+    }
+    ctrl.set_session_device_binding(Some(other));
+    if ctrl.start_async_vault_restore().is_some() || env.keychain.store.load()?.is_some() {
+        return Err("migrated session was not discarded".into());
+    }
+    let vm = ctrl
+        .build_window_view_model(win, 1280.0, 800.0)
+        .ok_or("missing migration window")?;
+    if vm.vault.is_unlocked || vm.active_overlay != "none" || ctrl.is_vault_unlock_in_progress() {
+        return Err("migration did not leave the vault silently locked".into());
+    }
+    // Restore the original sealed fixture for the same-device restart.
+    ctrl.set_session_device_binding(Some(device));
+    env.keychain.store.save(&blob)
+}
+
+fn verify_session_restart(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    check_saved_session(env, Some("smoke-initial-refresh"))?;
+    let tab = active_tab_of(win)?;
+    shutdown_runtime_now();
+    let mut ctrl = AppController::load_from_disk(env.state_path.clone(), SystemAppearance::Dark);
+    ctrl.set_session_store(Box::new(env.keychain.store.clone()));
+    // Rebind the existing native window and WebView to their persisted IDs.
+    ctrl.bootstrap_initial_window();
+    verify_device_migration(env, &mut ctrl, win)?;
+    install_runtime(ctrl, Some(env.pb_cstr.clone()), true);
+    if active_tab_of(win)? != tab {
+        return Err("restart lost login tab".into());
+    }
+    sync_window_ui_now(win);
+    super::start_async_vault_restore();
+    wait_for_vault_job_idle();
+    let vm = update_view(win)?;
+    if !vm.vault.is_unlocked
+        || vm.active_overlay != "none"
+        || vm.vault.badge.as_deref() != Some("2")
+    {
+        return Err("silent restore or login badge failed".into());
+    }
+    check_saved_session(env, Some("smoke-rotated-refresh"))?;
+    capture_vault_matrix(win, env, "unlocked")?;
+    verify_single_candidate_autofill(win, &env.origin_a)?;
+    execute_effects(with_controller_mut(|c| c.lock_vault(Some(win))).unwrap_or_default());
+    check_saved_session(env, None)?;
+    super::start_async_vault_restore();
+    wait_for_vault_job_idle();
+    let vm = update_view(win)?;
+    if vm.vault.is_unlocked || vm.active_overlay != "none" {
+        return Err("explicit lock did not survive restore".into());
+    }
+    toggle_persistence(win, env, false)?;
+    unlock_fixture(win, env);
+    if !update_view(win)?.vault.is_unlocked {
+        return Err("unlock while disabled failed".into());
+    }
+    check_saved_session(env, None)?;
+    toggle_persistence(win, env, true)?;
+    check_saved_session(env, Some("smoke-initial-refresh"))?;
+    toggle_persistence(win, env, false)?;
+    check_saved_session(env, None)?;
+    toggle_persistence(win, env, true)?;
+    unlock_fixture(win, env);
+    check_saved_session(env, Some("smoke-initial-refresh"))?;
+    execute_effects(
+        with_controller_mut(|c| c.select_vault_connection_mode(win, VaultConnectionMode::Eu))
+            .unwrap_or_default(),
+    );
+    check_saved_session(env, None)?;
+    unlock_fixture(win, env);
+    check_saved_session(env, Some("smoke-initial-refresh"))
+}
+
+fn unlock_fixture(win_personal: WindowId, env: &SmokeEnv) {
+    execute_effects(
+        with_controller_mut(|c| {
+            c.submit_vault_unlock(
+                win_personal,
+                &env.vault_url,
+                &env.vault_email,
+                zeroize::Zeroizing::new(env.vault_pw.clone()),
+                None,
+            )
+        })
+        .unwrap_or_default(),
+    );
+    execute_effects(
+        with_controller_mut(|c| {
+            c.submit_vault_unlock(
+                win_personal,
+                &env.vault_url,
+                &env.vault_email,
+                zeroize::Zeroizing::new(String::new()),
+                Some("654321"),
+            )
+        })
+        .unwrap_or_default(),
+    );
 }
 
 fn verify_cross_workspace_bitwarden_sharing(
@@ -1750,30 +2026,7 @@ fn verify_cross_workspace_bitwarden_sharing(
     }
 
     // Re-unlock from Window 2 (Personal) -> Window 1 (Work) must immediately become unlocked too.
-    execute_effects(
-        with_controller_mut(|c| {
-            c.submit_vault_unlock(
-                win_personal,
-                &env.vault_url,
-                &env.vault_email,
-                zeroize::Zeroizing::new(env.vault_pw.clone()),
-                None,
-            )
-        })
-        .unwrap_or_default(),
-    );
-    execute_effects(
-        with_controller_mut(|c| {
-            c.submit_vault_unlock(
-                win_personal,
-                &env.vault_url,
-                &env.vault_email,
-                zeroize::Zeroizing::new(String::new()),
-                Some("654321"),
-            )
-        })
-        .unwrap_or_default(),
-    );
+    unlock_fixture(win_personal, env);
     execute_effects(
         with_controller_mut(|c| c.clear_window_notice(win_personal)).unwrap_or_default(),
     );
@@ -3645,6 +3898,8 @@ fn verify_open_a_app_bundle_launch(
             "-n",
             "-a",
             bundle_str,
+            "--env",
+            &format!("STARSTREAM_KEYCHAIN_FILE={}", env.keychain.path),
             "--args",
             "--smoke-background",
             "--state",
@@ -3806,6 +4061,7 @@ fn verify_bare_binary_direct_launch(
     let _ = fs::remove_file(&png_path);
 
     let child = Command::new(bare_bin)
+        .env("STARSTREAM_KEYCHAIN_FILE", &env.keychain.path)
         .env("STARSTREAM_SMOKE_BACKGROUND", "1")
         .arg("--smoke-background")
         .arg("--state")
@@ -3983,6 +4239,8 @@ fn run_headless_probe_with_timeout(
     let mut child = Command::new("/usr/bin/sandbox-exec")
         .args(["-p", policy])
         .arg(exe)
+        .env_remove("STARSTREAM_KEYCHAIN_SERVICE")
+        .env_remove("STARSTREAM_KEYCHAIN_FILE")
         .env("STARSTREAM_SMOKE_BACKGROUND", "1")
         .arg("--smoke-background")
         .arg("--state")
@@ -4307,6 +4565,8 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
             sync_window_ui_now(w);
             settings_probe(w, 17)?;
             capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
+            settings_probe(w, 18)?;
+            capture_png(w, env, &format!("{name}-settings-bitwarden-{suffix}.png"))?;
         }
     }
     verify_search_settings(w, env)?;

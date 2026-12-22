@@ -42,7 +42,13 @@ pub struct PersistedBrowserState {
     pub bitwarden_email: Option<String>,
     #[serde(default = "Uuid::new_v4")]
     pub vault_device_id: Uuid,
+    #[serde(default = "default_persist_vault_session")]
+    pub persist_vault_session: bool,
     pub registry: WorkspaceRegistry,
+}
+
+const fn default_persist_vault_session() -> bool {
+    true
 }
 
 impl Default for PersistedBrowserState {
@@ -57,6 +63,7 @@ impl Default for PersistedBrowserState {
             custom_server_url: None,
             bitwarden_email: None,
             vault_device_id: Uuid::new_v4(),
+            persist_vault_session: default_persist_vault_session(),
             registry: WorkspaceRegistry::new(),
         }
     }
@@ -166,6 +173,8 @@ struct RawPersistedBrowserState {
     bitwarden_email: Option<String>,
     #[serde(default)]
     vault_device_id: Option<Uuid>,
+    #[serde(default = "default_persist_vault_session")]
+    persist_vault_session: bool,
     #[serde(default)]
     vaultwarden_server_url: Option<String>,
     #[serde(default)]
@@ -265,6 +274,7 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         custom_server_url,
         bitwarden_email: clean_email,
         vault_device_id,
+        persist_vault_session: raw.persist_vault_session,
         registry,
     })
 }
@@ -298,6 +308,33 @@ mod tests {
         assert!(!fresh.use_custom_server);
         assert_eq!(fresh.custom_server_url, None);
         assert_eq!(fresh.effective_server_url(), "https://vault.bitwarden.com");
+    }
+
+    #[test]
+    fn loading_and_resaving_browser_state_discards_injected_session_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = serde_json::to_value(PersistedBrowserState::default()).unwrap();
+        let fields = [
+            "master_password",
+            "access_token",
+            "refresh_token",
+            "user_key",
+            "derived_key",
+            "decrypted_items",
+        ];
+        for field in fields {
+            state[field] = "sensitive-value".into();
+        }
+        fs::write(&path, state.to_string()).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert!(loaded.persist_vault_session);
+        save_state_atomic(&path, &loaded).unwrap();
+        let clean = fs::read_to_string(&path).unwrap();
+        assert!(!clean.contains("sensitive-value"));
+        for field in fields {
+            assert!(!clean.contains(field), "unexpected {field}");
+        }
     }
 
     #[test]
@@ -351,6 +388,7 @@ mod tests {
         assert!(!migrated_unlogged.use_custom_server);
         assert_eq!(migrated_unlogged.custom_server_url, None);
         assert_eq!(migrated_unlogged.bitwarden_email, None);
+        assert!(migrated_unlogged.persist_vault_session);
         assert_ne!(migrated_unlogged.vault_device_id, Uuid::nil());
 
         // Case 2: Legacy v1 state where user had logged into a self-hosted server ->

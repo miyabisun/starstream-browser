@@ -12,13 +12,28 @@ use rsa::{Oaep, PrivateKey, pkcs8::EncodePrivateKey};
 use sha1::Sha1;
 use starstream_browser::vaultwarden::{
     KdfConfig, OriginMatchKind, SecretString, SymmetricKey, SyncCipher, SyncFolder, SyncLogin,
-    SyncOrganization, SyncPayload, SyncProfile, SyncUri, VaultError, VaultwardenClient,
-    VaultwardenVault, derive_master_key, derive_master_password_hash, encrypt_type2,
-    stretch_master_key,
+    SyncOrganization, SyncPayload, SyncProfile, SyncUri, VaultError, VaultSessionResumeMaterial,
+    VaultwardenClient, VaultwardenVault, derive_master_key, derive_master_password_hash,
+    encrypt_cose_type7_bytes, encrypt_type2, stretch_master_key,
 };
 use zeroize::Zeroizing;
 
+use starstream_browser::{
+    controller::{AppController, InMemoryVaultSessionStore, VaultSessionStore},
+    theme::SystemAppearance,
+    workspace::WindowId,
+};
+
+const MAC_A: [u8; 16] = [0x11; 16];
+
+enum RefreshSync {
+    Normal,
+    Unavailable,
+    Payload(String),
+}
+
 struct MockAccountFixture {
+    refresh_sync: RefreshSync,
     email: String,
     expected_password_hash: String,
     prelogin_json: String,
@@ -175,7 +190,7 @@ fn build_fixture(email: &str, master_password: &str, kdf: KdfConfig) -> MockAcco
     .expect("prelogin json");
 
     let token_json = serde_json::to_string(&serde_json::json!({
-        "access_token": "mock-bearer-token-secret",
+        "access_token": "mock-bearer-token-secret", "refresh_token":"initial-refresh-secret",
         "token_type": "Bearer",
         "expires_in": 3600,
         "Key": enc_user_key,
@@ -213,6 +228,52 @@ fn build_fixture(email: &str, master_password: &str, kdf: KdfConfig) -> MockAcco
         prelogin_json,
         token_json,
         sync_json,
+        refresh_sync: RefreshSync::Normal,
+    }
+}
+
+fn mock_token(
+    fixture: &MockAccountFixture,
+    body_str: &str,
+    rotated: &mut bool,
+) -> (&'static str, String) {
+    let params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes())
+            .into_owned()
+            .collect();
+    let grant_ok = params.get("grant_type").map(String::as_str) == Some("password");
+    let user_ok = params.get("username").map(String::as_str) == Some(fixture.email.as_str());
+    let pw_ok =
+        params.get("password").map(String::as_str) == Some(fixture.expected_password_hash.as_str());
+    if params["grant_type"] == "refresh_token"
+        && !*rotated
+        && params["refresh_token"] == "initial-refresh-secret"
+        && params["client_id"] == "desktop"
+        && !params["deviceIdentifier"].is_empty()
+        && !params["deviceType"].is_empty()
+        && !params["deviceName"].is_empty()
+    {
+        *rotated = true;
+        (
+            "200 OK",
+            r#"{"access_token":"fresh-access","refresh_token":"rotated-refresh-secret"}"#.into(),
+        )
+    } else if params["grant_type"] == "refresh_token"
+        && *rotated
+        && params["refresh_token"] == "rotated-refresh-secret"
+        && matches!(fixture.refresh_sync, RefreshSync::Unavailable)
+    {
+        ("200 OK", r#"{"access_token":"retry-access"}"#.into())
+    } else if params["grant_type"] == "refresh_token" && params["refresh_token"] == "retain-me" {
+        ("200 OK", r#"{"access_token":"fresh-access"}"#.into())
+    } else if grant_ok && user_ok && pw_ok {
+        ("200 OK", fixture.token_json.clone())
+    } else {
+        (
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#
+                .into(),
+        )
     }
 }
 
@@ -221,6 +282,7 @@ fn spawn_mock_vaultwarden_server(fixture: Arc<MockAccountFixture>, max_requests:
     let addr = listener.local_addr().expect("local addr");
 
     thread::spawn(move || {
+        let mut rotated = false;
         for _ in 0..max_requests {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -264,26 +326,18 @@ fn spawn_mock_vaultwarden_server(fixture: Arc<MockAccountFixture>, max_requests:
                     ("200 OK", fixture.prelogin_json.clone())
                 }
                 ("POST", "/identity/connect/token") => {
-                    let params: std::collections::HashMap<String, String> =
-                        url::form_urlencoded::parse(body_str.as_bytes())
-                            .into_owned()
-                            .collect();
-                    let grant_ok = params.get("grant_type").map(String::as_str) == Some("password");
-                    let user_ok =
-                        params.get("username").map(String::as_str) == Some(fixture.email.as_str());
-                    let pw_ok = params.get("password").map(String::as_str)
-                        == Some(fixture.expected_password_hash.as_str());
-                    if grant_ok && user_ok && pw_ok {
-                        ("200 OK", fixture.token_json.clone())
-                    } else {
-                        (
-                            "400 Bad Request",
-                            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#.into(),
-                        )
-                    }
+                    mock_token(&fixture, &body_str, &mut rotated)
                 }
                 ("GET", "/api/sync") => {
-                    if auth_header == "Bearer mock-bearer-token-secret" {
+                    if auth_header == "Bearer fresh-access" {
+                        match &fixture.refresh_sync {
+                            RefreshSync::Normal => ("200 OK", fixture.sync_json.clone()),
+                            RefreshSync::Unavailable => ("503 Service Unavailable", "{}".into()),
+                            RefreshSync::Payload(body) => ("200 OK", body.clone()),
+                        }
+                    } else if auth_header == "Bearer mock-bearer-token-secret"
+                        || auth_header == "Bearer retry-access"
+                    {
                         ("200 OK", fixture.sync_json.clone())
                     } else {
                         ("401 Unauthorized", r#"{"error":"unauthorized"}"#.into())
@@ -421,7 +475,7 @@ fn unlocks_pbkdf2_and_argon2id_over_mock_http_and_enforces_origin_totp_and_lock(
             "master-horse-staple",
             kdf,
         ));
-        let base_url = spawn_mock_vaultwarden_server(Arc::clone(&fixture), 5);
+        let base_url = spawn_mock_vaultwarden_server(Arc::clone(&fixture), 8);
         let client = VaultwardenClient::new(&base_url).unwrap();
 
         let mut vault = VaultwardenVault::new();
@@ -450,8 +504,103 @@ fn unlocks_pbkdf2_and_argon2id_over_mock_http_and_enforces_origin_totp_and_lock(
         assert_eq!(count, 2, "2 active Login items decrypted");
         assert!(vault.is_unlocked(), "vault reports unlocked");
 
+        let resume = vault.take_resume_material().unwrap();
+        let bytes = resume.to_bytes().unwrap();
+        assert!(!format!("{resume:?}").contains("initial-refresh-secret"));
+        for secret in [
+            "master-horse-staple",
+            "mock-bearer-token-secret",
+            "personal-s3cret!",
+        ] {
+            assert!(!std::str::from_utf8(&bytes).unwrap().contains(secret));
+        }
+        let restored =
+            starstream_browser::vaultwarden::VaultSessionResumeMaterial::from_bytes(&bytes)
+                .unwrap();
+        let outcome = client.refresh_and_sync(&restored);
+        let mut fresh = outcome.result.unwrap();
+        let rotated = outcome.updated_resume.unwrap();
+        assert!(
+            std::str::from_utf8(&rotated.to_bytes().unwrap())
+                .unwrap()
+                .contains("rotated-refresh-secret")
+        );
+        verify_unlocked_vault_behavior(&mut fresh);
+        assert!(matches!(
+            client.refresh_and_sync(&rotated).result,
+            Err(VaultError::SessionExpired)
+        ));
         verify_unlocked_vault_behavior(&mut vault);
     }
+}
+
+#[test]
+fn controller_round_trips_login_through_store_and_resumes_without_token_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let store = InMemoryVaultSessionStore::default();
+    let mut fixture = build_fixture(
+        "alice@example.com",
+        "master-secret",
+        KdfConfig::Pbkdf2Sha256 { iterations: 2000 },
+    );
+    fixture.token_json = fixture
+        .token_json
+        .replace("initial-refresh-secret", "retain-me");
+    let server = spawn_mock_vaultwarden_server(Arc::new(fixture), 5);
+    let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+    c.set_session_device_binding(Some(MAC_A));
+    c.set_session_store(Box::new(store.clone()));
+    c.bootstrap_initial_window();
+    c.submit_vault_unlock(
+        WindowId(1),
+        &server,
+        "alice@example.com",
+        Zeroizing::new("master-secret".into()),
+        None,
+    );
+    assert!(c.vault().is_unlocked());
+    drop(c);
+    let before = store.load().unwrap().unwrap();
+    let unseal = |bytes: &[u8]| {
+        VaultSessionResumeMaterial::open_for_device(bytes, &MAC_A)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+    };
+    let disk = std::fs::read_to_string(&path).unwrap();
+    for secret in [
+        "master-secret",
+        "retain-me",
+        "mock-bearer-token-secret",
+        "personal-s3cret!",
+        "ISEhISEh",
+        "refresh_token",
+        "user_key",
+    ] {
+        assert!(!disk.contains(secret), "session data found on disk");
+    }
+    let mut c = AppController::load_from_disk(path, SystemAppearance::Dark);
+    c.set_session_device_binding(Some(MAC_A));
+    c.set_session_store(Box::new(store.clone()));
+    c.bootstrap_initial_window();
+    let (job, client, resume) = c.start_async_vault_restore().unwrap();
+    c.finish_async_vault_restore(job, client.refresh_and_sync(&resume));
+    assert_eq!(c.vault().item_count(), 2);
+    let after = store.load().unwrap().unwrap();
+    assert_ne!(before, after, "each save needs a fresh nonce");
+    assert!(
+        unseal(&after) == unseal(&before),
+        "refresh without rotation must retain credentials"
+    );
+    c.begin_vault_unlock(
+        WindowId(1),
+        "https://other.example.com",
+        "alice@example.com",
+        "pw".to_owned(),
+    )
+    .unwrap();
+    assert!(!c.vault().is_unlocked() && store.load().unwrap().is_none());
 }
 
 #[test]
@@ -866,4 +1015,311 @@ fn unlocks_across_two_factor_challenge_when_ui_clears_password_and_selects_email
         Some("482910"),
         "2nd request must send submitted 6-digit twoFactorToken"
     );
+}
+
+fn saved_session(
+    key: &SymmetricKey,
+    refresh_sync: RefreshSync,
+    requests: usize,
+) -> (tempfile::TempDir, InMemoryVaultSessionStore) {
+    let email = "alice@example.com";
+    let password = "master-secret";
+    let master = derive_master_key(
+        password,
+        email,
+        KdfConfig::Pbkdf2Sha256 { iterations: 2000 },
+    )
+    .unwrap();
+    let wrapped = encrypt_type2(
+        &key.to_encoded_bytes(),
+        &[1; 16],
+        &stretch_master_key(&master),
+    )
+    .unwrap();
+    let fixture = MockAccountFixture {
+        email: email.into(),
+        expected_password_hash: derive_master_password_hash(&master, password).to_string(),
+        prelogin_json: r#"{"kdf":0,"kdfIterations":2000}"#.into(),
+        token_json: serde_json::json!({
+            "access_token": "mock-bearer-token-secret",
+            "refresh_token": "initial-refresh-secret",
+            "Key": wrapped,
+        })
+        .to_string(),
+        sync_json: serde_json::json!({"profile":{"email":email}}).to_string(),
+        refresh_sync,
+    };
+    let server = spawn_mock_vaultwarden_server(Arc::new(fixture), requests);
+    let dir = tempfile::tempdir().unwrap();
+    let store = InMemoryVaultSessionStore::default();
+    let mut c = AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+    c.set_session_device_binding(Some(MAC_A));
+    c.set_session_store(Box::new(store.clone()));
+    c.bootstrap_initial_window();
+    c.submit_vault_unlock(
+        WindowId(1),
+        &server,
+        email,
+        Zeroizing::new(password.into()),
+        None,
+    );
+    assert!(c.vault().is_unlocked());
+    (dir, store)
+}
+
+fn restart(dir: &tempfile::TempDir, store: &InMemoryVaultSessionStore) -> AppController {
+    let mut c =
+        AppController::load_from_disk(dir.path().join("state.json"), SystemAppearance::Dark);
+    c.set_session_device_binding(Some(MAC_A));
+    c.set_session_store(Box::new(store.clone()));
+    c.bootstrap_initial_window();
+    c
+}
+
+#[test]
+fn restore_rotation_survives_sync_503_unless_locked() {
+    for lock in [false, true] {
+        let (dir, store) = saved_session(
+            &SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]),
+            RefreshSync::Unavailable,
+            if lock { 5 } else { 7 },
+        );
+        let mut c = restart(&dir, &store);
+        let (id, client, resume) = c.start_async_vault_restore().unwrap();
+        let outcome = client.refresh_and_sync(&resume);
+        assert!(matches!(&outcome.result, Err(VaultError::Network(msg)) if msg.contains("503")));
+        assert!(outcome.updated_resume.is_some());
+        if lock {
+            c.lock_vault(None);
+        }
+        c.finish_async_vault_restore(id, outcome);
+        assert!(!c.vault().is_unlocked());
+        if lock {
+            assert!(store.load().unwrap().is_none());
+            continue;
+        }
+        drop(c);
+        let mut c = restart(&dir, &store);
+        let (id, client, resume) = c.start_async_vault_restore().unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&resume.to_bytes().unwrap()).unwrap();
+        assert_eq!(record["refresh_token"], "rotated-refresh-secret");
+        c.finish_async_vault_restore(id, client.refresh_and_sync(&resume));
+        assert!(c.vault().is_unlocked());
+        assert_eq!(c.vault().item_count(), 0);
+    }
+}
+
+fn empty_vault_session(requests: usize) -> (tempfile::TempDir, InMemoryVaultSessionStore) {
+    saved_session(
+        &SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]),
+        RefreshSync::Payload(
+            serde_json::json!({
+                "profile": {"email": "alice@example.com", "privateKey": null, "accountKeys": null},
+                "folders": [], "ciphers": []
+            })
+            .to_string(),
+        ),
+        requests,
+    )
+}
+
+#[test]
+fn genuine_empty_vault_restores_and_unlocks() {
+    let (dir, store) = empty_vault_session(5);
+    let mut c = restart(&dir, &store);
+    let (id, client, resume) = c.start_async_vault_restore().unwrap();
+    let result = client.refresh_and_sync(&resume);
+    assert_eq!(result.result.as_ref().unwrap().item_count(), 0);
+    c.finish_async_vault_restore(id, result);
+    assert!(c.vault().is_unlocked() && c.vault().item_count() == 0);
+    assert!(store.load().unwrap().is_some());
+}
+
+#[test]
+fn empty_vault_rejects_corrupt_serialized_key_and_commitment() {
+    let (dir, store) = empty_vault_session(3);
+    let mut c = restart(&dir, &store);
+    let (_, _, resume) = c.start_async_vault_restore().unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&resume.to_bytes().unwrap()).unwrap();
+    let mut key = B64.decode(record["user_key"].as_str().unwrap()).unwrap();
+    key[0] ^= 1;
+    let original = record["user_key"].take();
+    record["user_key"] = B64.encode(key).into();
+    let reject = |record: &serde_json::Value| {
+        assert!(matches!(
+            VaultSessionResumeMaterial::from_bytes(&serde_json::to_vec(record).unwrap()),
+            Err(VaultError::Crypto(_) | VaultError::SessionExpired)
+        ));
+    };
+    reject(&record);
+    record["user_key"] = original;
+    record["user_key_sha256"] = "0".repeat(64).into();
+    reject(&record);
+    record.as_object_mut().unwrap().remove("user_key_sha256");
+    reject(&record);
+}
+
+#[test]
+fn empty_vault_deletes_tampered_or_migrated_session_without_prompting() {
+    let (dir, store) = empty_vault_session(3);
+    let original = store.load().unwrap().unwrap();
+    let resume = VaultSessionResumeMaterial::open_for_device(&original, &MAC_A).unwrap();
+    let bytes = resume.to_bytes().unwrap();
+    let key = B64.encode(SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]).to_encoded_bytes());
+    let offset = bytes
+        .windows(key.len())
+        .position(|w| w == key.as_bytes())
+        .unwrap();
+    let mut damaged = original.clone();
+    // AQEB -> AAEB flips one bit of the first decoded byte and preserves Base64 validity.
+    assert!(key.starts_with("AQEB"));
+    damaged[4 + 12 + offset + 1] ^= b'Q' ^ b'A';
+    for (blob, device) in [(damaged, MAC_A), (original, [0x22; 16])] {
+        assert_eq!(
+            VaultSessionResumeMaterial::open_for_device(&blob, &device).unwrap_err(),
+            VaultError::SessionExpired
+        );
+        store.save(&blob).unwrap();
+        let mut c = restart(&dir, &store);
+        c.set_session_device_binding(Some(device));
+        assert!(c.start_async_vault_restore().is_none());
+        assert!(store.load().unwrap().is_none());
+        let vm = c
+            .build_window_view_model(WindowId(1), 1280.0, 800.0)
+            .unwrap();
+        assert!(!vm.vault.is_unlocked);
+        assert_eq!(vm.active_overlay, "none");
+    }
+}
+
+#[test]
+fn restore_rejects_bit_flipped_legacy_and_cose_keys() {
+    let legacy = SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]);
+    let cose = SymmetricKey::xaes256_gcm([3; 16], [4; 32]);
+    let private = encrypt_type2(b"private", &[1; 16], &legacy).unwrap();
+    let wrapped = encrypt_cose_type7_bytes(b"private", false, &[2; 24], &cose).unwrap();
+    for (key, segment, mut profile) in [
+        (&legacy, [2; 32], serde_json::json!({"privateKey": private})),
+        (
+            &cose,
+            [4; 32],
+            serde_json::json!({
+                "accountKeys": {"publicKeyEncryptionKeyPair": {"wrappedPrivateKey": wrapped}}
+            }),
+        ),
+        (
+            &cose,
+            [4; 32],
+            serde_json::json!({"accountKeys": {"encryptedPrivateKey": wrapped}}),
+        ),
+    ] {
+        profile["email"] = "alice@example.com".into();
+        let (dir, store) = saved_session(
+            key,
+            RefreshSync::Payload(serde_json::json!({"profile":profile}).to_string()),
+            5,
+        );
+        let original =
+            VaultSessionResumeMaterial::open_for_device(&store.load().unwrap().unwrap(), &MAC_A)
+                .unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&original.to_bytes().unwrap()).unwrap();
+        let mut bytes = B64.decode(record["user_key"].as_str().unwrap()).unwrap();
+        let offset = bytes.windows(32).position(|w| w == segment).unwrap();
+        bytes[offset] ^= 1;
+        // Keep the record internally consistent to exercise private-key verification.
+        record["user_key_sha256"] = starstream_browser::updater::hex_digest(
+            &<sha2::Sha256 as sha2::Digest>::digest(&bytes),
+        )
+        .into();
+        record["user_key"] = B64.encode(bytes).into();
+        let changed =
+            VaultSessionResumeMaterial::from_bytes(&serde_json::to_vec(&record).unwrap()).unwrap();
+        store
+            .save(&changed.seal_for_device(&MAC_A).unwrap())
+            .unwrap();
+        let mut c = restart(&dir, &store);
+        let (id, client, resume) = c.start_async_vault_restore().unwrap();
+        let outcome = client.refresh_and_sync(&resume);
+        assert!(matches!(outcome.result, Err(VaultError::Crypto(_))));
+        c.finish_async_vault_restore(id, outcome);
+        assert!(!c.vault().is_unlocked() && store.load().unwrap().is_none());
+    }
+}
+
+#[test]
+fn restore_rejects_changed_profile_key_even_without_items() {
+    let (dir, store) = saved_session(
+        &SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]),
+        RefreshSync::Payload(r#"{"profile":{"email":"alice@example.com","key":"changed"}}"#.into()),
+        5,
+    );
+    let mut c = restart(&dir, &store);
+    let (id, client, resume) = c.start_async_vault_restore().unwrap();
+    let outcome = client.refresh_and_sync(&resume);
+    assert!(matches!(outcome.result, Err(VaultError::SessionExpired)));
+    c.finish_async_vault_restore(id, outcome);
+    assert!(!c.vault().is_unlocked() && store.load().unwrap().is_none());
+}
+
+#[test]
+fn restore_rejects_any_damaged_folder_or_personal_login_field() {
+    let key = SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]);
+    let good = serde_json::to_value(build_personal_cipher(&key)).unwrap();
+    for field in [
+        "/folders/0/name",
+        "/ciphers/1/key",
+        "/ciphers/1/name",
+        "/ciphers/1/login/username",
+        "/ciphers/1/login/password",
+        "/ciphers/1/login/totp",
+        "/ciphers/1/login/uris/0/uri",
+    ] {
+        let mut payload = serde_json::json!({
+            "profile": {"email": "alice@example.com"},
+            "folders": [{"id": "f", "name": encrypt_type2(b"folder", &[1; 16], &key).unwrap()}],
+            "ciphers": [good, good],
+        });
+        let damaged = payload.pointer_mut(field).unwrap();
+        let mut encrypted = damaged.as_str().unwrap().to_owned();
+        let mac = encrypted.rfind('|').unwrap() + 1;
+        let replacement = if encrypted.as_bytes()[mac] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        encrypted.replace_range(mac..=mac, replacement);
+        *damaged = encrypted.into();
+        let (dir, store) = saved_session(&key, RefreshSync::Payload(payload.to_string()), 5);
+        let mut c = restart(&dir, &store);
+        let (_, client, resume) = c.start_async_vault_restore().unwrap();
+        assert!(
+            matches!(
+                client.refresh_and_sync(&resume).result,
+                Err(VaultError::Crypto(_))
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn restore_skips_deleted_non_login_and_inaccessible_organization_ciphers() {
+    let key = SymmetricKey::aes256_cbc_hmac([1; 32], [2; 32]);
+    let payload = serde_json::json!({
+        "profile": {"email": "alice@example.com"},
+        "ciphers": [
+            {"id":"trash","type":1,"deletedDate":"2026-12-01","name":"broken"},
+            {"id":"note","type":2,"name":"broken"},
+            {"id":"org","type":1,"organizationId":"unknown","name":"broken"},
+            build_personal_cipher(&key)
+        ]
+    });
+    let (dir, store) = saved_session(&key, RefreshSync::Payload(payload.to_string()), 5);
+    let mut c = restart(&dir, &store);
+    let (id, client, resume) = c.start_async_vault_restore().unwrap();
+    c.finish_async_vault_restore(id, client.refresh_and_sync(&resume));
+    assert_eq!(c.vault().item_count(), 1);
 }

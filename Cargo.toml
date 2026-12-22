@@ -9,7 +9,7 @@ repository = "https://github.com/miyabisun/starstream-browser"
 
 [dependencies]
 aes = "0.9.4"
-aes-gcm = "0.11.1"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = "0.6.0"
 base64 = "0.23.1"
 cbc = { version = "0.2.1", features = ["alloc"] }

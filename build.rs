@@ -19,7 +19,15 @@ fn main() {
     build.compile("starstream_macos_bridge");
 
     println!("cargo:rustc-link-lib=objc");
-    for framework in ["AppKit", "Foundation", "CoreGraphics", "ImageIO", "WebKit"] {
+    for framework in [
+        "AppKit",
+        "Foundation",
+        "CoreGraphics",
+        "ImageIO",
+        "WebKit",
+        "Security",
+        "LocalAuthentication",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

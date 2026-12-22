@@ -1,7 +1,7 @@
 //! Bitwarden / Vaultwarden Prelogin / Token / Sync client, V1 + V2 COSE decryption, and locking.
 //!
 //! Master passwords, derived keys, access tokens, usernames, passwords, and TOTP seeds are
-//! protected with `Zeroize` / `ZeroizeOnDrop`, redacted from `Debug`, and never persisted.
+//! protected with `Zeroize` / `ZeroizeOnDrop`, redacted from `Debug`, and excluded from browser state.
 
 use std::{
     collections::HashMap,
@@ -13,7 +13,7 @@ use std::{
 use aes::{Aes256, cipher::BlockCipherEncrypt};
 use aes_gcm::{
     Aes256Gcm, Nonce as AesGcmNonce,
-    aead::{Aead, KeyInit as AeadKeyInit, Payload},
+    aead::{Aead, AeadInOut, Generate, KeyInit as AeadKeyInit, Payload},
 };
 use argon2::{Algorithm as ArgonAlgorithm, Argon2, Params, Version};
 use base64::{
@@ -460,6 +460,7 @@ impl SymmetricKey {
 /// Errors produced by Bitwarden authentication, decryption, or matching.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultError {
+    SessionExpired,
     Locked,
     InsecureServerUrl(String),
     InvalidInput(String),
@@ -508,7 +509,7 @@ impl VaultError {
             Self::UnsupportedKdf(_) | Self::Crypto(_) => {
                 "保管庫データの復号に失敗しました".into()
             }
-            Self::Locked => "Bitwarden が施錠されています".into(),
+            Self::SessionExpired=>"Bitwarden のセッションが失効しました".into(),Self::Locked => "Bitwarden が施錠されています".into(),
             Self::OriginMismatch => "現在のページ URL が登録項目と一致しません".into(),
             Self::ItemNotFound(_) => "対象のログイン項目が見つかりません".into(),
         }
@@ -518,6 +519,7 @@ impl VaultError {
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SessionExpired => f.write_str("session expired"),
             Self::Locked => f.write_str("vault is locked"),
             Self::InsecureServerUrl(msg) => write!(f, "insecure Bitwarden server URL: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid Bitwarden input: {msg}"),
@@ -1375,6 +1377,8 @@ pub struct PreloginResponse {
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TokenResponse {
     pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
     #[serde(default, alias = "Kdf")]
     pub kdf: Option<u8>,
     #[serde(
@@ -1433,6 +1437,12 @@ pub struct SyncPublicKeyEncryptionKeyPair {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncAccountKeys {
+    #[serde(
+        default,
+        alias = "EncryptedPrivateKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub encrypted_private_key: Option<String>,
     #[serde(default, alias = "PublicKeyEncryptionKeyPair")]
     pub public_key_encryption_key_pair: Option<SyncPublicKeyEncryptionKeyPair>,
 }
@@ -1746,31 +1756,49 @@ pub fn decrypt_rsa_cipher_string(
     Ok(Zeroizing::new(plain))
 }
 
-fn decrypt_optional_secret(enc_field: Option<&str>, key: &SymmetricKey) -> Option<SecretString> {
-    let enc = enc_field?;
-    let raw = decrypt_cipher_string(enc, key).ok()?;
-    let utf8 = std::str::from_utf8(&raw).ok()?;
-    if utf8.is_empty() {
-        return None;
-    }
-    Some(SecretString::new(utf8))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecryptionMode {
+    BestEffort,
+    VerifyResume,
 }
 
-fn resolve_profile_private_key(profile: &SyncProfile) -> Option<&str> {
-    profile
-        .private_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            profile
-                .account_keys
-                .as_ref()
-                .and_then(|ak| ak.public_key_encryption_key_pair.as_ref())
-                .and_then(|kp| kp.wrapped_private_key.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+impl DecryptionMode {
+    fn optional_text(
+        self,
+        encrypted: Option<&str>,
+        key: &SymmetricKey,
+    ) -> Result<Option<SecretString>, VaultError> {
+        let Some(enc) = encrypted.filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let raw = match decrypt_cipher_string(enc, key) {
+            Ok(raw) => raw,
+            Err(_) if self == Self::BestEffort => return Ok(None),
+            Err(_) => {
+                return Err(VaultError::Crypto(
+                    "resume field verification failed".into(),
+                ));
+            }
+        };
+        let text = std::str::from_utf8(&raw).ok().filter(|s| !s.is_empty());
+        Ok(text.map(SecretString::new))
+    }
+}
+
+fn profile_private_keys(profile: &SyncProfile) -> impl Iterator<Item = &str> {
+    let account = profile.account_keys.as_ref();
+    let wrapped = account
+        .and_then(|ak| ak.public_key_encryption_key_pair.as_ref())
+        .and_then(|kp| kp.wrapped_private_key.as_deref());
+    [
+        profile.private_key.as_deref(),
+        wrapped,
+        account.and_then(|ak| ak.encrypted_private_key.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
 }
 
 fn decrypt_org_keys(
@@ -1778,7 +1806,7 @@ fn decrypt_org_keys(
     user_key: &SymmetricKey,
 ) -> HashMap<String, SymmetricKey> {
     let mut map = HashMap::new();
-    let Some(enc_priv) = resolve_profile_private_key(profile) else {
+    let Some(enc_priv) = profile_private_keys(profile).next() else {
         return map;
     };
     if profile.organizations.is_empty() {
@@ -1806,26 +1834,19 @@ fn decrypt_org_keys(
 fn decrypt_folder_names(
     folders: &[SyncFolder],
     user_key: &SymmetricKey,
-) -> HashMap<String, String> {
+    mode: DecryptionMode,
+) -> Result<HashMap<String, String>, VaultError> {
     let mut map = HashMap::new();
     for folder in folders {
         let id = folder.id.trim();
-        let Some(enc_name) = folder.name.as_deref() else {
-            continue;
-        };
-        if id.is_empty() {
-            continue;
-        }
-        if let Ok(bytes) = decrypt_cipher_string(enc_name, user_key)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
+        if let Some(name) = mode.optional_text(folder.name.as_deref(), user_key)? {
+            let trimmed = name.expose_secret().trim();
+            if !id.is_empty() && !trimmed.is_empty() {
                 map.insert(id.to_owned(), trimmed.to_owned());
             }
         }
     }
-    map
+    Ok(map)
 }
 
 fn decrypt_single_login_cipher(
@@ -1833,10 +1854,8 @@ fn decrypt_single_login_cipher(
     user_key: &SymmetricKey,
     org_keys: &HashMap<String, SymmetricKey>,
     folder_names: &HashMap<String, String>,
+    mode: DecryptionMode,
 ) -> Option<VaultLoginItem> {
-    if cipher.deleted_date.is_some() || cipher.cipher_type != 1 {
-        return None;
-    }
     let cipher_id = cipher.id.trim();
     if cipher_id.is_empty() {
         return None;
@@ -1866,22 +1885,21 @@ fn decrypt_single_login_cipher(
 
     let (username, password, totp_seed, uris) = match &cipher.login {
         Some(login) => {
-            let user = decrypt_optional_secret(login.username.as_deref(), active_key);
-            let pw = decrypt_optional_secret(login.password.as_deref(), active_key);
-            let totp = decrypt_optional_secret(login.totp.as_deref(), active_key);
+            let user = mode
+                .optional_text(login.username.as_deref(), active_key)
+                .ok()?;
+            let pw = mode
+                .optional_text(login.password.as_deref(), active_key)
+                .ok()?;
+            let totp = mode.optional_text(login.totp.as_deref(), active_key).ok()?;
             let mut clean_uris = Vec::new();
             if let Some(raw_uris) = &login.uris {
                 for entry in raw_uris {
-                    let Some(enc_uri) = entry.uri.as_deref() else {
+                    let Some(uri) = mode.optional_text(entry.uri.as_deref(), active_key).ok()?
+                    else {
                         continue;
                     };
-                    let Ok(uri_bytes) = decrypt_cipher_string(enc_uri, active_key) else {
-                        continue;
-                    };
-                    let Ok(uri_text) = std::str::from_utf8(&uri_bytes) else {
-                        continue;
-                    };
-                    if let Ok(sanitized_url) = sanitize_vault_login_uri(uri_text)
+                    if let Ok(sanitized_url) = sanitize_vault_login_uri(uri.expose_secret())
                         && let Some(origin) = WebOrigin::from_url_str(&sanitized_url)
                     {
                         clean_uris.push(VaultLoginUri {
@@ -1938,30 +1956,68 @@ pub fn decrypt_sync_payload_with_master_key(
     fallback_key: Option<&str>,
     master_key: &[u8; 32],
 ) -> Result<Vec<VaultLoginItem>, VaultError> {
-    let stretched = stretch_master_key(master_key);
+    let (user_key, _) = unlock_user_key(payload, fallback_key, master_key)?;
+    decrypt_with_user_key(payload, &user_key, DecryptionMode::BestEffort)
+}
 
+fn unlock_user_key<'a>(
+    payload: &'a SyncPayload,
+    fallback_key: Option<&'a str>,
+    master_key: &[u8; 32],
+) -> Result<(SymmetricKey, &'a str), VaultError> {
+    let stretched = stretch_master_key(master_key);
     let encrypted_user_key = payload
         .profile
         .key
         .as_deref()
         .or(fallback_key)
         .ok_or_else(|| VaultError::Crypto("missing user symmetric key in sync profile".into()))?;
-    let user_key =
-        decrypt_symmetric_key_cipher_string(encrypted_user_key, &stretched).map_err(|_| {
+    decrypt_symmetric_key_cipher_string(encrypted_user_key, &stretched)
+        .map(|key| (key, encrypted_user_key))
+        .map_err(|_| {
             VaultError::Unauthorized("invalid master password or corrupted user key".into())
-        })?;
-
-    let org_keys = decrypt_org_keys(&payload.profile, &user_key);
-    let folder_names = decrypt_folder_names(&payload.folders, &user_key);
-
-    let items = payload
-        .ciphers
-        .iter()
-        .filter_map(|cipher| {
-            decrypt_single_login_cipher(cipher, &user_key, &org_keys, &folder_names)
         })
-        .collect();
+}
 
+fn verify_and_decrypt_with_user_key(
+    payload: &SyncPayload,
+    user_key: &SymmetricKey,
+) -> Result<Vec<VaultLoginItem>, VaultError> {
+    for private_key in profile_private_keys(&payload.profile) {
+        decrypt_cipher_string(private_key, user_key).map_err(|_| {
+            VaultError::Crypto("resume user key failed private key verification".into())
+        })?;
+    }
+    decrypt_with_user_key(payload, user_key, DecryptionMode::VerifyResume)
+}
+
+fn decrypt_with_user_key(
+    payload: &SyncPayload,
+    user_key: &SymmetricKey,
+    mode: DecryptionMode,
+) -> Result<Vec<VaultLoginItem>, VaultError> {
+    let org_keys = decrypt_org_keys(&payload.profile, user_key);
+    let folder_names = decrypt_folder_names(&payload.folders, user_key, mode)?;
+    let mut items = Vec::new();
+    for cipher in &payload.ciphers {
+        if cipher.deleted_date.is_some() || cipher.cipher_type != 1 {
+            continue;
+        }
+        let item_mode = if cipher.organization_id.is_none() {
+            mode
+        } else {
+            DecryptionMode::BestEffort
+        };
+        if let Some(item) =
+            decrypt_single_login_cipher(cipher, user_key, &org_keys, &folder_names, item_mode)
+        {
+            items.push(item);
+        } else if item_mode == DecryptionMode::VerifyResume {
+            return Err(VaultError::Crypto(
+                "resume personal login verification failed".into(),
+            ));
+        }
+    }
     Ok(items)
 }
 
@@ -2209,13 +2265,55 @@ impl VaultwardenClient {
         )
     }
 
+    fn post_token(
+        &self,
+        grant: &[(&str, &str)],
+        auth_email: Option<&str>,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError> {
+        let device = [
+            ("client_id", BITWARDEN_CLIENT_NAME),
+            ("deviceType", platform_device_type()),
+            ("deviceIdentifier", self.device_id.as_str()),
+            ("deviceName", "Starstream Browser"),
+        ];
+        // Reserve the worst case for percent encoding so growth cannot leave secret copies.
+        let fields = grant.iter().chain(&device).copied();
+        let capacity = fields
+            .clone()
+            .map(|(name, value)| 3 * (name.len() + value.len()) + 2)
+            .sum();
+        let mut body = Zeroizing::new(String::with_capacity(capacity));
+        url::form_urlencoded::Serializer::new(&mut *body)
+            .extend_pairs(fields)
+            .finish();
+        let url = format!("{}/identity/connect/token", self.server_url);
+        let mut request = apply_bitwarden_client_headers(self.agent.post(&url))
+            .header("Content-Type", "application/x-www-form-urlencoded");
+        if let Some(email) = auth_email {
+            request = request.header("Auth-Email", email);
+        }
+        let mut response = request
+            .send(body.as_bytes())
+            .map_err(|e| VaultError::Network(format!("token request failed: {e}")))?;
+        let status = response.status().as_u16();
+        if auth_email.is_none() && matches!(status, 400 | 401) {
+            return Err(VaultError::SessionExpired);
+        }
+        let data = Zeroizing::new(
+            response
+                .body_mut()
+                .read_to_vec()
+                .map_err(|e| VaultError::Network(e.to_string()))?,
+        );
+        Ok((status, data))
+    }
+
     fn authenticate_token(
         &self,
         email_lower: &str,
         master_password_hash: &str,
         two_factor_code: Option<&str>,
     ) -> Result<TokenResponse, VaultError> {
-        let url = format!("{}/identity/connect/token", self.server_url);
         let auth_email = B64_URL.encode(email_lower.as_bytes());
 
         let mut form: Vec<(&str, &str)> = vec![
@@ -2223,10 +2321,6 @@ impl VaultwardenClient {
             ("username", email_lower),
             ("password", master_password_hash),
             ("scope", "api offline_access"),
-            ("client_id", BITWARDEN_CLIENT_NAME),
-            ("deviceType", platform_device_type()),
-            ("deviceIdentifier", &self.device_id),
-            ("deviceName", "Starstream Browser"),
         ];
         let clean_two_factor = two_factor_code.map(str::trim).filter(|c| !c.is_empty());
         let selected_provider = self
@@ -2238,17 +2332,12 @@ impl VaultwardenClient {
             form.push(("twoFactorRemember", "0"));
         }
 
-        let mut resp = apply_bitwarden_client_headers(self.agent.post(&url))
-            .header("Auth-Email", &auth_email)
-            .send_form(form)
-            .map_err(|e| VaultError::Network(format!("token request failed: {e}")))?;
-
-        let status = resp.status().as_u16();
+        let (status, body) = self.post_token(&form, Some(&auth_email))?;
         if matches!(status, 400 | 401 | 403 | 429) {
-            let body_text = resp.body_mut().read_to_string().unwrap_or_default();
-            let err = parse_token_error_response(status, &body_text, clean_two_factor.is_some());
+            let body_text = std::str::from_utf8(&body).unwrap_or_default();
+            let err = parse_token_error_response(status, body_text, clean_two_factor.is_some());
             if err == VaultError::TwoFactorRequired {
-                self.set_two_factor_provider(email_lower, select_two_factor_provider(&body_text));
+                self.set_two_factor_provider(email_lower, select_two_factor_provider(body_text));
             }
             return Err(err);
         }
@@ -2262,9 +2351,98 @@ impl VaultwardenClient {
             map.remove(email_lower);
         }
 
-        resp.body_mut()
-            .read_json::<TokenResponse>()
-            .map_err(|e| VaultError::Network(format!("invalid token JSON: {e}")))
+        serde_json::from_slice(&body).map_err(|_| VaultError::Network("invalid token JSON".into()))
+    }
+
+    pub fn refresh_and_sync(&self, resume: &VaultSessionResumeMaterial) -> VaultRestoreOutcome {
+        let mut token = match resume
+            .verify_user_key()
+            .and_then(|()| self.refresh_token(resume))
+        {
+            Ok(token) => token,
+            Err(error) => {
+                return VaultRestoreOutcome {
+                    result: Err(error),
+                    updated_resume: None,
+                };
+            }
+        };
+        let rotated = token
+            .refresh_token
+            .take_if(|v| !v.is_empty() && v != resume.refresh_token.expose_secret());
+        let mut updated_resume = rotated.map(|value| {
+            let mut updated = resume.clone();
+            updated.refresh_token = SecretString::new(value);
+            updated
+        });
+        let result = self.sync_resumed_vault(resume, &mut token);
+        if result.is_ok() && updated_resume.is_none() {
+            updated_resume = Some(resume.clone());
+        }
+        VaultRestoreOutcome {
+            result,
+            updated_resume,
+        }
+    }
+
+    fn refresh_token(
+        &self,
+        resume: &VaultSessionResumeMaterial,
+    ) -> Result<TokenResponse, VaultError> {
+        #[derive(Deserialize)]
+        struct Failure<'a> {
+            error: &'a str,
+        }
+        if self.server_url != resume.server_url || self.device_id != resume.device_id {
+            return Err(VaultError::SessionExpired);
+        }
+        let (status, body) = self.post_token(
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", resume.refresh_token.expose_secret()),
+            ],
+            None,
+        )?;
+        if serde_json::from_slice::<Failure>(&body).is_ok_and(|f| f.error == "invalid_grant") {
+            return Err(VaultError::SessionExpired);
+        }
+        if !(200..300).contains(&status) {
+            return Err(VaultError::Network(format!("refresh HTTP {status}")));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| VaultError::Network("invalid refresh response".into()))
+    }
+
+    fn sync_resumed_vault(
+        &self,
+        resume: &VaultSessionResumeMaterial,
+        token: &mut TokenResponse,
+    ) -> Result<VaultwardenVault, VaultError> {
+        let payload = self
+            .fetch_sync(&token.access_token)
+            .map_err(|err| match err {
+                VaultError::Unauthorized(_) => VaultError::SessionExpired,
+                other => other,
+            })?;
+        if payload.profile.email.trim().to_lowercase() != resume.email_lower {
+            return Err(VaultError::SessionExpired);
+        }
+        if let (Some(expected), Some(key)) = (
+            &resume.encrypted_key_sha256,
+            payload.profile.key.as_deref().or(token.key.as_deref()),
+        ) && *expected != hex_sha256(key.as_bytes())
+        {
+            return Err(VaultError::SessionExpired);
+        }
+        Ok(VaultwardenVault {
+            resume: None,
+            unlocked: Some(UnlockedVault {
+                server_url: self.server_url.clone(),
+                email: resume.email_lower.clone(),
+                access_token: SecretString::new(std::mem::take(&mut token.access_token)),
+                items: verify_and_decrypt_with_user_key(&payload, &resume.user_key)?,
+            }),
+        })
     }
 
     fn fetch_sync(&self, access_token: &str) -> Result<SyncPayload, VaultError> {
@@ -2298,9 +2476,154 @@ impl VaultwardenClient {
     }
 }
 
+pub struct VaultRestoreOutcome {
+    pub result: Result<VaultwardenVault, VaultError>,
+    /// Present on success and whenever refresh rotated the token before sync failed.
+    pub updated_resume: Option<VaultSessionResumeMaterial>,
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    crate::updater::hex_digest(&Sha256::digest(bytes))
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct VaultSessionResumeMaterial {
+    pub(crate) server_url: String,
+    pub(crate) email_lower: String,
+    pub(crate) device_id: String,
+    refresh_token: SecretString,
+    encrypted_key_sha256: Option<String>,
+    user_key_sha256: String,
+    user_key: SymmetricKey,
+}
+impl fmt::Debug for VaultSessionResumeMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VaultSessionResumeMaterial([REDACTED])")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionRecord<'a> {
+    server_url: &'a str,
+    email_lower: &'a str,
+    device_id: &'a str,
+    refresh_token: &'a str,
+    #[serde(default)]
+    encrypted_key_sha256: Option<&'a str>,
+    user_key_sha256: &'a str,
+    user_key: &'a str,
+}
+impl VaultSessionResumeMaterial {
+    const HEADER: &[u8; 4] = b"SSK1";
+
+    fn device_cipher(hardware_uuid: &[u8; 16]) -> (Aes256Gcm, [u8; 20]) {
+        let mut key = Zeroizing::new([0_u8; 32]);
+        Hkdf::<Sha256>::new(None, hardware_uuid)
+            .expand(b"starstream.keychain.device-bind.v1", &mut *key)
+            .expect("32 bytes fit within the HKDF-SHA256 output limit");
+        let mut aad = [0; 20];
+        aad[..4].copy_from_slice(Self::HEADER);
+        aad[4..].copy_from_slice(hardware_uuid);
+        (Aes256Gcm::new((&*key).into()), aad)
+    }
+
+    pub fn seal_for_device(
+        &self,
+        hardware_uuid: &[u8; 16],
+    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let (cipher, aad) = Self::device_cipher(hardware_uuid);
+        let nonce = AesGcmNonce::try_generate()
+            .map_err(|_| VaultError::Crypto("session nonce generation failed".into()))?;
+        let mut body = self.to_bytes()?;
+        cipher
+            .encrypt_in_place(&nonce, &aad, &mut *body)
+            .map_err(|_| VaultError::Crypto("session encryption failed".into()))?;
+        let mut blob = Zeroizing::new(Vec::with_capacity(
+            Self::HEADER.len() + nonce.len() + body.len(),
+        ));
+        blob.extend_from_slice(Self::HEADER);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&body);
+        Ok(blob)
+    }
+
+    pub fn open_for_device(blob: &[u8], hardware_uuid: &[u8; 16]) -> Result<Self, VaultError> {
+        let (nonce, body) = blob
+            .strip_prefix(Self::HEADER)
+            .and_then(<[u8]>::split_first_chunk::<12>)
+            .ok_or(VaultError::SessionExpired)?;
+        let (cipher, aad) = Self::device_cipher(hardware_uuid);
+        let mut plaintext = Zeroizing::new(body.to_vec());
+        cipher
+            .decrypt_in_place(nonce.into(), &aad, &mut *plaintext)
+            .map_err(|_| VaultError::SessionExpired)?;
+        Self::from_bytes(&plaintext)
+    }
+
+    fn verify_user_key(&self) -> Result<(), VaultError> {
+        let digest = Zeroizing::new(hex_sha256(&self.user_key.to_encoded_bytes()));
+        if self.user_key_sha256 != *digest {
+            return Err(VaultError::Crypto(
+                "resume user key integrity check failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let key = Zeroizing::new(B64.encode(&*self.user_key.to_encoded_bytes()));
+        let record = SessionRecord {
+            server_url: &self.server_url,
+            email_lower: &self.email_lower,
+            device_id: &self.device_id,
+            refresh_token: self.refresh_token.expose_secret(),
+            encrypted_key_sha256: self.encrypted_key_sha256.as_deref(),
+            user_key_sha256: &self.user_key_sha256,
+            user_key: &key,
+        };
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            512 + 6
+                * (record.server_url.len()
+                    + record.email_lower.len()
+                    + record.device_id.len()
+                    + record.refresh_token.len()
+                    + key.len()),
+        ));
+        serde_json::to_writer(&mut *bytes, &record).map_err(|_| VaultError::SessionExpired)?;
+        Ok(bytes)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let record: SessionRecord =
+            serde_json::from_slice(bytes).map_err(|_| VaultError::SessionExpired)?;
+        if record.refresh_token.is_empty()
+            || record.email_lower.is_empty()
+            || Uuid::parse_str(record.device_id).is_err()
+        {
+            return Err(VaultError::SessionExpired);
+        }
+        let mut key = Zeroizing::new(vec![0; record.user_key.len()]);
+        let n = B64
+            .decode_slice(record.user_key, &mut key)
+            .map_err(|_| VaultError::SessionExpired)?;
+        let resume = Self {
+            server_url: record.server_url.into(),
+            email_lower: record.email_lower.into(),
+            device_id: record.device_id.into(),
+            refresh_token: SecretString::new(record.refresh_token),
+            encrypted_key_sha256: record.encrypted_key_sha256.map(str::to_owned),
+            user_key_sha256: record.user_key_sha256.into(),
+            user_key: SymmetricKey::from_bytes(&key[..n])
+                .map_err(|_| VaultError::SessionExpired)?,
+        };
+        resume.verify_user_key()?;
+        Ok(resume)
+    }
+}
+
 /// In-memory Bitwarden session holding decrypted Login items until [`Self::lock`] or drop.
 #[derive(Default)]
 pub struct VaultwardenVault {
+    resume: Option<VaultSessionResumeMaterial>,
     unlocked: Option<UnlockedVault>,
 }
 
@@ -2329,6 +2652,7 @@ impl Drop for UnlockedVault {
 impl fmt::Debug for VaultwardenVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultwardenVault")
+            .field("resume", &self.resume)
             .field("is_unlocked", &self.is_unlocked())
             .field(
                 "item_count",
@@ -2378,29 +2702,40 @@ impl VaultwardenVault {
         let master_key = derive_master_key(&master_password, &email_lower, prelogin_kdf)?;
         let pw_hash = derive_master_password_hash(&master_key, &master_password);
 
-        let token = client.authenticate_token(&email_lower, &pw_hash, two_factor_code)?;
+        let mut token = client.authenticate_token(&email_lower, &pw_hash, two_factor_code)?;
         let payload = client.fetch_sync(&token.access_token)?;
 
         let effective_kdf = resolve_effective_kdf(prelogin_kdf, &token, &payload.profile)?;
         let profile_email_lower = payload.profile.email.trim().to_lowercase();
 
-        let items = if effective_kdf == prelogin_kdf && profile_email_lower == email_lower {
-            decrypt_sync_payload_with_master_key(&payload, token.key.as_deref(), &master_key)?
-        } else {
-            decrypt_sync_payload(
-                &payload,
-                token.key.as_deref(),
-                &master_password,
-                effective_kdf,
-            )?
-        };
+        let effective_master =
+            if effective_kdf == prelogin_kdf && profile_email_lower == email_lower {
+                master_key
+            } else {
+                derive_master_key(&master_password, &profile_email_lower, effective_kdf)?
+            };
+        let (user_key, encrypted_key) =
+            unlock_user_key(&payload, token.key.as_deref(), &effective_master)?;
+        let items = decrypt_with_user_key(&payload, &user_key, DecryptionMode::BestEffort)?;
         let count = items.len();
-
         self.lock();
+        self.resume = token
+            .refresh_token
+            .take()
+            .filter(|t| !t.is_empty())
+            .map(|value| VaultSessionResumeMaterial {
+                server_url: client.server_url.clone(),
+                email_lower: email_lower.clone(),
+                device_id: client.device_id.clone(),
+                refresh_token: SecretString::new(value),
+                encrypted_key_sha256: Some(hex_sha256(encrypted_key.as_bytes())),
+                user_key_sha256: hex_sha256(&user_key.to_encoded_bytes()),
+                user_key,
+            });
         self.unlocked = Some(UnlockedVault {
             server_url: client.server_url().to_owned(),
             email: email_lower,
-            access_token: SecretString::new(token.access_token.clone()),
+            access_token: SecretString::new(std::mem::take(&mut token.access_token)),
             items,
         });
         Ok(count)
@@ -2428,7 +2763,11 @@ impl VaultwardenVault {
         Ok(count)
     }
 
+    pub fn take_resume_material(&mut self) -> Option<VaultSessionResumeMaterial> {
+        self.resume.take()
+    }
     pub fn lock(&mut self) {
+        self.resume = None;
         if let Some(mut inner) = self.unlocked.take() {
             inner.zeroize();
         }
@@ -2498,6 +2837,77 @@ impl Drop for VaultwardenVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl VaultSessionResumeMaterial {
+        pub(crate) fn test_resume(device_id: Uuid) -> Self {
+            Self {
+                server_url: BITWARDEN_US_VAULT_URL.into(),
+                email_lower: "alice@example.com".into(),
+                device_id: device_id.to_string(),
+                refresh_token: SecretString::new("refresh-secret"),
+                encrypted_key_sha256: None,
+                user_key: SymmetricKey::aes256_cbc([1; 32]),
+                user_key_sha256: "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793"
+                    .into(),
+            }
+        }
+
+        pub(crate) fn flip_user_key_bit(&mut self) {
+            let mut bytes = self.user_key.to_encoded_bytes();
+            bytes[0] ^= 1;
+            self.user_key = SymmetricKey::from_bytes(&bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn opens_independent_ssk1_fixture() {
+        // Python cryptography HKDF-SHA256 (no salt, v1 info), AESGCM with SSK1 || UUID as AAD.
+        let blob = B64.decode(concat!(
+            "U1NLMQABAgMEBQYHCAkKC29OcUn3CrmzhLzGiLtpxJaCn1twgIutpox7aN0l9f93klm0Rd5IIOFqQahWmqCB7ePP",
+            "CQWTMY1ACKoRfaLaEC4QNCH5IK/iH5r4mT3skSrOoo7sUrhL4Y4hHPQRGnykTJm138sK2pBqXQWZiELZ3VoYxcGq",
+            "fB8XW0iAC7D9jUoGz7JMvB3A7/OwcZHUZOFglFuzXxO/9mc44AqPvPCkd57And1yeBYv6ryCl2tdTJQWkww0d0Tk",
+            "jwimH81d5rhoONyi/fuqRyr4cU3HsIqk+f+FZ1pNowaalZ5Rq1B2rq2k1WcdZqxzfSldjdt1PxpiYFLl+e2jHE0e",
+            "AaV0db4CQvEjCoyroX350hsErVFmNseHsMoCCCTttPUUmP5nZg/FnRlSSpToUXHYaob/SFXo",
+        )).unwrap();
+        let device = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let resume = VaultSessionResumeMaterial::open_for_device(&blob, &device).unwrap();
+        assert_eq!(resume.refresh_token.expose_secret(), "v1-test");
+        assert_eq!(
+            *resume.user_key.to_encoded_bytes(),
+            (0..32).collect::<Vec<u8>>()
+        );
+    }
+
+    #[test]
+    fn sealed_session_authenticates_version_device_nonce_payload_and_tag() {
+        let resume = VaultSessionResumeMaterial::test_resume(Uuid::new_v4());
+        let mac = [0x11; 16];
+        let bytes = resume.to_bytes().unwrap();
+        let blob = resume.seal_for_device(&mac).unwrap();
+        assert_eq!(&blob[..4], b"SSK1");
+        assert_eq!(blob.len(), 4 + 12 + bytes.len() + 16);
+        assert_ne!(&blob[4..16], &resume.seal_for_device(&mac).unwrap()[4..16]);
+        let opened = VaultSessionResumeMaterial::open_for_device(&blob, &mac).unwrap();
+        assert_eq!(opened.to_bytes().unwrap(), bytes);
+        let reject = |blob: &[u8], device: &[u8; 16]| {
+            assert_eq!(
+                VaultSessionResumeMaterial::open_for_device(blob, device).unwrap_err(),
+                VaultError::SessionExpired
+            );
+        };
+        let mut other = mac;
+        other[15] ^= 1;
+        reject(&blob, &other);
+        reject(&bytes, &mac);
+        for len in [0, 3, 4, 15, 16, 31, blob.len() - 1] {
+            reject(&blob[..len], &mac);
+        }
+        for offset in [3, 4, 15, 16, blob.len() - 17, blob.len() - 1] {
+            let mut damaged = blob.clone();
+            damaged[offset] ^= 1;
+            reject(&damaged, &mac);
+        }
+    }
 
     fn decode_hex(hex_str: &str) -> Vec<u8> {
         assert_eq!(hex_str.len() % 2, 0, "even hex length");
@@ -2758,6 +3168,7 @@ mod tests {
                 key: Some(enc_user_key),
                 private_key: None,
                 account_keys: Some(SyncAccountKeys {
+                    encrypted_private_key: None,
                     public_key_encryption_key_pair: Some(SyncPublicKeyEncryptionKeyPair {
                         wrapped_private_key: Some(wrapped_priv),
                     }),
@@ -2781,6 +3192,21 @@ mod tests {
         };
 
         let items = decrypt_sync_payload(&payload, None, master_pw, kdf).unwrap();
+        let resume = VaultSessionResumeMaterial {
+            server_url: BITWARDEN_US_VAULT_URL.into(),
+            email_lower: email.into(),
+            device_id: Uuid::new_v4().to_string(),
+            refresh_token: SecretString::new("test-refresh"),
+            encrypted_key_sha256: None,
+            user_key_sha256: hex_sha256(&v2_user_key.to_encoded_bytes()),
+            user_key: v2_user_key,
+        };
+        let restored = VaultSessionResumeMaterial::from_bytes(&resume.to_bytes().unwrap()).unwrap();
+        assert_eq!(
+            verify_and_decrypt_with_user_key(&payload, &restored.user_key).unwrap(),
+            items,
+            "restored COSE key unlocks both personal and organization items"
+        );
         assert_eq!(
             items.len(),
             2,
@@ -3158,6 +3584,7 @@ mod tests {
         };
         let empty_token = TokenResponse {
             access_token: "tok".into(),
+            refresh_token: None,
             kdf: None,
             kdf_iterations: Some(600_000),
             kdf_memory: None,
@@ -3208,6 +3635,7 @@ mod tests {
 
         let token_override = TokenResponse {
             access_token: "tok".into(),
+            refresh_token: None,
             kdf: Some(0),
             kdf_iterations: Some(250_000),
             kdf_memory: None,

@@ -1,4 +1,6 @@
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -11,7 +13,129 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <uuid/uuid.h>
 
+bool ss_macos_hardware_uuid(uint8_t out_uuid[16]) {
+    uuid_t id = {0};
+    const struct timespec timeout = {.tv_sec = 1};
+    if (gethostuuid(id, &timeout) != 0 || uuid_is_null(id)) return false;
+    uuid_copy(out_uuid, id);
+    return true;
+}
+
+// File-based keychains and their per-operation ACLs require the legacy macOS APIs.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static OSStatus ssSessionQuery(const char *service, const char *keychain_path,
+                               NSMutableDictionary **out) {
+    LAContext *authentication = [[LAContext alloc] init];
+    authentication.interactionNotAllowed = YES;
+    NSMutableDictionary *query = [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: [NSString stringWithUTF8String:service],
+        (__bridge id)kSecAttrAccount: @"default",
+        (__bridge id)kSecUseAuthenticationContext: authentication
+    } mutableCopy];
+    if (keychain_path && *keychain_path) {
+        SecKeychainRef kc = NULL;
+        OSStatus status = SecKeychainOpen(keychain_path, &kc);
+        if (status != errSecSuccess) return status;
+        query[(__bridge id)kSecMatchSearchList] = @[(__bridge id)kc];
+        CFRelease(kc);
+    }
+    *out = query;
+    return errSecSuccess;
+}
+
+static OSStatus ssAddSession(NSMutableDictionary *query) {
+    NSArray *searchList = query[(__bridge id)kSecMatchSearchList];
+    if (searchList) {
+        query[(__bridge id)kSecUseKeychain] = searchList.firstObject;
+        [query removeObjectForKey:(__bridge id)kSecMatchSearchList];
+    }
+
+    SecAccessRef access = NULL;
+    OSStatus status = SecAccessCreate(CFSTR("Starstream Bitwarden Session"),
+                                      (__bridge CFArrayRef)@[], &access);
+    if (status != errSecSuccess) return status;
+    NSArray *acls = CFBridgingRelease(SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt));
+    query[(__bridge id)kSecAttrAccess] = CFBridgingRelease(access);
+    if (!acls.count) return errSecAuthFailed;
+    for (id entry in acls) {
+        SecACLRef acl = (__bridge SecACLRef)entry;
+        CFArrayRef apps = NULL;
+        CFStringRef desc = NULL;
+        SecKeychainPromptSelector prompt = 0;
+        status = SecACLCopyContents(acl, &apps, &desc, &prompt);
+        if (status == errSecSuccess) {
+            // Ad-hoc updates change the CDHash. NULL permits any app to decrypt while unlocked.
+            status = SecACLSetContents(acl, NULL, desc ?: CFSTR("Starstream"), prompt);
+        }
+        if (apps) CFRelease(apps);
+        if (desc) CFRelease(desc);
+        if (status != errSecSuccess) return status;
+    }
+    return SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+}
+#pragma clang diagnostic pop
+
+static OSStatus ssDeleteSession(NSMutableDictionary *query) {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+    return status == errSecItemNotFound ? errSecSuccess : status;
+}
+
+int32_t ss_macos_session_delete(const char *service, const char *keychain_path) {
+    @autoreleasepool {
+        NSMutableDictionary *query;
+        OSStatus status = ssSessionQuery(service, keychain_path, &query);
+        return status == errSecSuccess ? ssDeleteSession(query) : status;
+    }
+}
+
+int32_t ss_macos_session_save(const char *service, const char *keychain_path,
+                              const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        NSMutableDictionary *query;
+        OSStatus status = ssSessionQuery(service, keychain_path, &query);
+        if (status != errSecSuccess) return status;
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+        // Ad-hoc builds lack the Data Protection Keychain entitlement (-34018).
+        // The file-based login keychain encrypts data locally, never syncs it to
+        // iCloud, and blocks reads while locked. The explicit SecAccessRef decrypt
+        // ACL in ssAddSession keeps auto-unlock silent across ad-hoc updates.
+        NSDictionary *attributes = @{(__bridge id)kSecValueData: data};
+        status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
+        if (status == errSecInteractionNotAllowed || status == errSecAuthFailed) {
+            status = ssDeleteSession(query);
+            if (status != errSecSuccess) return status;
+        } else if (status != errSecItemNotFound) {
+            return status;
+        }
+        [query addEntriesFromDictionary:attributes];
+        return ssAddSession(query);
+    }
+}
+
+int32_t ss_macos_session_load(const char *service, const char *keychain_path, void *context,
+                              void (*copy)(void *, const uint8_t *, size_t)) {
+    @autoreleasepool {
+        NSMutableDictionary *query;
+        OSStatus status = ssSessionQuery(service, keychain_path, &query);
+        if (status != errSecSuccess) return status;
+        query[(__bridge id)kSecReturnData] = @YES;
+        CFTypeRef result = NULL;
+        status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecItemNotFound) return errSecSuccess;
+        if (status != errSecSuccess) return status;
+        NSData *data = CFBridgingRelease(result);
+        copy(context, data.bytes, data.length);
+        return errSecSuccess;
+    }
+}
+
+extern void ss_rust_set_persist_vault_session(bool enabled);
 // --- Callbacks implemented in Rust (`src/macos/mod.rs`) ---
 extern void ss_rust_settings_set_search_engine(uint64_t, uint32_t);
 extern void ss_rust_settings_save_custom_search(uint64_t, const char *);
@@ -112,6 +236,7 @@ enum {
     SSToolbarActionSettings = 7,
     SSToolbarActionNewTab = 8,
     SSToolbarActionDismissNotice = 9,
+    SSToolbarActionVaultLock = 13,
 };
 
 // Unified 24x24 vector icon dictionary (`2px` stroke, round cap/join, `currentColor`).
@@ -483,6 +608,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 // --- Custom 4-tier vector/text button with keyboard accessibility & focus ring ---
 @interface SSButton : NSView
 @property (nonatomic) SSButtonTier tier;
+@property (nonatomic, copy) NSString *badge;
 @property (nonatomic) BOOL updateHighlight;
 @property (nonatomic) BOOL selectedChoice;
 @property (nonatomic) SSIconKind leadingIcon;
@@ -723,7 +849,8 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
     BOOL hasTitle = (self.title.length > 0);
     if (!hasTitle && self.leadingIcon != SSIconNone) {
-        CGFloat iconSize = MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
+        BOOL vault = self.leadingIcon == SSIconShield || self.leadingIcon == SSIconKey;
+        CGFloat iconSize = vault ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
         NSRect iconRect = NSMakeRect(
             (self.bounds.size.width - iconSize) * 0.5,
             (self.bounds.size.height - iconSize) * 0.5,
@@ -731,6 +858,19 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             iconSize
         );
         ssDrawVectorIcon(self.leadingIcon, iconRect, fgColor);
+        if (self.badge.length) {
+            NSDictionary *attributes = @{
+                NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold],
+                NSForegroundColorAttributeName: p.onPrimary
+            };
+            NSSize size = [self.badge sizeWithAttributes:attributes];
+            CGFloat width = MAX(14, ceil(size.width) + 4);
+            NSRect badge = NSMakeRect(NSWidth(self.bounds) - width - 1, NSHeight(self.bounds) - 15, width, 14);
+            [p.primary setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:badge xRadius:5 yRadius:5] fill];
+            [self.badge drawAtPoint:NSMakePoint(NSMidX(badge) - size.width/2, NSMidY(badge) - size.height/2)
+                     withAttributes:attributes];
+        }
         return;
     }
 
@@ -1448,8 +1588,8 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
                     )) ||
                     (alt && !shift && [lower isEqualToString:@"l"]);
                 if (isBrowserShortcut) {
-                    if (self.hasActiveModalSheet) {
-                        // Modal sheet blocks background browser shortcuts cleanly.
+                    if (self.hasActiveModalSheet && !(alt && !shift && [lower isEqualToString:@"l"])) {
+                        // The controller handles immediate locking in the management sheet.
                         return YES;
                     }
                     ss_rust_on_shortcut_key(self.starstreamWindowId, utf8, mask);
@@ -1480,6 +1620,7 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
 @end
 
 @interface SSSettingsPaneView : SSFlippedView
+@property(nonatomic,strong) NSButton *persistSession;
 @property(nonatomic,strong) SSButton *closeButton;
 @property(nonatomic,strong) SSButton *updateButton;
 @property(nonatomic,strong) SSButton *saveButton;
@@ -1495,6 +1636,10 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
 @end
 
 @implementation SSSettingsPaneView
+- (void)toggleSession:(NSButton *)sender {
+    ss_rust_set_persist_vault_session(sender.state == NSControlStateValueOn);
+}
+
 - (SSButton *)button:(NSString *)title in:(NSView *)parent frame:(NSRect)frame
                 tier:(SSButtonTier)tier action:(void (^)(void))action {
     SSButton *button = [[SSButton alloc] initWithFrame:frame];
@@ -1650,13 +1795,18 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
     NSTextField *connection = ssMakeWrappingLabel(NSMakeRect(20,46,inner,20),status,14,NSFontWeightRegular,p.muted);
     CGFloat lineHeight = ceil([connection.cell cellSizeForBounds:NSMakeRect(0,0,inner,CGFLOAT_MAX)].height)+4;
     connection.frame = NSMakeRect(20,46,inner,lineHeight);
-    h = 114+lineHeight;
+    h = 150+lineHeight;
     card = [self card:@"Bitwarden（全 Workspace 共通）" frame:NSMakeRect(x,y,w,h)];
     [card addSubview:connection];
+    self.persistSession = [NSButton checkboxWithTitle:@"再起動後も解錠状態を維持" target:self action:@selector(toggleSession:)];
+    self.persistSession.frame = NSMakeRect(20,54+lineHeight,inner,26);
+    self.persistSession.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    self.persistSession.state = [settings[@"persist_vault_session"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    [card addSubview:self.persistSession];
     [self button:unlocked ? @"接続管理…" : @"Bitwarden を解錠…" in:card frame:NSMakeRect(20,h-54,184,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionVaultManage); }];
     if (unlocked) [self button:@"今すぐ施錠" in:card frame:NSMakeRect(216,h-54,136,34)
-        tier:SSButtonTierDestructive action:^{ ss_rust_on_toolbar_action(wid,13); }];
+        tier:SSButtonTierDestructive action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionVaultLock); }];
 
     y += h+24;
     card = [self card:@"現在の Workspace" frame:NSMakeRect(x,y,w,250)];
@@ -1714,7 +1864,6 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *reloadStopButton;
 @property (nonatomic, strong) SSInputBoxView *addressBox;
 @property (nonatomic, strong) SSButton *vaultButton;
-@property (nonatomic, strong) SSButton *vaultManageButton;
 @property (nonatomic, strong) SSButton *hamburgerButton;
 @property (nonatomic, strong) SSButton *workspaceSelectButton;
 @property (nonatomic, strong) SSButton *workspaceAddButton;
@@ -3073,6 +3222,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
 @implementation SSBrowserWindowController
 
+- (void)vaultMenuAction:(NSMenuItem *)sender {
+    ss_rust_on_toolbar_action(self.windowId, (uint32_t)sender.tag);
+}
+
 - (void)ctxTogglePin:(NSMenuItem *)sender {
     NSString *tabId = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
     if (tabId.length > 0) {
@@ -3342,20 +3495,11 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     };
 
     _vaultButton = [[SSButton alloc] initWithFrame:NSZeroRect];
-    _vaultButton.toolTip = @"Bitwarden 解錠 / 自動入力 (Cmd+Shift+L)";
+    [_vaultButton setAccessibilityElement:YES];
+    _vaultButton.accessibilityRole = NSAccessibilityButtonRole;
     _vaultButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultPrimary);
-    };
-
-    _vaultManageButton = [[SSButton alloc] initWithFrame:NSZeroRect];
-    _vaultManageButton.tier = SSButtonTierQuiet;
-    _vaultManageButton.leadingIcon = SSIconShield;
-    _vaultManageButton.toolTip = @"Bitwarden 状態と施錠 (Cmd+Option+L)";
-    _vaultManageButton.hidden = YES;
-    _vaultManageButton.onClick = ^{
-        SSBrowserWindowController *s = weakSelf;
-        if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultManage);
     };
 
     _hamburgerButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -3372,7 +3516,6 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [_toolbarView addSubview:_reloadStopButton];
     [_toolbarView addSubview:_addressBox];
     [_toolbarView addSubview:_vaultButton];
-    [_toolbarView addSubview:_vaultManageButton];
     [_toolbarView addSubview:_hamburgerButton];
 
     _workspaceSelectButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -3799,22 +3942,23 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     NSDictionary *vaultDict = vm[@"vault"];
     self.vaultButton.frame = ssRectFromDict(vm[@"vault_rect"]);
     self.vaultButton.palette = p;
-    self.vaultButton.title = [vaultDict[@"label"] isKindOfClass:[NSString class]] ? vaultDict[@"label"] : @"Bitwarden 解錠";
     BOOL unlocked = [vaultDict[@"is_unlocked"] boolValue];
-    self.vaultButton.leadingIcon = unlocked ? SSIconKey : SSIconVaultLocked;
-    NSString *tierStr = vaultDict[@"tier"];
-    self.vaultButton.tier = [tierStr isEqualToString:@"primary"] ? SSButtonTierPrimary : SSButtonTierSecondary;
+    self.vaultButton.leadingIcon = unlocked ? SSIconKey : SSIconShield;
+    self.vaultButton.tier = [vaultDict[@"tier"] isEqual:@"quiet"] ? SSButtonTierQuiet : SSButtonTierSecondary;
+    self.vaultButton.badge = [vaultDict[@"badge"] isKindOfClass:NSString.class] ? vaultDict[@"badge"] : nil;
+    self.vaultButton.toolTip = vaultDict[@"tooltip"];
+    self.vaultButton.accessibilityLabel = vaultDict[@"accessibility_label"];
+    NSMenu *vaultMenu = [[NSMenu alloc] initWithTitle:@"Bitwarden"];
+    NSMenuItem *first = [vaultMenu addItemWithTitle:unlocked ? @"Bitwarden 管理・接続設定" : @"Bitwarden を解錠 (Cmd+Shift+L)"
+                                             action:@selector(vaultMenuAction:) keyEquivalent:@""];
+    first.target = self;
+    first.tag = unlocked ? SSToolbarActionVaultManage : SSToolbarActionVaultPrimary;
+    NSMenuItem *second = [vaultMenu addItemWithTitle:unlocked ? @"今すぐ施錠 (Cmd+Option+L)" : @"Bitwarden 接続設定"
+                                              action:@selector(vaultMenuAction:) keyEquivalent:@""];
+    second.target = self;
+    second.tag = unlocked ? SSToolbarActionVaultLock : SSToolbarActionVaultManage;
+    self.vaultButton.menu = vaultMenu;
     [self.vaultButton setNeedsDisplay:YES];
-
-    id mgrRectVal = vm[@"vault_manage_rect"];
-    if ([mgrRectVal isKindOfClass:[NSDictionary class]]) {
-        self.vaultManageButton.hidden = NO;
-        self.vaultManageButton.frame = ssRectFromDict(mgrRectVal);
-        self.vaultManageButton.palette = p;
-        [self.vaultManageButton setNeedsDisplay:YES];
-    } else {
-        self.vaultManageButton.hidden = YES;
-    }
 
     self.hamburgerButton.frame = ssRectFromDict(vm[@"hamburger_rect"]);
     self.hamburgerButton.palette = p;
@@ -5105,7 +5249,7 @@ static void ssTeardownAllWindowsAndObservers(void) {
 - (void)menuVaultSheet:(id)sender {
     (void)sender;
     uint64_t wid = ssCurrentTargetWindowId();
-    if (wid) ss_rust_on_shortcut_key(wid, "l", 0x05);
+    if (wid) ss_rust_on_toolbar_action(wid, SSToolbarActionVaultManage);
 }
 
 - (void)menuVaultLockNow:(id)sender {
@@ -5211,11 +5355,11 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     NSMenuItem *vPrimary = [vaultMenu addItemWithTitle:@"Bitwarden 解錠 / 自動入力" action:@selector(menuVaultPrimary:) keyEquivalent:@"L"];
     vPrimary.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     vPrimary.target = target;
-    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Bitwarden 管理シートを開く…" action:@selector(menuVaultSheet:) keyEquivalent:@"l"];
-    vSheet.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Bitwarden 管理シートを開く…" action:@selector(menuVaultSheet:) keyEquivalent:@""];
     vSheet.target = target;
     [vaultMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *vLock = [vaultMenu addItemWithTitle:@"今すぐ施錠" action:@selector(menuVaultLockNow:) keyEquivalent:@""];
+    NSMenuItem *vLock = [vaultMenu addItemWithTitle:@"今すぐ施錠" action:@selector(menuVaultLockNow:) keyEquivalent:@"l"];
+    vLock.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     vLock.target = target;
     vaultRoot.submenu = vaultMenu;
     [mainMenu addItem:vaultRoot];
@@ -6685,6 +6829,16 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
                 return pane.searchError.stringValue.length && pane.engines[2].selectedChoice &&
                     [pane.searchError.textColor isEqual:pane.palette.danger] &&
                     NSMaxY(pane.searchError.frame) < NSMinY(pane.saveSearchButton.frame);
+            case 18: {
+                NSView *card = pane.persistSession.superview;
+                if (!card || !NSContainsRect(card.bounds,pane.persistSession.frame)) return false;
+                [pane scrollRectToVisible:NSInsetRect(card.frame,0,-12)];
+                return NSContainsRect(pane.visibleRect,card.frame);
+            }
+            case 19:
+                if (!pane.persistSession) return false;
+                [pane.persistSession performClick:nil];
+                break;
             case 17: {
                 if (pane.engines.count != 3 || !pane.engines[0].selectedChoice || pane.searchBox) return false;
                 NSView *card = pane.engines[0].superview;

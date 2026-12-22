@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 use crate::{
     autofill::{autofill_function_body, parse_autofill_report_json},
     controller::{
-        AppController, PlatformEffect, StatusTone, VaultConnectionMode, WebViewStateUpdate,
+        AppController, PlatformEffect, StatusTone, VaultConnectionMode, VaultSessionStore,
+        WebViewStateUpdate,
     },
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
@@ -26,7 +27,7 @@ use crate::{
     },
     updater::{BASE, Release, Staged, Updater, UpdaterError},
     url_input::{SearchEnginePreset, sanitize_navigable_url},
-    vaultwarden::{SecretString, VaultError, VaultwardenVault},
+    vaultwarden::{SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault},
     workspace::{WindowId, WindowRect},
 };
 
@@ -36,6 +37,20 @@ const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
 // `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
+    fn ss_macos_hardware_uuid(out_uuid: *mut u8) -> bool;
+    fn ss_macos_session_load(
+        service: *const c_char,
+        keychain_path: *const c_char,
+        context: *mut std::ffi::c_void,
+        copy: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+    ) -> i32;
+    fn ss_macos_session_save(
+        service: *const c_char,
+        keychain_path: *const c_char,
+        bytes: *const u8,
+        length: usize,
+    ) -> i32;
+    fn ss_macos_session_delete(service: *const c_char, keychain_path: *const c_char) -> i32;
     fn ss_macos_capture_popup_png(win_id: u64, output_png_path: *const c_char) -> bool;
     fn ss_macos_popup_origin_change_count(win_id: u64) -> u64;
     fn ss_macos_popup_is_provisional(win_id: u64) -> bool;
@@ -215,13 +230,113 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_terminate_and_wait_pid(pid: i32, timeout_ms: u32) -> bool;
 }
 
+fn hardware_uuid() -> Option<[u8; 16]> {
+    let mut id = [0; 16];
+    // SAFETY: The bridge writes exactly 16 bytes on success and retains no pointer.
+    unsafe { ss_macos_hardware_uuid(id.as_mut_ptr()) }.then_some(id)
+}
+
+#[derive(Clone)]
+pub struct MacosKeychainSessionStore {
+    service: CString,
+    keychain_path: Option<CString>,
+}
+
+impl MacosKeychainSessionStore {
+    fn configured() -> Result<Self, String> {
+        let service = std::env::var("STARSTREAM_KEYCHAIN_SERVICE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "dev.starstream.browser.bitwarden-session".into());
+        let file = std::env::var_os("STARSTREAM_KEYCHAIN_FILE");
+        Self::new(
+            CString::new(service).map_err(|e| e.to_string())?,
+            file.as_deref().map(Path::new),
+        )
+    }
+
+    fn new(service: CString, path: Option<&Path>) -> Result<Self, String> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let keychain_path = path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| CString::new(p.as_os_str().as_bytes()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            service,
+            keychain_path,
+        })
+    }
+
+    fn keychain_ptr(&self) -> *const c_char {
+        self.keychain_path
+            .as_ref()
+            .map_or(std::ptr::null(), |path| path.as_ptr())
+    }
+
+    fn check(status: i32) -> Result<(), String> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("Keychain OSStatus {status}"))
+        }
+    }
+}
+
+impl VaultSessionStore for MacosKeychainSessionStore {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        unsafe extern "C" fn copy(context: *mut std::ffi::c_void, bytes: *const u8, len: usize) {
+            // SAFETY: The synchronous bridge supplies the original output pointer and a live NSData buffer.
+            let out = unsafe { &mut *context.cast::<Option<Zeroizing<Vec<u8>>>>() };
+            let data = if len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: NSData owns exactly len readable bytes until this callback returns.
+                unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+            };
+            *out = Some(Zeroizing::new(data));
+        }
+        let mut out: Option<Zeroizing<Vec<u8>>> = None;
+        // SAFETY: The strings and output pointer remain valid throughout this synchronous call.
+        Self::check(unsafe {
+            ss_macos_session_load(
+                self.service.as_ptr(),
+                self.keychain_ptr(),
+                (&raw mut out).cast(),
+                copy,
+            )
+        })?;
+        Ok(out)
+    }
+    fn save(&self, data: &[u8]) -> Result<(), String> {
+        // SAFETY: The strings and data remain valid until SecItemUpdate or SecItemAdd returns.
+        Self::check(unsafe {
+            ss_macos_session_save(
+                self.service.as_ptr(),
+                self.keychain_ptr(),
+                data.as_ptr(),
+                data.len(),
+            )
+        })
+    }
+    fn delete(&self) -> Result<(), String> {
+        // SAFETY: The store owns both C strings for the duration of the call.
+        Self::check(unsafe { ss_macos_session_delete(self.service.as_ptr(), self.keychain_ptr()) })
+    }
+}
+
+enum CompletedVaultJob {
+    Restore(VaultRestoreOutcome),
+    Unlock(CompletedVaultUnlockJob),
+}
+
 struct CompletedVaultUnlockJob {
     email: String,
     result: Result<(VaultwardenVault, String, usize), VaultError>,
 }
 
-static COMPLETED_VAULT_JOBS: Mutex<BTreeMap<u64, CompletedVaultUnlockJob>> =
-    Mutex::new(BTreeMap::new());
+static COMPLETED_VAULT_JOBS: Mutex<BTreeMap<u64, CompletedVaultJob>> = Mutex::new(BTreeMap::new());
 
 struct MacosRuntime {
     controller: AppController,
@@ -262,7 +377,6 @@ pub(crate) fn clear_runtime() {
 pub(crate) fn shutdown_runtime_now() {
     let _ = with_controller_mut(|ctrl| {
         let _ = ctrl.flush_dirty_state();
-        let _ = ctrl.lock_vault(None);
     });
     clear_runtime();
 }
@@ -352,12 +466,20 @@ pub fn run_native_app(
         SystemAppearance::Light
     };
 
-    let controller = AppController::load_from_disk(state_path, sys_app);
+    let mut controller = AppController::load_from_disk(state_path, sys_app);
+    if !background
+        || std::env::var_os("STARSTREAM_KEYCHAIN_SERVICE").is_some()
+        || std::env::var_os("STARSTREAM_KEYCHAIN_FILE").is_some_and(|file| !file.is_empty())
+    {
+        controller.set_session_device_binding(hardware_uuid());
+        controller.set_session_store(Box::new(MacosKeychainSessionStore::configured()?));
+    }
     install_runtime(controller, None, false);
 
     let boot_effects =
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
+    start_async_vault_restore();
     if !background || std::env::var_os("STARSTREAM_UPDATE_BASE_URL").is_some() {
         start_update(false);
     }
@@ -942,13 +1064,41 @@ pub extern "C" fn ss_rust_on_vault_unlock_submit(
             tfa.as_deref().map(String::as_str),
         );
         if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
-            jobs.insert(job_id, CompletedVaultUnlockJob { email: em, result });
+            jobs.insert(
+                job_id,
+                CompletedVaultJob::Unlock(CompletedVaultUnlockJob { email: em, result }),
+            );
         }
         // SAFETY: Thread-safe `dispatch_async(dispatch_get_main_queue(), ...)` wakeup.
         unsafe {
             ss_macos_dispatch_vault_unlock_ready(job_id);
         }
     });
+}
+
+fn start_async_vault_restore() {
+    let Some((job_id, client, resume)) =
+        with_controller_mut(AppController::start_async_vault_restore).flatten()
+    else {
+        return;
+    };
+    thread::spawn(move || {
+        let result = client.refresh_and_sync(&resume);
+        if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
+            jobs.insert(job_id, CompletedVaultJob::Restore(result));
+        }
+        // SAFETY: The bridge enqueues the completion on the main dispatch queue.
+        unsafe {
+            ss_macos_dispatch_vault_unlock_ready(job_id);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_set_persist_vault_session(enabled: bool) {
+    execute_effects(
+        with_controller_mut(|ctrl| ctrl.set_persist_vault_session(enabled)).unwrap_or_default(),
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -960,9 +1110,13 @@ pub extern "C" fn ss_rust_on_vault_unlock_job_ready(job_id: u64) {
     let Some(job) = completed else {
         return;
     };
-    let effects =
-        with_controller_mut(|ctrl| ctrl.complete_vault_unlock(job_id, &job.email, job.result))
-            .unwrap_or_default();
+    let effects = with_controller_mut(|ctrl| match job {
+        CompletedVaultJob::Unlock(job) => {
+            ctrl.complete_vault_unlock(job_id, &job.email, job.result)
+        }
+        CompletedVaultJob::Restore(result) => ctrl.finish_async_vault_restore(job_id, result),
+    })
+    .unwrap_or_default();
     execute_effects(effects);
 }
 
@@ -1511,4 +1665,30 @@ pub extern "C" fn ss_rust_update_ready() {
         Err(e) => Err(e.message().into()),
     };
     execute_effects(with_controller_mut(|c| c.finish_check(outcome)).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod keychain_tests {
+    use super::MacosKeychainSessionStore;
+    use std::{ffi::CString, path::Path};
+
+    #[test]
+    fn keychain_selection_preserves_the_file_or_uses_the_default() {
+        let store = |path| MacosKeychainSessionStore::new(CString::new("test").unwrap(), path);
+        for path in [None, Some(Path::new(""))] {
+            assert!(
+                store(path).unwrap().keychain_ptr().is_null(),
+                "expected default keychain"
+            );
+        }
+        let file = store(Some(Path::new("/tmp/a b.keychain-db"))).unwrap();
+        assert_eq!(
+            file.keychain_path.unwrap().as_bytes(),
+            b"/tmp/a b.keychain-db"
+        );
+        assert!(
+            store(Some(Path::new("bad\0path"))).is_err(),
+            "invalid paths must not fall back to login"
+        );
+    }
 }
