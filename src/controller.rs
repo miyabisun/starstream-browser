@@ -1332,6 +1332,57 @@ impl AppController {
         self.apply_tab_transition(window_id, ws_id, transition)
     }
 
+    pub fn move_tab_to_workspace(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        target_workspace_id: Uuid,
+    ) -> Vec<PlatformEffect> {
+        let registry = &self.persisted.registry;
+        let Some(source) = registry.workspace_for_window(window_id) else {
+            return Vec::new();
+        };
+        if source == target_workspace_id || registry.workspace(target_workspace_id).is_none() {
+            return Vec::new();
+        }
+        let Some(tab) = registry
+            .workspace(source)
+            .and_then(|ws| ws.tabs().tab(tab_id))
+        else {
+            return Vec::new();
+        };
+        let view = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.live.as_ref())
+            .and_then(|l| l.views.get(&tab_id));
+        let copy = tab.workspace_copy(view);
+        // A background move may close the active tab in a peer. Run the
+        // opener/adjacent selection there, preserving the caller's selection.
+        let closing_window = std::iter::once(window_id)
+            .chain(registry.windows_for_workspace(source))
+            .find(|&w| self.active_tab_id(w) == Some(tab_id))
+            .unwrap_or(window_id);
+        let Some(Ok(transition)) =
+            self.transition_tabs(closing_window, source, |tabs| tabs.close_tab(tab_id))
+        else {
+            return Vec::new();
+        };
+        let target = self
+            .persisted
+            .registry
+            .workspace_mut(target_workspace_id)
+            .expect("closing a tab preserves the workspace registry");
+        target.tabs_mut().append_workspace_copy(copy);
+        let message = format!("「{}」へ送りました", target.name());
+        self.clear_tab_notices(closing_window);
+        let mut effects = self.apply_tab_transition(closing_window, source, transition);
+        self.set_window_notice(window_id, StatusTone::Success, message);
+        effects.extend(self.sync_workspace(target_workspace_id));
+        self.persist();
+        effects
+    }
+
     pub fn close_active_tab(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
@@ -1644,7 +1695,8 @@ impl AppController {
         else {
             return Vec::new();
         };
-        if let Err(err) = view.update_page(ws.tabs_mut(), active_id, Some(&target_url), None) {
+        if let Err(err) = view.update_page(ws.tabs_mut(), active_id, Some(&target_url), None, true)
+        {
             self.set_window_notice(
                 window_id,
                 StatusTone::Danger,
@@ -1871,7 +1923,7 @@ impl AppController {
         if (url.is_some() || update.title.is_some())
             && let Some(ws) = self.persisted.registry.workspace_mut(ws_id)
             && view
-                .update_page(ws.tabs_mut(), tab_id, url, update.title)
+                .update_page(ws.tabs_mut(), tab_id, url, update.title, update.is_loading)
                 .is_ok()
         {
             self.persist();
@@ -1891,13 +1943,14 @@ impl AppController {
         };
         let Some(view) = self
             .sessions
-            .get(&window_id)
-            .and_then(|s| s.live.as_ref())
-            .and_then(|l| l.views.get(&tab_id))
+            .get_mut(&window_id)
+            .and_then(|s| s.live.as_mut())
+            .and_then(|l| l.views.get_mut(&tab_id))
         else {
             return;
         };
         let normalized = ScrollPosition::new(scroll.x, scroll.y);
+        view.scroll = Some(normalized);
         if let Some(ws) = self.persisted.registry.workspace_mut(ws_id) {
             let changed = ws
                 .tabs()
@@ -3157,6 +3210,324 @@ impl AppController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_update(url: &str, is_loading: bool) -> WebViewStateUpdate<'_> {
+        WebViewStateUpdate {
+            url: Some(url),
+            title: None,
+            is_loading,
+            can_go_back: false,
+            can_go_forward: false,
+        }
+    }
+
+    #[test]
+    fn move_tab_to_workspace_keeps_empty_caller_metadata_after_peer_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let (caller, peer) = (WindowId(1), WindowId(2));
+        let tab = c.active_tab_id(caller).unwrap();
+        let a = "https://caller.example/";
+        let b = "https://peer.example/";
+        c.on_webview_state_changed(caller, tab, page_update(a, false));
+        c.open_new_window(Some(caller));
+        c.select_tab(peer, tab);
+        c.on_webview_state_changed(
+            peer,
+            tab,
+            WebViewStateUpdate {
+                title: Some("Peer"),
+                ..page_update(b, false)
+            },
+        );
+        c.on_tab_favicon_png(peer, tab, b, &crate::favicon::sample_png([1, 2, 3]));
+        c.on_webview_scroll_updated(peer, tab, ScrollPosition::new(0., 99.));
+        let shared = c.persisted.registry.workspaces()[0]
+            .tabs()
+            .tab(tab)
+            .unwrap();
+        assert_eq!(shared.url, b);
+        assert_eq!(shared.title, "Peer");
+        assert!(shared.favicon_key.is_some());
+        let target = c
+            .persisted
+            .registry
+            .create_workspace("Personal", None)
+            .unwrap();
+        c.move_tab_to_workspace(caller, tab, target);
+        let moved = c
+            .persisted
+            .registry
+            .workspace(target)
+            .unwrap()
+            .virtual_tabs()
+            .last()
+            .unwrap();
+        assert_eq!(moved.url, a);
+        assert_eq!(moved.title, "");
+        assert_eq!(moved.favicon_key, None);
+        assert_eq!(moved.scroll, ScrollPosition::default());
+    }
+
+    #[test]
+    fn move_tab_to_workspace_preserves_scroll_only_for_same_document_url_changes() {
+        let scrolled = ScrollPosition::new(0., 420.);
+        for (url, loading, expected) in [
+            (
+                "https://caller.example/full",
+                true,
+                ScrollPosition::default(),
+            ),
+            ("https://other.example/", false, ScrollPosition::default()),
+            ("https://caller.example/spa", false, scrolled),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c =
+                AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+            c.bootstrap_initial_window();
+            let caller = WindowId(1);
+            let tab = c.active_tab_id(caller).unwrap();
+            let target = c
+                .persisted
+                .registry
+                .create_workspace("Personal", None)
+                .unwrap();
+            c.on_webview_state_changed(caller, tab, page_update("https://caller.example/", false));
+            c.on_webview_scroll_updated(caller, tab, scrolled);
+            c.on_webview_state_changed(caller, tab, page_update(url, loading));
+            let saved = c.persisted.registry.workspaces()[0]
+                .tabs()
+                .tab(tab)
+                .unwrap()
+                .scroll;
+            c.move_tab_to_workspace(caller, tab, target);
+            let moved = c
+                .persisted
+                .registry
+                .workspace(target)
+                .unwrap()
+                .virtual_tabs()
+                .last()
+                .unwrap();
+            assert_eq!(moved.url, url);
+            assert_eq!(moved.scroll, expected, "{url}");
+            assert_eq!(saved, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn move_tab_to_workspace_uses_callers_page_and_syncs_all_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let (caller, peer, dest) = (WindowId(1), WindowId(2), WindowId(3));
+        let tab = c.active_tab_id(caller).unwrap();
+        c.open_new_window(Some(caller));
+        let adjacent = c.active_tab_id(peer).unwrap();
+        c.select_tab(peer, tab);
+        let target = c
+            .persisted
+            .registry
+            .create_workspace("Personal", None)
+            .unwrap();
+        c.create_window(target, WindowRect::default(), false);
+        c.open_new_window(Some(dest));
+        let other = WindowId(4);
+        let before = [dest, other].map(|w| c.active_tab_id(w));
+        for (w, url, title, y, color) in [
+            (caller, "https://caller.example/", "Caller", 123., [1, 2, 3]),
+            (peer, "https://peer.example/", "Peer", 456., [4, 5, 6]),
+        ] {
+            c.on_webview_state_changed(
+                w,
+                tab,
+                WebViewStateUpdate {
+                    url: Some(url),
+                    title: Some(title),
+                    is_loading: false,
+                    can_go_back: true,
+                    can_go_forward: false,
+                },
+            );
+            c.on_webview_scroll_updated(w, tab, ScrollPosition::new(0., y));
+            c.on_tab_favicon_png(w, tab, url, &crate::favicon::sample_png(color));
+            c.retain_popup_opener(w, tab);
+        }
+        let icon = c.sessions[&caller].live.as_ref().unwrap().views[&tab]
+            .favicon_key
+            .clone()
+            .unwrap();
+        c.on_webview_navigation_failed(peer, tab, "NSURLErrorDomain", -1004, None, "");
+        let fx = c.move_tab_to_workspace(caller, tab, target);
+        for window_id in [caller, peer, dest, other] {
+            assert!(fx.contains(&PlatformEffect::SyncWindowUi { window_id }));
+            assert!(c.live_webview_count(window_id).unwrap() <= 2);
+        }
+        for window_id in [caller, peer] {
+            assert!(fx.contains(&PlatformEffect::DestroyWebViews {
+                window_id,
+                tab_ids: vec![tab]
+            }));
+            assert!(fx.contains(&PlatformEffect::ShowActiveWebView {
+                window_id,
+                tab_id: adjacent
+            }));
+            assert_eq!(c.active_tab_id(window_id), Some(adjacent));
+        }
+        let notice = |w| {
+            c.build_window_view_model(w, 1280., 800.)
+                .unwrap()
+                .status_notice
+        };
+        assert_eq!(notice(peer), None);
+        assert_eq!(
+            notice(caller),
+            Some(StatusNotice {
+                tone: StatusTone::Success,
+                message: "「Personal」へ送りました".into()
+            })
+        );
+        assert_eq!([dest, other].map(|w| c.active_tab_id(w)), before);
+        assert!(!fx.iter().any(|effect| matches!(
+            effect,
+            PlatformEffect::SpawnOrRestoreWebView { workspace_id, .. } if *workspace_id == target
+        )));
+        let loaded = AppController::load_from_disk(path, SystemAppearance::Dark);
+        let registry = &loaded.persisted.registry;
+        assert!(registry.workspaces()[0].tabs().tab(tab).is_none());
+        let moved = registry
+            .workspace(target)
+            .unwrap()
+            .virtual_tabs()
+            .last()
+            .unwrap();
+        assert_ne!(moved.id, tab);
+        assert_eq!(moved.url, "https://caller.example/");
+        assert_eq!(moved.title, "Caller");
+        assert_eq!(moved.scroll, ScrollPosition::new(0., 123.));
+        assert_eq!(moved.favicon_key.as_ref(), Some(&icon));
+        assert_eq!(moved.residency, crate::tabs::TabResidency::Suspended);
+        assert!(
+            c.select_tab(dest, moved.id)
+                .contains(&PlatformEffect::SpawnOrRestoreWebView {
+                    window_id: dest,
+                    workspace_id: target,
+                    plan: moved.restore_plan()
+                })
+        );
+    }
+
+    #[test]
+    fn moving_background_tab_restores_adjacent_tab_only_in_affected_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let (caller, peer) = (WindowId(1), WindowId(2));
+        let moved = c.active_tab_id(caller).unwrap();
+        c.open_new_tab(caller, None);
+        let adjacent = c.active_tab_id(caller).unwrap();
+        c.open_new_window(Some(caller));
+        let unrelated = c.active_tab_id(peer).unwrap();
+        c.select_tab(caller, unrelated);
+        c.select_tab(peer, moved);
+        let target = c
+            .persisted
+            .registry
+            .create_workspace("Personal", None)
+            .unwrap();
+        let fx = c.move_tab_to_workspace(caller, moved, target);
+        assert_eq!(c.active_tab_id(caller), Some(unrelated));
+        assert_eq!(c.active_tab_id(peer), Some(adjacent));
+        assert!(fx.iter().any(|e| matches!(e,
+            PlatformEffect::SpawnOrRestoreWebView {window_id,plan,..}
+            if *window_id == peer && plan.tab_id == adjacent)));
+        assert_eq!(c.live_webview_count(peer), Some(2));
+    }
+
+    #[test]
+    fn move_tab_to_workspace_handles_suspended_pinned_stacked_and_last_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        let target = c
+            .persisted
+            .registry
+            .create_workspace("Personal", None)
+            .unwrap();
+        let pinned = c.active_tab_id(w).unwrap();
+        c.submit_address_bar(w, "https://example.org/");
+        c.pin_tab(w, pinned);
+        c.open_new_tab(w, None);
+        let stacked = c.active_tab_id(w).unwrap();
+        c.create_stack_from_tab(w, stacked);
+        c.open_new_tab(w, None);
+        let last = c.active_tab_id(w).unwrap();
+        assert!(!c.sessions[&w].live.as_ref().unwrap().contains(pinned));
+        for id in [pinned, stacked, last] {
+            c.move_tab_to_workspace(w, id, target);
+        }
+        let src = c.persisted.registry.workspaces()[0].tabs();
+        assert_eq!(src.stacks(), []);
+        assert_eq!(src.tabs().len(), 1);
+        assert_ne!(src.active_tab_id(), last);
+        assert_eq!(src.active_tab().url, BLANK_TAB_URL);
+        assert_eq!(c.live_webview_count(w), Some(1));
+        let tabs = c
+            .persisted
+            .registry
+            .workspace(target)
+            .unwrap()
+            .virtual_tabs();
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs[1].url, "https://example.org/");
+        assert!(tabs[1..].iter().all(|t| !t.pinned
+            && t.stack_id.is_none()
+            && t.residency == crate::tabs::TabResidency::Suspended));
+    }
+
+    #[test]
+    fn move_tab_to_workspace_rejects_stale_requests_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        let tab = c.active_tab_id(w).unwrap();
+        let source = c.persisted.registry.workspaces()[0].id();
+        let target = c
+            .persisted
+            .registry
+            .create_workspace("Personal", None)
+            .unwrap();
+        c.set_window_notice(w, StatusTone::Success, "keep".into());
+        let before = serde_json::to_value(c.persisted()).unwrap();
+        let disk = std::fs::read(&path).ok();
+        for (win, id, ws) in [
+            (w, tab, source),
+            (w, tab, Uuid::new_v4()),
+            (w, TabId::new(), target),
+            (WindowId(999), tab, target),
+        ] {
+            assert_eq!(c.move_tab_to_workspace(win, id, ws), []);
+            assert_eq!(serde_json::to_value(c.persisted()).unwrap(), before);
+            assert_eq!(std::fs::read(&path).ok(), disk);
+            assert_eq!(c.active_tab_id(w), Some(tab));
+            assert_eq!(
+                c.build_window_view_model(w, 1280., 800.)
+                    .unwrap()
+                    .status_notice
+                    .unwrap()
+                    .message,
+                "keep"
+            );
+        }
+    }
 
     #[test]
     fn adopts_one_blank_tab_without_reload_or_focus_change() {

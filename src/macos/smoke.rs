@@ -2250,12 +2250,153 @@ fn verify_new_window(
     Ok(second)
 }
 
+const MOVE_WORKSPACE_MENU: &str = "別のワークスペースに送る";
+
+fn native_tab_menu(window: WindowId, tab: TabId) -> Result<Vec<String>, String> {
+    let id = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: Read the existing sidebar row on the main thread without forcing a UI sync.
+    let json = take_owned_cstring(unsafe {
+        ss_macos_window_tab_context_menu_titles_json(window.0, id.as_ptr())
+    })
+    .ok_or_else(|| format!("missing sidebar row for {tab} in {window}"))?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+fn move_work_tab(work: WindowId, personal: WindowId, state_path: &Path) -> Result<TabId, String> {
+    let tab = active_tab_of(work)?;
+    let previous = active_tab_of(personal)?;
+    let (work_count, _, _) = checked_tab_counts(work, "before sending")?;
+    let (personal_count, live, _) = checked_tab_counts(personal, "before receiving")?;
+    let menu = native_tab_menu(work, tab)?;
+    if !menu.contains(&format!("{MOVE_WORKSPACE_MENU} > Personal"))
+        || menu.contains(&format!("{MOVE_WORKSPACE_MENU} > Work"))
+    {
+        return Err(format!("unexpected workspace destinations: {menu:?}"));
+    }
+    let id = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+    let parent = CString::new(MOVE_WORKSPACE_MENU).map_err(|e| e.to_string())?;
+    // SAFETY: Invoke the actual submenu on the main thread with valid C strings.
+    if !unsafe {
+        super::ss_macos_window_invoke_tab_submenu_item(
+            work.0,
+            id.as_ptr(),
+            parent.as_ptr(),
+            c"Personal".as_ptr(),
+        )
+    } {
+        return Err("could not send tab to Personal".into());
+    }
+    let (remaining, _, _) = checked_tab_counts(work, "after sending")?;
+    let (received, after_live, _) = checked_tab_counts(personal, "after receiving")?;
+    let notice =
+        with_controller(|c| c.build_window_view_model(work, 1280., 800.)?.status_notice).flatten();
+    if remaining != (work_count - 1).max(1)
+        || received != personal_count + 1
+        || live != after_live
+        || active_tab_of(personal)? != previous
+        || !notice.is_some_and(|n| n.tone == StatusTone::Success && n.message.contains("Personal"))
+    {
+        return Err("unexpected tab counts, focus or notice after sending to Personal".into());
+    }
+    let disk = load_state(state_path).map_err(|e| e.to_string())?;
+    let source = disk
+        .registry
+        .workspace(workspace_of(work)?)
+        .ok_or("missing Work")?
+        .tabs();
+    let target = disk
+        .registry
+        .workspace(workspace_of(personal)?)
+        .ok_or("missing Personal")?;
+    let moved = target.virtual_tabs().last().ok_or("missing moved tab")?;
+    if source.tab(tab).is_some()
+        || !source.stacks().is_empty()
+        || source.tabs().len() != remaining
+        || (work_count == 1 && source.active_tab().url != crate::tabs::BLANK_TAB_URL)
+        || source.active_tab_id() != active_tab_of(work)?
+        || target.virtual_tabs().len() != received
+        || moved.id == tab
+        || moved.pinned
+        || moved.stack_id.is_some()
+        || moved.residency != crate::tabs::TabResidency::Suspended
+    {
+        return Err("unexpected persisted source or destination after moving tab".into());
+    }
+    native_tab_menu(personal, moved.id)?;
+    native_tab_menu(work, source.active_tab_id())?;
+    Ok(moved.id)
+}
+
+fn phase_verify_workspace_tab_moves(
+    work: WindowId,
+    personal: WindowId,
+    read_url: &str,
+    env: &mut SmokeEnv,
+) -> Result<(), String> {
+    for setup in [None, Some("新しいタブスタックを作成"), Some("タブを固定")] {
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(work, Some(read_url))).unwrap_or_default(),
+        );
+        wait_until_loaded(work, 4000);
+        let tab = active_tab_of(work)?;
+        if eval_js(work, tab, "document.cookie") != "starstream_ws=work-alpha" {
+            return Err("Work tab did not load with the Work cookie".into());
+        }
+        if let Some(action) = setup {
+            invoke_tab_menu_item(work, tab, action)?;
+            let state = load_state(&env.state_path).map_err(|e| e.to_string())?;
+            let source = state
+                .registry
+                .workspace(workspace_of(work)?)
+                .and_then(|ws| ws.tabs().tab(tab))
+                .ok_or("missing prepared Work tab")?;
+            let expect_pin = action == "タブを固定";
+            if source.pinned != expect_pin || source.stack_id.is_some() == expect_pin {
+                return Err(format!("tab preparation failed: {action}"));
+            }
+        }
+        let moved = move_work_tab(work, personal, &env.state_path)?;
+        if setup.is_none() {
+            capture_png(work, env, "sumi-workspace-tab-sent.png")?;
+            let id = CString::new(moved.to_string()).map_err(|e| e.to_string())?;
+            super::ss_rust_on_tab_selected(personal.0, id.as_ptr());
+            wait_until_loaded(personal, 4000);
+            checked_tab_counts(personal, "selected moved tab")?;
+            if active_tab_of(personal)? != moved
+                || eval_js(personal, moved, "location.href") != read_url
+                || eval_js(personal, moved, "document.cookie") != "starstream_ws=personal-beta"
+                || eval_js(
+                    personal,
+                    moved,
+                    "document.getElementById('http-cookie').textContent",
+                ) != "starstream_ws=personal-beta"
+            {
+                return Err("moved tab did not use Personal cookies exclusively".into());
+            }
+            capture_png(personal, env, "sumi-workspace-tab-received.png")?;
+        }
+        invoke_tab_menu_item(personal, moved, "タブを閉じる")?;
+    }
+    if checked_tab_counts(work, "before last tab")?.0 != 1 {
+        return Err("expected the last Work tab".into());
+    }
+    let last = move_work_tab(work, personal, &env.state_path)?;
+    invoke_tab_menu_item(personal, last, "タブを閉じる")?;
+    Ok(())
+}
+
 fn phase_verify_workspace_isolation(
     win_work: WindowId,
     env: &mut SmokeEnv,
 ) -> Result<WorkspaceIsolationPhaseOutcome, String> {
     let work_ws_id = workspace_of(win_work)?;
     let work_tab = active_tab_of(win_work)?;
+    if native_tab_menu(win_work, work_tab)?
+        .iter()
+        .any(|title| title == MOVE_WORKSPACE_MENU)
+    {
+        return Err("single Workspace offered a tab destination".into());
+    }
     let read_url = format!("{}/cookie-read", env.origin_a);
     let ws_a_cookie = navigate_for_cookie(
         win_work,
@@ -2307,6 +2448,7 @@ fn phase_verify_workspace_isolation(
     }
 
     let win_personal = verify_new_window(win_work, personal_ws_id, personal_tab, &read_url)?;
+    phase_verify_workspace_tab_moves(win_work, win_personal, &read_url, env)?;
     let shared_vault_ok = verify_cross_workspace_bitwarden_sharing(win_work, win_personal, env)?;
     let datastore_removed = verify_sandbox_datastore_deletion(win_work, win_personal, env)?;
     let close_ok = verify_window_close_and_reopen(win_work, win_personal, personal_ws_id)?;
@@ -2536,27 +2678,32 @@ fn verify_min_window_crowded_workspace_sheet(
     Ok(())
 }
 
-fn record_lru_step(
-    win_id: WindowId,
-    label: &str,
-    steps: &mut Vec<TabLruStepMetric>,
-    max_obs: &mut u32,
-) -> Result<(), String> {
+fn checked_tab_counts(win_id: WindowId, label: &str) -> Result<(usize, usize, u32), String> {
     let (v_count, r_live) = with_controller(|c| {
         let ws_id = c.persisted().registry.workspace_for_window(win_id)?;
         let ws = c.persisted().registry.workspace(ws_id)?;
         Some((ws.virtual_tabs().len(), c.live_webview_count(win_id)?))
     })
     .flatten()
-    .ok_or("missing Work workspace for LRU metric")?;
+    .ok_or("missing workspace for tab counts")?;
     // SAFETY: Reads live Objective-C `liveWebViews.count` on main thread.
     let n_live = unsafe { ss_macos_window_live_webview_count(win_id.0) };
-    *max_obs = (*max_obs).max(n_live);
     if r_live > 2 || n_live > 2 || usize::try_from(n_live) != Ok(r_live) {
         return Err(format!(
             "unexpected live WebView count at {label}: rust={r_live}, native={n_live}"
         ));
     }
+    Ok((v_count, r_live, n_live))
+}
+
+fn record_lru_step(
+    win_id: WindowId,
+    label: &str,
+    steps: &mut Vec<TabLruStepMetric>,
+    max_obs: &mut u32,
+) -> Result<(), String> {
+    let (v_count, r_live, n_live) = checked_tab_counts(win_id, label)?;
+    *max_obs = (*max_obs).max(n_live);
     steps.push(TabLruStepMetric {
         step_label: label.to_owned(),
         virtual_tab_count: v_count,
@@ -2803,6 +2950,16 @@ fn phase_verify_tab_lru_and_scroll(
         "window.scrollTo(0, 640); String(window.scrollY);",
     );
     pump_ms(180);
+    let spa_url = format!("{tab1_url}#spa");
+    if eval_js(
+        win_work,
+        tab1_id,
+        "history.pushState({}, '', '#spa'); location.href",
+    ) != spa_url
+    {
+        return Err("article pushState failed".into());
+    }
+    pump_ms(180);
 
     let mut lru_steps = Vec::new();
     let mut max_live = 0_u32;
@@ -2856,7 +3013,7 @@ fn phase_verify_tab_lru_and_scroll(
         .trim()
         .parse::<f64>()
         .unwrap_or(0.0);
-    let scroll_ok = restored_url == tab1_url && (restored_scroll_y - target_scroll_y).abs() <= 4.0;
+    let scroll_ok = restored_url == spa_url && (restored_scroll_y - target_scroll_y).abs() <= 4.0;
     if !scroll_ok {
         return Err(format!(
             "evicted tab restore mismatch: url={restored_url:?}, scrollY={restored_scroll_y}"

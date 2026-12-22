@@ -188,6 +188,7 @@ extern void ss_rust_on_open_link_in_tab_stack(
     const char *url_utf8
 );
 extern void ss_rust_on_open_workspace_sheet(uint64_t win_id, bool focus_create);
+extern void ss_rust_on_tab_move_to_workspace(uint64_t win_id, const char *tab_uuid, const char *target_workspace_uuid);
 extern void ss_rust_on_tab_toggle_pin(uint64_t win_id, const char *tab_uuid);
 extern void ss_rust_on_tab_reload(uint64_t win_id, const char *tab_uuid);
 extern void ss_rust_on_tab_create_stack(uint64_t win_id, const char *tab_uuid);
@@ -2164,6 +2165,23 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
         [menu addItem:[NSMenuItem separatorItem]];
     }
 
+    NSMenu *destinations = [[NSMenu alloc] initWithTitle:@"別のワークスペースに送る"];
+    destinations.autoenablesItems = NO;
+    for (NSDictionary *ws in self.ownerController.syncedWorkspaces) {
+        if ([ws[@"is_current_window"] boolValue]) continue;
+        NSString *targetWsId = ws[@"id"];
+        NSMenuItem *item = [destinations addItemWithTitle:ws[@"name"]
+                                                  action:@selector(ctxMoveTabToWorkspace:)
+                                           keyEquivalent:@""];
+        item.target = self.ownerController;
+        item.representedObject = @[self.tabId, targetWsId];
+    }
+    if (destinations.numberOfItems > 0) {
+        NSMenuItem *move = [menu addItemWithTitle:destinations.title action:nil keyEquivalent:@""];
+        move.submenu = destinations;
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+
     NSMenuItem *reloadItem = [[NSMenuItem alloc] initWithTitle:@"タブを再読み込み"
                                                         action:@selector(ctxReloadTab:)
                                                  keyEquivalent:@""];
@@ -3085,6 +3103,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     SSBrowserWindowController *owner = self.ownerWindow;
     if (owner) ss_rust_on_webview_navigation_committed(owner.windowId, self.tabId.UTF8String);
     [self reportStateToRustWithWebView:webView];
+    // A document can commit at the same URL without a scroll event. Preserve pending restores.
+    if (owner && !self.hasPendingRestoreScroll) {
+        ss_rust_on_webview_scroll(owner.windowId, self.tabId.UTF8String, 0.0, 0.0);
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -3269,6 +3291,13 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     if (stackId.length > 0) {
         ss_rust_on_stack_ungroup(self.windowId, stackId.UTF8String);
     }
+}
+
+- (void)ctxMoveTabToWorkspace:(NSMenuItem *)sender {
+    NSArray<NSString *> *ids = sender.representedObject;
+    NSString *tabId = ids[0];
+    NSString *targetWsId = ids[1];
+    ss_rust_on_tab_move_to_workspace(self.windowId, tabId.UTF8String, targetWsId.UTF8String);
 }
 
 - (void)ctxReloadTab:(NSMenuItem *)sender {
@@ -6631,6 +6660,17 @@ char *ss_macos_window_tab_context_menu_titles_json(uint64_t win_id, const char *
             return NULL;
         }
         return ssCopyJsonFromObject(ssCollectMenuTitles([row buildContextMenu]));
+    }
+}
+
+bool ss_macos_window_invoke_tab_submenu_item(
+    uint64_t win_id, const char *tab_uuid, const char *parent_title, const char *child_title
+) {
+    @autoreleasepool {
+        if (!tab_uuid || !parent_title || !child_title) return false;
+        SSTabRowView *row = ssFindTabRowView(gWindows[@(win_id)], [NSString stringWithUTF8String:tab_uuid]);
+        NSMenuItem *parent = [[row buildContextMenu] itemWithTitle:[NSString stringWithUTF8String:parent_title]];
+        return ssInvokeMenuByTitleOrRep(parent.submenu, [NSString stringWithUTF8String:child_title]);
     }
 }
 

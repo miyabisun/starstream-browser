@@ -201,6 +201,7 @@ impl std::error::Error for TabError {}
 /// Transient state of one native view, including its LRU timestamp.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveView {
+    pub scroll: Option<ScrollPosition>,
     pub favicon_key: Option<String>,
     pub url: String,
     pub title: String,
@@ -218,6 +219,7 @@ pub(crate) fn same_http_origin(a: &str, b: &str) -> bool {
 impl LiveView {
     fn restored(tab: &VirtualTab) -> Self {
         Self {
+            scroll: Some(tab.scroll),
             url: tab.url.clone(),
             title: tab.title.clone(),
             favicon_key: tab.favicon_key.clone(),
@@ -231,14 +233,20 @@ impl LiveView {
         id: TabId,
         url: Option<&str>,
         title: Option<&str>,
+        is_loading: bool,
     ) -> Result<(), TabError> {
         if let Some(url) = url {
             tabs.update_url(id, url)?;
         }
         let tab = tabs.tab_mut(id)?;
         if url.is_some() && self.url != tab.url {
-            if !same_http_origin(&self.url, &tab.url) {
+            let same_origin = same_http_origin(&self.url, &tab.url);
+            if !same_origin {
                 self.favicon_key = None;
+            }
+            // History API changes may leave the viewport untouched without a scroll event.
+            if is_loading || !same_origin {
+                self.scroll = Some(ScrollPosition::default());
             }
             self.url.clone_from(&tab.url);
             self.title.clear();
@@ -250,6 +258,7 @@ impl LiveView {
             tab.title.clone_from(&self.title);
             if url.is_some() {
                 tab.favicon_key.clone_from(&self.favicon_key);
+                tab.scroll = self.scroll.unwrap_or_default();
             }
         }
         Ok(())
@@ -382,6 +391,27 @@ impl VirtualTab {
     pub(crate) fn page_in<'a>(&'a self, live: Option<&'a WindowLiveState>) -> (&'a str, &'a str) {
         live.and_then(|window| window.views.get(&self.id))
             .map_or((&self.url, &self.title), |view| (&view.url, &view.title))
+    }
+
+    pub(crate) fn workspace_copy(&self, view: Option<&LiveView>) -> Self {
+        // Only page metadata crosses the data store boundary.
+        let (url, title, scroll, favicon_key) = match view {
+            Some(v) if !v.url.is_empty() => (
+                &v.url,
+                &v.title,
+                v.scroll.unwrap_or_default(),
+                &v.favicon_key,
+            ),
+            _ => (&self.url, &self.title, self.scroll, &self.favicon_key),
+        };
+        Self {
+            url: url.clone(),
+            title: title.clone(),
+            scroll,
+            favicon_key: favicon_key.clone(),
+            residency: TabResidency::Suspended,
+            ..Self::new_blank(0)
+        }
     }
 
     pub(crate) fn restore_plan(&self) -> RestorePlan {
@@ -1111,6 +1141,11 @@ impl TabManager {
         self.select_tab(id)
     }
 
+    pub(crate) fn append_workspace_copy(&mut self, mut tab: VirtualTab) {
+        tab.last_active_seq = self.next_seq();
+        self.tabs.push(tab);
+    }
+
     pub fn close_tab(&mut self, id: TabId) -> Result<TabTransition, TabError> {
         let idx = self
             .tabs
@@ -1298,6 +1333,51 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_copy_never_fills_live_page_gaps_from_a_peer() {
+        let mut tab = VirtualTab::new_blank(0);
+        tab.url = "https://peer.example/".into();
+        tab.title = "Peer".into();
+        tab.favicon_key = Some("peer-icon".into());
+        tab.scroll = ScrollPosition::new(0., 99.);
+        let view = LiveView {
+            url: "https://caller.example/".into(),
+            ..LiveView::default()
+        };
+        let copy = tab.workspace_copy(Some(&view));
+        assert_eq!(copy.url, view.url);
+        assert_eq!(copy.title, "");
+        assert_eq!(copy.favicon_key, None);
+        assert_eq!(copy.scroll, ScrollPosition::default());
+    }
+
+    #[test]
+    fn workspace_copy_falls_back_to_saved_metadata_and_drops_runtime_state() {
+        let mut tabs = TabManager::new();
+        let opener = tabs.active_tab_id();
+        let id = tabs
+            .open_adopted_popup_tab(opener, None)
+            .unwrap()
+            .active_tab_id;
+        tabs.update_url(id, "https://example.org/").unwrap();
+        let tab = tabs.tab_mut(id).unwrap();
+        tab.title = "Saved".into();
+        tab.favicon_key = Some("icon".into());
+        tab.scroll = ScrollPosition::new(1., 23.);
+        tab.active_popup_count = 1;
+        for view in [None, Some(&LiveView::default())] {
+            let copy = tab.workspace_copy(view);
+            assert_ne!(copy.id, id);
+            assert_eq!(copy.restore_plan().url, tab.url);
+            assert_eq!(copy.title, tab.title);
+            assert_eq!(copy.scroll, tab.scroll);
+            assert_eq!(copy.favicon_key, tab.favicon_key);
+            assert_eq!(copy.residency, TabResidency::Suspended);
+            assert_eq!(copy.opener, None);
+            assert_eq!(copy.active_popup_count, 0);
+        }
+    }
 
     #[test]
     fn adoption_rejects_stale_openers_without_mutation_and_handles_parent_close() {

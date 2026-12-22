@@ -175,6 +175,12 @@ unsafe extern "C" {
         win_id: u64,
         tab_uuid: *const c_char,
     ) -> *mut c_char;
+    pub(crate) fn ss_macos_window_invoke_tab_submenu_item(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        parent_title: *const c_char,
+        child_title: *const c_char,
+    ) -> bool;
     pub(crate) fn ss_macos_window_invoke_tab_context_menu_title(
         win_id: u64,
         tab_uuid: *const c_char,
@@ -1252,6 +1258,25 @@ pub extern "C" fn ss_rust_on_open_workspace_sheet(win_id: u64, focus_create: boo
     let effects =
         with_controller_mut(|ctrl| ctrl.open_workspace_sheet(WindowId(win_id), focus_create))
             .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_tab_move_to_workspace(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    target_workspace_uuid: *const c_char,
+) {
+    let (Some(tab), Some(target)) = (
+        parse_uuid_cstr(tab_uuid),
+        parse_uuid_cstr(target_workspace_uuid),
+    ) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.move_tab_to_workspace(WindowId(win_id), TabId(tab), target)
+    })
+    .unwrap_or_default();
     execute_effects(effects);
 }
 
