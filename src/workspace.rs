@@ -1,4 +1,4 @@
-//! Isolated Workspace model and multi-window focus-or-spawn coordination (`1 Window = 1 Workspace`).
+//! Isolated Workspaces and runtime window bindings.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,35 +64,12 @@ impl WindowRect {
     }
 }
 
-/// Pure decision indicating whether selecting a Workspace should focus an existing window or open a new one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceWindowAction<W = WindowId> {
-    FocusExisting { window_id: W, workspace_id: Uuid },
-    OpenNewWindow { workspace_id: Uuid },
-}
-
-/// Pure helper deciding whether `workspace_id` is already open in `open_windows`.
-pub fn resolve_workspace_window_action<W: Clone>(
-    workspace_id: Uuid,
-    open_windows: &[(W, Uuid)],
-) -> WorkspaceWindowAction<W> {
-    for (win_id, bound_ws) in open_windows {
-        if *bound_ws == workspace_id {
-            return WorkspaceWindowAction::FocusExisting {
-                window_id: win_id.clone(),
-                workspace_id,
-            };
-        }
-    }
-    WorkspaceWindowAction::OpenNewWindow { workspace_id }
-}
-
 /// Result of deleting a Workspace, including any freshly generated default Workspace when deleting the last one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteWorkspaceOutcome {
     pub deleted_workspace_id: Uuid,
-    pub closed_window_id: Option<WindowId>,
-    pub replacement_workspace_id: Option<Uuid>,
+    pub affected_window_ids: Vec<WindowId>,
+    pub fallback_workspace_id: Uuid,
 }
 
 /// Errors produced by Workspace operations.
@@ -235,41 +212,21 @@ impl WorkspaceRegistry {
         name: impl Into<String>,
         preferred_vault_folder: Option<String>,
     ) -> Result<Uuid, WorkspaceError> {
-        self.create_workspace_near(name, preferred_vault_folder, None)
-    }
-
-    pub fn create_workspace_near(
-        &mut self,
-        name: impl Into<String>,
-        preferred_vault_folder: Option<String>,
-        anchor_window: Option<WindowId>,
-    ) -> Result<Uuid, WorkspaceError> {
-        let mut ws = Workspace::new(name, preferred_vault_folder)?;
-        ws.window_rect = self.cascaded_rect_for_new_workspace(anchor_window);
+        let ws = Workspace::new(name, preferred_vault_folder)?;
         let id = ws.id();
         self.workspaces.push(ws);
         Ok(id)
     }
 
-    pub fn cascaded_rect_for_new_workspace(&self, anchor_window: Option<WindowId>) -> WindowRect {
+    pub fn cascaded_rect_for_new_window(
+        anchor: Option<WindowRect>,
+        open_rects: &[WindowRect],
+    ) -> WindowRect {
         const CASCADE_STEP: f64 = 28.0;
         const WRAP_SLOTS: u32 = 10;
-
-        if self.open_windows.is_empty() {
+        let Some(base) = anchor.or_else(|| open_rects.last().copied()) else {
             return WindowRect::default();
-        }
-        let open_rects: Vec<WindowRect> = self
-            .open_windows
-            .values()
-            .filter_map(|ws_id| self.workspace(*ws_id).map(Workspace::window_rect))
-            .collect();
-        let base = anchor_window
-            .and_then(|wid| self.workspace_for_window(wid))
-            .and_then(|ws_id| self.workspace(ws_id))
-            .map_or_else(
-                || open_rects.last().copied().unwrap_or_default(),
-                Workspace::window_rect,
-            );
+        };
         let default_rect = WindowRect::default();
 
         for step in 1..=(WRAP_SLOTS * 2) {
@@ -341,68 +298,46 @@ impl WorkspaceRegistry {
             .ok_or(WorkspaceError::NotFound(id))?;
 
         self.workspaces.remove(idx);
-        let closed_window_id = self.window_for_workspace(id);
-        if let Some(win) = closed_window_id {
-            self.open_windows.remove(&win);
+        let affected_window_ids = self.windows_for_workspace(id);
+        if self.workspaces.is_empty() {
+            self.workspaces.push(Workspace::new_default());
         }
-
-        let replacement_workspace_id = if self.workspaces.is_empty() {
-            let fresh = Workspace::new_default();
-            let fresh_id = fresh.id();
-            self.workspaces.push(fresh);
-            Some(fresh_id)
-        } else {
-            None
-        };
-
+        let fallback_workspace_id = self.workspaces[0].id();
+        for &window_id in &affected_window_ids {
+            self.open_windows.insert(window_id, fallback_workspace_id);
+        }
         Ok(DeleteWorkspaceOutcome {
             deleted_workspace_id: id,
-            closed_window_id,
-            replacement_workspace_id,
+            affected_window_ids,
+            fallback_workspace_id,
         })
-    }
-
-    pub fn plan_window_for_workspace(
-        &self,
-        workspace_id: Uuid,
-    ) -> Result<WorkspaceWindowAction<WindowId>, WorkspaceError> {
-        if self.workspace(workspace_id).is_none() {
-            return Err(WorkspaceError::NotFound(workspace_id));
-        }
-        let open_pairs: Vec<(WindowId, Uuid)> =
-            self.open_windows.iter().map(|(&w, &ws)| (w, ws)).collect();
-        Ok(resolve_workspace_window_action(workspace_id, &open_pairs))
     }
 
     pub fn bind_window(
         &mut self,
         window_id: WindowId,
         workspace_id: Uuid,
-    ) -> Result<WorkspaceWindowAction<WindowId>, WorkspaceError> {
+    ) -> Result<(), WorkspaceError> {
         if self.workspace(workspace_id).is_none() {
             return Err(WorkspaceError::NotFound(workspace_id));
         }
-        if let Some(existing_win) = self.window_for_workspace(workspace_id) {
-            return Ok(WorkspaceWindowAction::FocusExisting {
-                window_id: existing_win,
-                workspace_id,
-            });
-        }
-        if let Some(previous_ws_id) = self.open_windows.insert(window_id, workspace_id)
-            && previous_ws_id != workspace_id
-            && let Some(prev_ws) = self.workspace_mut(previous_ws_id)
-        {
-            let _ = prev_ws.tabs_mut().prepare_cold_restore();
-        }
-        Ok(WorkspaceWindowAction::OpenNewWindow { workspace_id })
+        self.open_windows.insert(window_id, workspace_id);
+        Ok(())
     }
 
     pub fn unbind_window(&mut self, window_id: WindowId) -> Option<Uuid> {
-        let removed_ws_id = self.open_windows.remove(&window_id)?;
-        if let Some(ws) = self.workspace_mut(removed_ws_id) {
-            let _ = ws.tabs_mut().prepare_cold_restore();
-        }
-        Some(removed_ws_id)
+        self.open_windows.remove(&window_id)
+    }
+
+    pub fn open_window_ids(&self) -> Vec<WindowId> {
+        self.open_windows.keys().copied().collect()
+    }
+
+    pub fn windows_for_workspace(&self, workspace_id: Uuid) -> Vec<WindowId> {
+        self.open_windows
+            .iter()
+            .filter_map(|(&w, &ws)| (ws == workspace_id).then_some(w))
+            .collect()
     }
 
     pub fn window_for_workspace(&self, workspace_id: Uuid) -> Option<WindowId> {
@@ -489,7 +424,7 @@ mod tests {
             "deleted ID reported"
         );
         assert_eq!(
-            first_del.replacement_workspace_id, None,
+            first_del.fallback_workspace_id, work_id,
             "no replacement needed when another Workspace remains"
         );
         assert_eq!(reg.workspaces().len(), 1, "1 Workspace remains");
@@ -501,13 +436,11 @@ mod tests {
             "deleted final Workspace ID reported for WKWebsiteDataStore cleanup"
         );
         assert_eq!(
-            last_del.closed_window_id,
-            Some(WindowId(7)),
+            last_del.affected_window_ids,
+            vec![WindowId(7)],
             "bound window ID reported on delete"
         );
-        let replacement_id = last_del
-            .replacement_workspace_id
-            .expect("deleting last Workspace must regenerate a default Workspace");
+        let replacement_id = last_del.fallback_workspace_id;
         assert_ne!(
             replacement_id, work_id,
             "regenerated default Workspace gets a fresh UUID"
@@ -520,75 +453,32 @@ mod tests {
     }
 
     #[test]
-    fn resolves_focus_existing_window_vs_open_new_window() {
+    fn binds_multiple_windows_and_switches_only_the_selected_one() {
         let mut reg = WorkspaceRegistry::new();
-        let ws_a = reg.workspaces()[0].id();
-        let ws_b = reg.create_workspace("Shopping", None).unwrap();
-
-        assert_eq!(
-            reg.plan_window_for_workspace(ws_a).unwrap(),
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
-            "unopened Workspace plans a new window"
-        );
-
-        let bound = reg.bind_window(WindowId(1), ws_a).unwrap();
-        assert_eq!(
-            bound,
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
-            "initial window bind succeeds as new window"
-        );
-
-        assert_eq!(
-            reg.plan_window_for_workspace(ws_a).unwrap(),
-            WorkspaceWindowAction::FocusExisting {
-                window_id: WindowId(1),
-                workspace_id: ws_a,
-            },
-            "already-open Workspace must focus existing window"
-        );
-        assert_eq!(
-            reg.bind_window(WindowId(2), ws_a).unwrap(),
-            WorkspaceWindowAction::FocusExisting {
-                window_id: WindowId(1),
-                workspace_id: ws_a,
-            },
-            "attempting to bind a second window to an open Workspace redirects to existing window"
-        );
-
-        assert_eq!(
-            reg.plan_window_for_workspace(ws_b).unwrap(),
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_b },
-            "distinct unopened Workspace opens a new window"
-        );
-
-        let snapshot = vec![(WindowId(1), ws_a)];
-        assert_eq!(
-            resolve_workspace_window_action(ws_a, &snapshot),
-            WorkspaceWindowAction::FocusExisting {
-                window_id: WindowId(1),
-                workspace_id: ws_a,
-            },
-            "pure resolver focuses existing window"
-        );
-        assert_eq!(
-            resolve_workspace_window_action(ws_b, &snapshot),
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_b },
-            "pure resolver opens new window for unbound Workspace"
-        );
-
-        reg.unbind_window(WindowId(1));
-        assert_eq!(
-            reg.plan_window_for_workspace(ws_a).unwrap(),
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
-            "closed window releases Workspace for future open"
-        );
+        let a = reg.workspaces()[0].id();
+        let b = reg.create_workspace("Shopping", None).unwrap();
+        let (x, y) = (WindowId(1), WindowId(2));
+        for id in [x, y, x] {
+            reg.bind_window(id, a).unwrap();
+        }
+        assert_eq!(reg.windows_for_workspace(a), [x, y]);
+        assert!(reg.bind_window(x, Uuid::nil()).is_err());
+        assert_eq!(reg.workspace_for_window(x), Some(a));
+        reg.bind_window(x, b).unwrap();
+        assert_eq!(reg.windows_for_workspace(a), [y]);
+        assert_eq!(reg.windows_for_workspace(b), [x]);
+        assert_eq!(reg.open_window_ids(), [x, y]);
+        reg.bind_window(y, b).unwrap();
+        let deleted = reg.delete_workspace(b).unwrap();
+        assert_eq!(deleted.affected_window_ids, [x, y]);
+        assert_eq!(deleted.fallback_workspace_id, a);
+        assert_eq!(reg.windows_for_workspace(a), [x, y]);
     }
 
     #[test]
-    fn idempotent_bind_window_returns_focus_existing_and_unbind_suspends_inactive_tabs() {
+    fn unbind_preserves_shared_tabs() {
         let mut reg = WorkspaceRegistry::new();
         let ws_a = reg.workspaces()[0].id();
-
         {
             let ws = reg.workspace_mut(ws_a).unwrap();
             let t0 = ws.active_tab_id();
@@ -609,34 +499,15 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            reg.bind_window(WindowId(10), ws_a).unwrap(),
-            WorkspaceWindowAction::OpenNewWindow { workspace_id: ws_a },
-            "first bind opens new window"
-        );
-        assert_eq!(
-            reg.bind_window(WindowId(10), ws_a).unwrap(),
-            WorkspaceWindowAction::FocusExisting {
-                window_id: WindowId(10),
-                workspace_id: ws_a,
-            },
-            "re-binding the same (window_id, workspace_id) returns FocusExisting idempotently"
-        );
-
+        reg.bind_window(WindowId(10), ws_a).unwrap();
+        reg.bind_window(WindowId(11), ws_a).unwrap();
+        let before = reg.workspace(ws_a).unwrap().tabs().clone();
         assert_eq!(
             reg.unbind_window(WindowId(10)),
             Some(ws_a),
             "unbind returns unbound Workspace ID"
         );
-        let ws = reg.workspace(ws_a).unwrap();
-        assert_eq!(
-            ws.tabs().live_webview_count(),
-            1,
-            "unbinding window suspends non-active tabs so only active tab remains Live for cold restore"
-        );
-        assert!(
-            !ws.tabs().active_tab().is_loading && !ws.tabs().active_tab().history.can_go_back,
-            "unbinding window clears transient WebView loading/history flags"
-        );
+        assert_eq!(reg.workspace(ws_a).unwrap().tabs(), &before);
+        assert_eq!(reg.windows_for_workspace(ws_a), [WindowId(11)]);
     }
 }

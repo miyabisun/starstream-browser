@@ -1,6 +1,6 @@
 # starstream-browser
 
-starstream-browser（Starstream）は、ウィンドウごとに Cookie とサイトデータを分離する Workspace 機能と、Bitwarden 連携の自動ログインを備えた macOS 向け軽量ブラウザです。
+starstream-browser（Starstream）は、Workspace ごとに Cookie とサイトデータを分離する機能と、Bitwarden 連携の自動ログインを備えた macOS 向け軽量ブラウザです。
 
 各ウィンドウで同時に生成・保持する `WKWebView` を最大 2 枚までに制限し、非アクティブなタブは URL とスクロール位置を記録したままメモリを解放します。多数のタブを開いたままでもメモリ消費を抑え、タブを選び直したときに元の位置へ復帰します。
 
@@ -52,9 +52,13 @@ codesign --force --deep --sign - dist/Starstream.app
 
 ### Workspace によるセッション分離
 
-1 つのウィンドウが 1 つの Workspace に対応します。各 Workspace は固有の UUID に紐づく独立した `WKWebsiteDataStore` を持つため、同じ Web サービスを別々のアカウントで同時に開いても Cookie、`localStorage`、`IndexedDB` は混ざりません。
+各 Workspace は固有の UUID に紐づく独立した `WKWebsiteDataStore` を持つため、同じ Web サービスを別々のアカウントで同時に開いても Cookie、`localStorage`、`IndexedDB` は混ざりません。
 
-左サイドバー上部で Workspace を選ぶと、対応するウィンドウが開きます。すでに開いている場合はそのウィンドウが手前に移動します。
+左サイドバー上部で Workspace を選ぶと、今のウィンドウにその Workspace のタブが戻ります。隣の「+」から管理シートを開いて Workspace を選んだり作成したりしたときも、同じウィンドウで切り替わります。
+
+別のウィンドウを開くには、Mac では `Cmd+N` または「ファイル → 新規ウィンドウ」を使います。Mac 以外のショートカットは `Ctrl+N` です。新しいウィンドウには現在の Workspace の空のタブが開きます。元のウィンドウはそのまま使えます。
+
+同じ Workspace を開いたウィンドウでは、Cookie とタブ一覧を共有します。表示するタブはそれぞれ選べます。`WKWebView` の保持上限はウィンドウごとに 2 枚（`MAX_LIVE_WEBVIEWS_PER_WINDOW = 2`）です。別々のアカウントで使うには、片方のウィンドウで別の Workspace に切り替えます。
 
 右隣の `+` または `Cmd+Shift+N` で作成・管理シートを開けます。「優先 Bitwarden フォルダ」を指定すると、そのフォルダのログイン候補が一覧の先頭に並ぶ仕組みです。削除を確定すると、対応する `WKWebsiteDataStore` のデータも消去されます。
 
@@ -98,6 +102,7 @@ Bitwarden の解錠状態と接続先設定はすべての Workspace ウィン�
 
 | ショートカット | 動作 |
 | --- | --- |
+| `Cmd+N` | 現在の Workspace に新しいウィンドウを開く |
 | `Cmd+T` | 新規タブを開く |
 | `Cmd+W` | 現在のタブを閉じる（固定タブは保護） |
 | `Cmd+Shift+W` | 現在の Workspace ウィンドウを閉じる |

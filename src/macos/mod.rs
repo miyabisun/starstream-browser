@@ -55,7 +55,8 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_system_is_dark() -> bool;
     pub(crate) fn ss_macos_schedule_state_flush(delay_ms: u32);
     pub(crate) fn ss_macos_dispatch_vault_unlock_ready(job_id: u64);
-    pub(crate) fn ss_macos_check_terminate_if_no_windows();
+    fn ss_macos_window_switch_workspace(win_id: u64, workspace_uuid: *const c_char);
+    fn ss_macos_windows_cascaded(first: u64, second: u64) -> bool;
     pub(crate) fn ss_macos_open_window_count() -> u32;
     pub(crate) fn ss_macos_finish_launching_count() -> u32;
     pub(crate) fn ss_macos_has_active_state_flush_timer() -> bool;
@@ -108,6 +109,10 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_webview_stop(win_id: u64, tab_uuid: *const c_char);
 
     pub(crate) fn ss_macos_remove_datastore_async(workspace_uuid: *const c_char);
+    fn ss_macos_datastore_identifier_exists(workspace_uuid: *const c_char) -> bool;
+    fn ss_macos_datastore_identifier_absent(workspace_uuid: *const c_char) -> bool;
+    fn ss_macos_datastore_cookie_count(workspace_uuid: *const c_char) -> i64;
+    fn ss_macos_window_has_workspace(win_id: u64, workspace_uuid: *const c_char) -> bool;
     pub(crate) fn ss_macos_remove_datastore_sync(workspace_uuid: *const c_char) -> bool;
 
     pub(crate) fn ss_macos_webview_live_url_copy(
@@ -376,16 +381,22 @@ pub fn run_native_app(
 }
 
 pub(crate) fn execute_effects(effects: Vec<PlatformEffect>) {
-    for effect in effects {
-        execute_single_effect(effect);
-    }
-    // SAFETY: Main thread check scheduling `[NSApp terminate:nil]` only when `ss_macos_app_run` is active and 0 windows remain.
-    unsafe {
-        ss_macos_check_terminate_if_no_windows();
+    if let Err(error) = execute_checked_effects(effects) {
+        eprintln!("{error}");
     }
 }
 
-fn execute_single_effect(effect: PlatformEffect) {
+fn execute_checked_effects(effects: Vec<PlatformEffect>) -> Result<(), String> {
+    let mut result = Ok(());
+    for effect in effects {
+        if let Err(error) = execute_single_effect(effect) {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+fn execute_single_effect(effect: PlatformEffect) -> Result<(), String> {
     match effect {
         PlatformEffect::CreateWindow {
             window_id,
@@ -393,9 +404,15 @@ fn execute_single_effect(effect: PlatformEffect) {
             rect,
             initial_tab,
         } => execute_create_window(window_id, workspace_id, rect, initial_tab),
-        PlatformEffect::FocusWindow { window_id } => {
-            // SAFETY: Main thread AppKit window activation.
-            unsafe { ss_macos_window_focus(window_id.0) };
+        PlatformEffect::SwitchWindowWorkspace {
+            window_id,
+            workspace_id,
+        } => {
+            let uuid = to_cstring_lossy(&workspace_id.to_string());
+            // SAFETY: AppKit copies the UUID during this synchronous main-thread call.
+            unsafe {
+                ss_macos_window_switch_workspace(window_id.0, uuid.as_ptr());
+            }
         }
         PlatformEffect::CloseWindow { window_id } => {
             // SAFETY: Main thread AppKit window teardown.
@@ -406,7 +423,7 @@ fn execute_single_effect(effect: PlatformEffect) {
             unsafe { ss_macos_window_focus_address_bar(window_id.0) };
         }
         PlatformEffect::RemoveWebsiteDataStore { workspace_id } => {
-            execute_remove_datastore(workspace_id);
+            return execute_remove_datastore(workspace_id);
         }
         PlatformEffect::RequestLiveUrlForAutofill {
             window_id,
@@ -418,6 +435,7 @@ fn execute_single_effect(effect: PlatformEffect) {
         PlatformEffect::SyncWindowUi { window_id } => sync_window_ui_now(window_id),
         other => execute_webview_effect(other),
     }
+    Ok(())
 }
 
 fn execute_create_window(
@@ -457,16 +475,19 @@ fn execute_create_window(
     sync_window_ui_now(window_id);
 }
 
-fn execute_remove_datastore(workspace_id: Uuid) {
+fn execute_remove_datastore(workspace_id: Uuid) -> Result<(), String> {
     let ws_c = to_cstring_lossy(&workspace_id.to_string());
     let (_, sync_remove) = runtime_options();
     if sync_remove {
         // SAFETY: Main thread synchronous `WKWebsiteDataStore` removal during smoke test.
-        let _ = unsafe { ss_macos_remove_datastore_sync(ws_c.as_ptr()) };
+        if !unsafe { ss_macos_remove_datastore_sync(ws_c.as_ptr()) } {
+            return Err(format!("WebKit failed to remove datastore {workspace_id}"));
+        }
     } else {
         // SAFETY: Main thread asynchronous `WKWebsiteDataStore` removal.
         unsafe { ss_macos_remove_datastore_async(ws_c.as_ptr()) };
     }
+    Ok(())
 }
 
 fn execute_webview_effect(effect: PlatformEffect) {
@@ -660,6 +681,11 @@ pub extern "C" fn ss_rust_on_flush_dirty_state() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_window_focused(win_id: u64) {
+    with_controller_mut(|ctrl| ctrl.handle_window_focused(WindowId(win_id)));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_window_closed(win_id: u64) {
     let effects =
         with_controller_mut(|ctrl| ctrl.handle_window_closed(WindowId(win_id))).unwrap_or_default();
@@ -740,6 +766,22 @@ pub extern "C" fn ss_rust_on_tab_closed(win_id: u64, tab_uuid: *const c_char) {
     };
     let effects = with_controller_mut(|ctrl| ctrl.close_tab(WindowId(win_id), TabId(uuid)))
         .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_new_window(win_id: u64) {
+    let effects = with_controller_mut(|ctrl| {
+        if win_id == 0 {
+            ctrl.open_new_window(None)
+        } else {
+            ctrl.dispatch_shortcut(
+                WindowId(win_id),
+                crate::ui_state::ShortcutCommand::NewWindow,
+            )
+        }
+    })
+    .unwrap_or_default();
     execute_effects(effects);
 }
 
@@ -994,7 +1036,7 @@ pub unsafe extern "C" fn ss_rust_on_adopt_popup_tab(
         effects.first(),
         Some(PlatformEffect::DestroyWebViews { .. })
     ) {
-        execute_single_effect(effects.remove(0));
+        execute_webview_effect(effects.remove(0));
     }
     let mut buf = [0u8; 37];
     id.0.hyphenated().encode_lower(&mut buf);

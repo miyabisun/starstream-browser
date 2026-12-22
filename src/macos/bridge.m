@@ -17,6 +17,7 @@ extern void ss_rust_update_ready(void);
 extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
 extern void ss_rust_on_vault_unlock_job_ready(uint64_t job_id);
+extern void ss_rust_on_window_focused(uint64_t win_id);
 extern void ss_rust_on_window_closed(uint64_t win_id);
 extern void ss_rust_on_window_resized(uint64_t win_id, double x, double y, double w, double h);
 extern void ss_rust_on_system_appearance_changed(bool is_dark);
@@ -24,6 +25,7 @@ extern void ss_rust_on_toolbar_action(uint64_t win_id, uint32_t action_code);
 extern void ss_rust_on_address_submitted(uint64_t win_id, const char *raw_text);
 extern void ss_rust_on_tab_selected(uint64_t win_id, const char *tab_uuid);
 extern void ss_rust_on_tab_closed(uint64_t win_id, const char *tab_uuid);
+extern void ss_rust_on_new_window(uint64_t win_id);
 extern void ss_rust_on_shortcut_key(uint64_t win_id, const char *key_utf8, uint8_t modifiers);
 extern void ss_rust_on_menu_theme(uint32_t theme_code);
 extern void ss_rust_on_menu_lock_vault(void);
@@ -1413,7 +1415,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
             if (utf8) {
                 BOOL isBrowserShortcut =
                     (!shift && !alt && (
-                        [lower isEqualToString:@"t"] || [lower isEqualToString:@"w"] ||
+                        [lower isEqualToString:@"n"] || [lower isEqualToString:@"t"] || [lower isEqualToString:@"w"] ||
                         [lower isEqualToString:@"l"] || [lower isEqualToString:@"r"] ||
                         [lower isEqualToString:@"."] || [lower isEqualToString:@"["] ||
                         [lower isEqualToString:@"]"] ||
@@ -3080,6 +3082,11 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     }
 }
 
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    ss_rust_on_window_focused(self.windowId);
+}
+
 - (void)windowDidMove:(NSNotification *)notification {
     (void)notification;
     NSRect wf = self.window.frame;
@@ -3838,7 +3845,7 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 20.0), @"Workspace", 16.0, NSFontWeightSemibold, p.onSurface)];
     y += 22.0;
     [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0),
-                                 @"ウィンドウごとに Cookie・ストレージを完全分離します",
+                                 @"Workspace ごとに Cookie とストレージを分離します",
                                  12.0, NSFontWeightRegular, p.muted)];
     y += 22.0;
 
@@ -3871,7 +3878,6 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
         NSString *folder = [ws[@"preferred_folder"] isKindOfClass:[NSString class]] ? ws[@"preferred_folder"] : nil;
         NSInteger tabCount = [ws[@"tab_count"] integerValue];
         BOOL isCurrent = [ws[@"is_current_window"] boolValue];
-        BOOL isElsewhere = [ws[@"is_open_elsewhere"] boolValue];
 
         CGFloat rowY = (CGFloat)i * rowH;
         if (i > 0) {
@@ -3900,7 +3906,7 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
         if (!isCurrent) {
             SSButton *openBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rightX - 72.0, rowY + 9.0, 72.0, 28.0)];
             openBtn.tier = SSButtonTierSecondary;
-            openBtn.title = isElsewhere ? @"前面へ" : @"開く";
+            openBtn.title = @"切り替え";
             openBtn.palette = p;
             openBtn.onClick = ^{
                 SSBrowserWindowController *s = weakSelf;
@@ -4553,6 +4559,9 @@ static uint64_t ssCurrentTargetWindowId(void) {
     if ([keyWin isKindOfClass:[SSBrowserWindow class]]) {
         return [(SSBrowserWindow *)keyWin starstreamWindowId];
     }
+    if ([keyWin.delegate isKindOfClass:SSPopupWindowController.class]) {
+        return ((SSPopupWindowController *)keyWin.delegate).ownerWindow.windowId;
+    }
     NSNumber *firstKey = [[gWindows allKeys] firstObject];
     return firstKey ? firstKey.unsignedLongLongValue : 0;
 }
@@ -4639,7 +4648,16 @@ static void ssTeardownAllWindowsAndObservers(void) {
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    return gAppLoopRunning ? YES : NO;
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    (void)sender;
+    if (!visible && !gBackgroundSmokeMode) {
+        ss_rust_on_new_window(0);
+        return NO;
+    }
+    return YES;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -4647,6 +4665,11 @@ static void ssTeardownAllWindowsAndObservers(void) {
     gAppLoopRunning = NO;
     ssTeardownAllWindowsAndObservers();
     ss_rust_on_app_will_terminate();
+}
+
+- (void)menuNewWindow:(id)sender {
+    (void)sender;
+    ss_rust_on_new_window(ssCurrentTargetWindowId());
 }
 
 - (void)menuNewTab:(id)sender {
@@ -4765,6 +4788,9 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     // 2. File Menu
     NSMenuItem *fileRoot = [[NSMenuItem alloc] initWithTitle:@"ファイル" action:nil keyEquivalent:@""];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"ファイル"];
+    NSMenuItem *newWindowItem = [fileMenu addItemWithTitle:@"新規ウィンドウ" action:@selector(menuNewWindow:) keyEquivalent:@"n"];
+    newWindowItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    newWindowItem.target = target;
     NSMenuItem *newTab = [fileMenu addItemWithTitle:@"新規タブ" action:@selector(menuNewTab:) keyEquivalent:@"t"];
     newTab.target = target;
     NSMenuItem *wsSwitch = [fileMenu addItemWithTitle:@"Workspace を切り替え / 新規…" action:@selector(menuOpenWorkspace:) keyEquivalent:@"N"];
@@ -4956,15 +4982,24 @@ void ss_macos_dispatch_vault_unlock_ready(uint64_t job_id) {
     });
 }
 
-void ss_macos_check_terminate_if_no_windows(void) {
-    if (!gAppLoopRunning || gWindows.count > 0) {
-        return;
+bool ss_macos_windows_cascaded(uint64_t first, uint64_t second) {
+    NSWindow *a = gWindows[@(first)].window;
+    NSWindow *b = gWindows[@(second)].window;
+    return a && b && !NSEqualPoints(a.frame.origin, b.frame.origin);
+}
+
+void ss_macos_window_switch_workspace(uint64_t win_id, const char *workspace_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !workspace_uuid) return;
+        // Rust already discarded this window's old popup opener counts.
+        BOOL previous = ctrl.suppressCloseCallback;
+        ctrl.suppressCloseCallback = YES;
+        [ctrl destroyAllWebViews];
+        ctrl.suppressCloseCallback = previous;
+        ctrl.workspaceUuid = [NSString stringWithUTF8String:workspace_uuid];
+        ctrl.activeTabId = nil;
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gAppLoopRunning && gWindows.count == 0) {
-            [NSApp terminate:nil];
-        }
-    });
 }
 
 uint32_t ss_macos_open_window_count(void) {
@@ -5162,9 +5197,9 @@ void ss_macos_webview_spawn_or_restore(
     double scroll_y
 ) {
     @autoreleasepool {
-        (void)workspace_uuid;
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
         if (!ctrl || !tab_uuid) return;
+        if (workspace_uuid) ctrl.workspaceUuid = [NSString stringWithUTF8String:workspace_uuid];
         NSString *tid = [NSString stringWithUTF8String:tab_uuid];
         NSString *u = url ? [NSString stringWithUTF8String:url] : @"about:blank";
         [ctrl spawnOrRestoreWebViewForTabId:tid url:u scrollX:scroll_x scrollY:scroll_y];
@@ -5250,39 +5285,147 @@ void ss_macos_webview_stop(uint64_t win_id, const char *tab_uuid) {
     }
 }
 
+// WebKit's network process may still hold the store after the last view closes.
+static BOOL ssIsDataStoreInUseError(NSError *error) {
+    return [error.domain isEqualToString:@"WKWebSiteDataStore"] && error.code == 1;
+}
+
+static void ssRemoveDataStoreAsyncWithRetries(NSUUID *uuid, NSUInteger remainingAttempts) {
+    [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^(NSError *error) {
+        if (!error) return;
+        if (remainingAttempts > 1 && ssIsDataStoreInUseError(error)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                ssRemoveDataStoreAsyncWithRetries(uuid, remainingAttempts - 1);
+            });
+            return;
+        }
+        NSLog(@"Workspace data removal failed for %@: %@", uuid, error);
+    }];
+}
+
+static NSUUID *SSWorkspaceUUID(const char *workspace_uuid) {
+    NSString *value = workspace_uuid ? [NSString stringWithUTF8String:workspace_uuid] : nil;
+    return value ? [[NSUUID alloc] initWithUUIDString:value] : nil;
+}
+
+// Removing the identifier alone can leave cookies in the network process.
+static void SSClearDataStore(NSUUID *uuid, void (^completion)(void)) {
+    [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *identifiers) {
+        if (![identifiers containsObject:uuid]) {
+            completion();
+            return;
+        }
+        @autoreleasepool {
+            __block WKWebsiteDataStore *store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+            [store removeDataOfTypes:[WKWebsiteDataStore allWebsiteDataTypes]
+                       modifiedSince:[NSDate distantPast]
+                   completionHandler:^{
+                store = nil;
+                completion();
+            }];
+        }
+    }];
+}
+
 void ss_macos_remove_datastore_async(const char *workspace_uuid) {
     @autoreleasepool {
-        if (!workspace_uuid) return;
-        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:workspace_uuid]];
+        NSUUID *uuid = SSWorkspaceUUID(workspace_uuid);
         if (!uuid) return;
-        [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^(NSError *error) {
-            (void)error;
-        }];
+        SSClearDataStore(uuid, ^{
+            // Let WebKit unwind the clear callback before removing the identifier.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ssRemoveDataStoreAsyncWithRetries(uuid, 30);
+            });
+        });
     }
+}
+
+static NSDate *SSDataStoreDeadline(void) {
+    return [NSDate dateWithTimeIntervalSinceNow:5.0];
+}
+
+static bool SSWaitForDataStore(NSDate *deadline, BOOL (^finished)(void)) {
+    while (!finished() && [deadline timeIntervalSinceNow] > 0.0) {
+        NSDate *slice = [NSDate dateWithTimeIntervalSinceNow:0.01];
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[slice earlierDate:deadline]];
+    }
+    return finished();
 }
 
 bool ss_macos_remove_datastore_sync(const char *workspace_uuid) {
     @autoreleasepool {
-        if (!workspace_uuid) return false;
-        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:workspace_uuid]];
+        NSUUID *uuid = SSWorkspaceUUID(workspace_uuid);
         if (!uuid) return false;
-        __block BOOL finished = NO;
-        __block BOOL ok = NO;
-        [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^(NSError *error) {
-            // ENOENT / non-existent datastore is also clean.
-            ok = (error == nil) || (error.code == NSFileNoSuchFileError);
-            if (!ok) {
-                // WebKit returns WKErrorDataStoreNotFound or similar when no data was written yet.
-                ok = YES;
-            }
-            finished = YES;
-        }];
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
-        while (!finished && [deadline timeIntervalSinceNow] > 0.0) {
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        __block BOOL cleared = NO;
+        SSClearDataStore(uuid, ^{
+            cleared = YES;
+        });
+        if (!SSWaitForDataStore(SSDataStoreDeadline(), ^BOOL{ return cleared; })) {
+            NSLog(@"Workspace data clearing timed out for %@", uuid);
+            return false;
         }
-        return finished && ok;
+        NSDate *deadline = SSDataStoreDeadline();
+        while ([deadline timeIntervalSinceNow] > 0.0) {
+            __block BOOL finished = NO;
+            __block NSError *error = nil;
+            [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^(NSError *result) {
+                error = result;
+                finished = YES;
+            }];
+            if (!SSWaitForDataStore(deadline, ^BOOL{ return finished; })) break;
+            if (!error) return true;
+            if (!ssIsDataStoreInUseError(error)) {
+                NSLog(@"Workspace data removal failed for %@: %@", uuid, error);
+                return false;
+            }
+            NSDate *retry = [NSDate dateWithTimeIntervalSinceNow:0.05];
+            [[NSRunLoop mainRunLoop] runUntilDate:[retry earlierDate:deadline]];
+        }
+        NSLog(@"Workspace data removal timed out for %@", uuid);
+        return false;
+    }
+}
+
+// A timeout proves neither presence nor absence.
+static bool SSDataStoreMatches(const char *workspace_uuid, BOOL expected) {
+    @autoreleasepool {
+        NSUUID *uuid = SSWorkspaceUUID(workspace_uuid);
+        if (!uuid) return false;
+        __block NSArray<NSUUID *> *identifiers = nil;
+        [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *values) {
+            identifiers = values;
+        }];
+        return SSWaitForDataStore(SSDataStoreDeadline(), ^BOOL{ return identifiers != nil; })
+            && [identifiers containsObject:uuid] == expected;
+    }
+}
+
+bool ss_macos_datastore_identifier_exists(const char *workspace_uuid) {
+    return SSDataStoreMatches(workspace_uuid, YES);
+}
+
+bool ss_macos_datastore_identifier_absent(const char *workspace_uuid) {
+    return SSDataStoreMatches(workspace_uuid, NO);
+}
+
+int64_t ss_macos_datastore_cookie_count(const char *workspace_uuid) {
+    @autoreleasepool {
+        NSUUID *uuid = SSWorkspaceUUID(workspace_uuid);
+        if (!uuid) return -1;
+        __block int64_t count = -1;
+        WKWebsiteDataStore *store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+        [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            if (cookies) count = (int64_t)cookies.count;
+        }];
+        return SSWaitForDataStore(SSDataStoreDeadline(), ^BOOL{ return count >= 0; }) ? count : -1;
+    }
+}
+
+bool ss_macos_window_has_workspace(uint64_t win_id, const char *workspace_uuid) {
+    @autoreleasepool {
+        return workspace_uuid && [gWindows[@(win_id)].workspaceUuid
+            isEqualToString:[NSString stringWithUTF8String:workspace_uuid]];
     }
 }
 

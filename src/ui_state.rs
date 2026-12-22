@@ -170,6 +170,7 @@ impl KeyModifiers {
 /// High-level browser command resolved from keyboard shortcuts or menu items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutCommand {
+    NewWindow,
     NewTab,
     CloseTab,
     CloseWindow,
@@ -493,7 +494,20 @@ impl ChromeLayout {
 }
 
 pub fn resolve_shortcut(key: &str, mods: KeyModifiers) -> Option<ShortcutCommand> {
-    if !mods.contains(KeyModifiers::CMD) || mods.contains(KeyModifiers::CTRL) {
+    resolve_shortcut_for_platform(key, mods, true)
+}
+
+pub fn resolve_shortcut_for_platform(
+    key: &str,
+    mods: KeyModifiers,
+    is_macos: bool,
+) -> Option<ShortcutCommand> {
+    let (primary, other) = if is_macos {
+        (KeyModifiers::CMD, KeyModifiers::CTRL)
+    } else {
+        (KeyModifiers::CTRL, KeyModifiers::CMD)
+    };
+    if !mods.contains(primary) || mods.contains(other) {
         return None;
     }
     let lower = key.to_ascii_lowercase();
@@ -521,6 +535,7 @@ pub fn resolve_shortcut(key: &str, mods: KeyModifiers) -> Option<ShortcutCommand
     }
 
     match lower.as_str() {
+        "n" => Some(ShortcutCommand::NewWindow),
         "t" => Some(ShortcutCommand::NewTab),
         "w" => Some(ShortcutCommand::CloseTab),
         "l" => Some(ShortcutCommand::FocusAddressBar),
@@ -1044,6 +1059,7 @@ mod tests {
         let cmd_alt = KeyModifiers::CMD.union(KeyModifiers::ALT);
 
         let expected = [
+            ("n", cmd, ShortcutCommand::NewWindow),
             ("t", cmd, ShortcutCommand::NewTab),
             ("w", cmd, ShortcutCommand::CloseTab),
             ("W", cmd_shift, ShortcutCommand::CloseWindow),
@@ -1313,6 +1329,36 @@ mod tests {
                 ButtonTier::Secondary,
                 "update owns primary"
             );
+        }
+    }
+
+    #[test]
+    fn platform_primary_shortcuts() {
+        use KeyModifiers as M;
+        for (mac, primary, wrong) in [(true, M::CMD, M::CTRL), (false, M::CTRL, M::CMD)] {
+            for (key, mods, expected) in [
+                ("n", primary, ShortcutCommand::NewWindow),
+                (
+                    "N",
+                    primary.union(M::SHIFT),
+                    ShortcutCommand::OpenWorkspaceSheet,
+                ),
+                ("t", primary, ShortcutCommand::NewTab),
+                ("9", primary, ShortcutCommand::SelectLastTab),
+            ] {
+                assert_eq!(
+                    resolve_shortcut_for_platform(key, mods, mac),
+                    Some(expected)
+                );
+            }
+            for mods in [
+                wrong,
+                wrong.union(primary),
+                primary.union(M::ALT),
+                primary.union(M::ALT).union(M::SHIFT),
+            ] {
+                assert_eq!(resolve_shortcut_for_platform("n", mods, mac), None);
+            }
         }
     }
 }

@@ -1,7 +1,10 @@
 //! Virtual vertical tabs, pinned tabs, tab stacks, and deterministic LRU `WebView` budget (`MAX_LIVE_WEBVIEWS_PER_WINDOW = 2`).
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use uuid::Uuid;
 
 use crate::url_input::{BLANK_URL, UrlInputError, sanitize_navigable_url};
@@ -192,7 +195,189 @@ impl fmt::Display for TabError {
 
 impl std::error::Error for TabError {}
 
-/// Per-window virtual tab manager with an LRU budget that exempts active tabs and popup openers.
+/// Transient state of one native view, including its LRU timestamp.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveView {
+    pub url: String,
+    pub title: String,
+    pub is_loading: bool,
+    pub history: TabHistoryState,
+    popup_count: usize,
+    seq: u64,
+}
+
+impl LiveView {
+    fn restored(tab: &VirtualTab) -> Self {
+        Self {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn update_page(
+        &mut self,
+        tabs: &mut TabManager,
+        id: TabId,
+        url: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<(), TabError> {
+        if let Some(url) = url {
+            tabs.update_url(id, url)?;
+        }
+        let tab = tabs.tab_mut(id)?;
+        if url.is_some() && self.url != tab.url {
+            self.url.clone_from(&tab.url);
+            self.title.clear();
+        }
+        if let Some(title) = title {
+            title.clone_into(&mut self.title);
+        }
+        if self.url == tab.url {
+            tab.title.clone_from(&self.title);
+        }
+        Ok(())
+    }
+}
+
+/// Only the session owns live views. Project its state before running the
+/// existing tab transition rules, then capture the resulting residency.
+#[derive(Clone, Debug)]
+pub(crate) struct WindowLiveState {
+    pub active: TabId,
+    pub views: BTreeMap<TabId, LiveView>,
+}
+impl WindowLiveState {
+    pub fn new(active: &VirtualTab) -> Self {
+        Self {
+            active: active.id,
+            views: BTreeMap::from([(active.id, LiveView::restored(active))]),
+        }
+    }
+
+    pub fn contains(&self, id: TabId) -> bool {
+        self.views.contains_key(&id)
+    }
+
+    pub fn retain_popup_opener(&mut self, id: TabId) {
+        if let Some(view) = self.views.get_mut(&id) {
+            view.popup_count += 1;
+        }
+    }
+
+    pub fn transition(
+        &mut self,
+        tabs: &mut TabManager,
+        action: impl FnOnce(&mut TabManager) -> Result<TabTransition, TabError>,
+    ) -> Result<TabTransition, TabError> {
+        let previous = tabs.active_tab_id;
+        self.project(tabs);
+        let result = action(tabs);
+        if result.is_ok() {
+            self.capture(tabs);
+        } else {
+            tabs.active_tab_id = previous;
+        }
+        tabs.reset_residency();
+        result
+    }
+
+    pub fn release_popup_opener(&mut self, tabs: &mut TabManager, id: TabId) -> Vec<TabId> {
+        let previous = tabs.active_tab_id;
+        self.project(tabs);
+        let removed = tabs.release_popup_opener(id);
+        self.capture(tabs);
+        tabs.active_tab_id = previous;
+        tabs.reset_residency();
+        removed
+    }
+
+    fn project(&self, tabs: &mut TabManager) {
+        tabs.active_tab_id = self.active;
+        tabs.max_live_webviews = MAX_LIVE_WEBVIEWS_PER_WINDOW;
+        for tab in &mut tabs.tabs {
+            if let Some(view) = self.views.get(&tab.id) {
+                tab.residency = TabResidency::Live;
+                tab.is_loading = view.is_loading;
+                tab.history = view.history;
+                tab.active_popup_count = view.popup_count;
+                tab.last_active_seq = view.seq;
+            } else {
+                tab.suspend();
+                tab.active_popup_count = 0;
+            }
+        }
+    }
+
+    fn capture(&mut self, tabs: &TabManager) {
+        self.active = tabs.active_tab_id;
+        self.views = tabs
+            .tabs
+            .iter()
+            .filter(|t| t.residency == TabResidency::Live)
+            .map(|t| {
+                (
+                    t.id,
+                    LiveView {
+                        is_loading: t.is_loading,
+                        history: t.history,
+                        popup_count: t.active_popup_count,
+                        seq: t.last_active_seq,
+                        ..self
+                            .views
+                            .remove(&t.id)
+                            .unwrap_or_else(|| LiveView::restored(t))
+                    },
+                )
+            })
+            .collect();
+    }
+
+    pub fn reconcile(&mut self, tabs: &TabManager) -> TabTransition {
+        let mut destroy_webviews = Vec::new();
+        self.views.retain(|&id, _| {
+            let keep = tabs.tab(id).is_some();
+            if !keep {
+                destroy_webviews.push(id);
+            }
+            keep
+        });
+        let mut spawn_or_restore = None;
+        if !self.contains(self.active) {
+            let target = tabs.active_tab();
+            self.active = target.id;
+            if !self.contains(target.id) {
+                spawn_or_restore = Some(target.restore_plan());
+            }
+            self.views
+                .entry(target.id)
+                .or_insert_with(|| LiveView::restored(target))
+                .seq = tabs.seq_counter;
+        }
+        TabTransition {
+            active_tab_id: self.active,
+            destroy_webviews,
+            spawn_or_restore,
+        }
+    }
+}
+
+impl VirtualTab {
+    pub(crate) fn page_in<'a>(&'a self, live: Option<&'a WindowLiveState>) -> (&'a str, &'a str) {
+        live.and_then(|window| window.views.get(&self.id))
+            .map_or((&self.url, &self.title), |view| (&view.url, &view.title))
+    }
+
+    pub(crate) fn restore_plan(&self) -> RestorePlan {
+        RestorePlan {
+            tab_id: self.id,
+            url: self.url.clone(),
+            scroll: self.scroll,
+        }
+    }
+}
+
+/// Workspace metadata and transition rules. Serialized residency is a snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabManager {
     max_live_webviews: usize,
@@ -320,12 +505,21 @@ impl TabManager {
     }
 
     pub fn stack_display_title(&self, id: TabStackId) -> Option<String> {
+        self.stack_display_title_in(id, None)
+    }
+
+    pub(crate) fn stack_display_title_in(
+        &self,
+        id: TabStackId,
+        live: Option<&WindowLiveState>,
+    ) -> Option<String> {
         let stack = self.stack(id)?;
         if !stack.title.trim().is_empty() {
             return Some(stack.title.trim().to_owned());
         }
         if let Some(first_tab) = self.tabs.iter().find(|t| t.stack_id == Some(id)) {
-            let parsed_host = url::Url::parse(&first_tab.url)
+            let (url, title) = first_tab.page_in(live);
+            let parsed_host = url::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .filter(|h| !h.is_empty());
@@ -334,8 +528,8 @@ impl TabManager {
             {
                 return Some(host.to_owned());
             }
-            if !first_tab.title.trim().is_empty() {
-                return Some(first_tab.title.trim().to_owned());
+            if !title.trim().is_empty() {
+                return Some(title.trim().to_owned());
             }
             if let Some(host) = parsed_host {
                 return Some(host);
@@ -1004,27 +1198,21 @@ impl TabManager {
 
     /// Normalizes a deserialized snapshot on cold window launch so only the active tab spawns a `WebView`.
     pub fn prepare_cold_restore(&mut self) -> TabTransition {
-        let active_id = self.active_tab_id;
-        let mut restore_plan = None;
+        self.reset_residency();
+        TabTransition {
+            active_tab_id: self.active_tab_id,
+            spawn_or_restore: Some(self.active_tab().restore_plan()),
+            destroy_webviews: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset_residency(&mut self) {
         for tab in &mut self.tabs {
             tab.active_popup_count = 0;
-            if tab.id == active_id {
+            tab.suspend();
+            if tab.id == self.active_tab_id {
                 tab.residency = TabResidency::Live;
-                tab.is_loading = false;
-                tab.history = TabHistoryState::default();
-                restore_plan = Some(RestorePlan {
-                    tab_id: tab.id,
-                    url: tab.url.clone(),
-                    scroll: tab.scroll,
-                });
-            } else {
-                tab.suspend();
             }
-        }
-        TabTransition {
-            active_tab_id: active_id,
-            spawn_or_restore: restore_plan,
-            destroy_webviews: Vec::new(),
         }
     }
 
@@ -1718,5 +1906,24 @@ mod tests {
             mgr.stack(stack_news).is_none() && mgr.tab(t_news).is_none() && mgr.tab(t_b).is_none(),
             "close_stack_tabs closes all member tabs and removes stack"
         );
+    }
+
+    #[test]
+    fn switching_window_context_keeps_popup_protection_local() {
+        let mut tabs = TabManager::new();
+        let a = tabs.active_tab_id();
+        let mut x = WindowLiveState::new(tabs.active_tab());
+        let mut y = WindowLiveState::new(tabs.active_tab());
+        x.retain_popup_opener(a);
+        for (window, protected) in [(&mut x, true), (&mut y, false)] {
+            let open = |tabs: &mut TabManager| Ok(tabs.open_blank_tab());
+            let b = window.transition(&mut tabs, open).unwrap().active_tab_id;
+            assert_eq!(
+                window.transition(&mut tabs, open).unwrap().destroy_webviews,
+                vec![if protected { b } else { a }]
+            );
+        }
+        assert!(x.contains(a));
+        assert!(!y.contains(a));
     }
 }

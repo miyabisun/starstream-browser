@@ -524,7 +524,8 @@ fn build_mock_web_response(
     server_title: &str,
 ) -> (String, String) {
     if let Some(val) = raw_target.strip_prefix("/cookie-set?value=") {
-        let hdr = format!("Set-Cookie: starstream_ws={val}; Path=/; SameSite=Lax\r\n");
+        let hdr =
+            format!("Set-Cookie: starstream_ws={val}; Max-Age=3600; Path=/; SameSite=Lax\r\n");
         let body = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>Session Cookie</title></head>\
              <body style=\"margin:0;padding:28px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;\">\
@@ -878,15 +879,9 @@ fn eval_js(win_id: WindowId, tab_id: TabId, expr: &str) -> String {
 }
 
 fn active_tab_of(win_id: WindowId) -> Result<TabId, String> {
-    with_controller(|ctrl| {
-        let ws_id = ctrl.persisted().registry.workspace_for_window(win_id)?;
-        ctrl.persisted()
-            .registry
-            .workspace(ws_id)
-            .map(crate::workspace::Workspace::active_tab_id)
-    })
-    .flatten()
-    .ok_or_else(|| format!("missing active tab for {win_id}"))
+    with_controller(|ctrl| ctrl.active_tab_id(win_id))
+        .flatten()
+        .ok_or_else(|| format!("missing active tab for {win_id}"))
 }
 
 fn capture_png(win_id: WindowId, env: &mut SmokeEnv, filename: &str) -> Result<(), String> {
@@ -1681,18 +1676,9 @@ fn verify_sidebar_workspace_menus(
         ));
     }
 
-    let personal_c = CString::new(personal_ws_id.to_string()).map_err(|e| e.to_string())?;
-    // SAFETY: Main thread invocation of Workspace select NSMenuItem.
-    let switched = unsafe {
-        ss_macos_window_invoke_workspace_select_menu_item(win_work.0, personal_c.as_ptr())
-    };
-    let personal_open =
-        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
-            .flatten()
-            .is_some();
-    if !switched || !personal_open {
-        return Err("Workspace select NSMenu failed to focus/open target Workspace".into());
-    }
+    let work = workspace_of(win_work)?;
+    switch_from_menu(win_work, personal_ws_id, 2)?;
+    switch_from_menu(win_work, work, 2)?;
 
     // SAFETY: Bring Work window front and test `+` button menu items 0 (create) and 1 (manage).
     unsafe {
@@ -1729,53 +1715,147 @@ struct WorkspaceIsolationPhaseOutcome {
     isolation: IsolationMetrics,
 }
 
+fn workspace_of(window: WindowId) -> Result<Uuid, String> {
+    with_controller(|c| c.persisted().registry.workspace_for_window(window))
+        .flatten()
+        .ok_or_else(|| format!("unbound window {window}"))
+}
+
+fn check_binding(window: WindowId, workspace: Uuid, count: u32) -> Result<(), String> {
+    // SAFETY: Main-thread queries of the native window registries.
+    let counts = unsafe {
+        (
+            ss_macos_open_window_count(),
+            ss_macos_nsapp_browser_window_count(),
+        )
+    };
+    let uuid = CString::new(workspace.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: The UUID is valid throughout this main-thread native window lookup.
+    let native_matches = unsafe { super::ss_macos_window_has_workspace(window.0, uuid.as_ptr()) };
+    if counts != (count, count) || !native_matches || workspace_of(window)? != workspace {
+        return Err(format!(
+            "unexpected window binding for {window}, expected {workspace} with {count} windows, found {counts:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn switch_from_menu(window: WindowId, workspace: Uuid, count: u32) -> Result<(), String> {
+    let uuid = CString::new(workspace.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: The UUID is valid for the synchronous AppKit menu action.
+    if !unsafe { ss_macos_window_invoke_workspace_select_menu_item(window.0, uuid.as_ptr()) } {
+        return Err("Workspace selector failed".into());
+    }
+    check_binding(window, workspace, count)?;
+    wait_until_loaded(window, 4000);
+    Ok(())
+}
+
+fn navigate_for_cookie(window: WindowId, url: &str) -> Result<String, String> {
+    execute_effects(with_controller_mut(|c| c.submit_address_bar(window, url)).unwrap_or_default());
+    wait_until_loaded(window, 4000);
+    let tab = active_tab_of(window)?;
+    if eval_js(window, tab, "location.href") != url {
+        return Err(format!("cookie navigation failed: {url}"));
+    }
+    Ok(eval_js(window, tab, "document.cookie"))
+}
+
+fn open_second_window(work: WindowId) -> Result<WindowId, String> {
+    super::ss_rust_on_new_window(work.0);
+    with_controller(AppController::open_window_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|w| *w != work)
+        .ok_or_else(|| "missing second window".to_owned())
+}
+
+fn verify_new_window(
+    work: WindowId,
+    personal_id: Uuid,
+    personal_tab: TabId,
+    read_url: &str,
+) -> Result<WindowId, String> {
+    let work_id = workspace_of(work)?;
+    let original = active_tab_of(work)?;
+    let second = open_second_window(work)?;
+    check_binding(second, work_id, 2)?;
+    let fresh = active_tab_of(second)?;
+    // SAFETY: The two browser windows are registered on the main thread.
+    let cascaded = unsafe { super::ss_macos_windows_cascaded(work.0, second.0) };
+    if !cascaded
+        || original == fresh
+        || active_tab_of(work)? != original
+        || !with_controller(|c| c.build_window_view_model(second, 1280., 800.))
+            .flatten()
+            .is_some_and(|vm| vm.address_text.is_empty())
+    {
+        return Err("New Window failed to cascade or preserve the original tab".into());
+    }
+    let shared = navigate_for_cookie(second, read_url)?;
+    if !shared.contains("starstream_ws=work-alpha") || shared.contains("personal-beta") {
+        return Err("new Work window did not share Work cookies".into());
+    }
+    switch_from_menu(second, personal_id, 2)?;
+    check_binding(work, work_id, 2)?;
+    let personal_cookie = eval_js(second, personal_tab, "document.cookie");
+    if active_tab_of(second)? != personal_tab
+        || active_tab_of(work)? != original
+        || !personal_cookie.contains("starstream_ws=personal-beta")
+        || personal_cookie.contains("work-alpha")
+        || !eval_js(work, original, "document.cookie").contains("starstream_ws=work-alpha")
+    {
+        return Err("cross-window Workspace restoration or cookie isolation failed".into());
+    }
+    // Leave the original one-tab Work fixture for OAuth and LRU verification.
+    execute_effects(with_controller_mut(|c| c.close_tab(work, fresh)).unwrap_or_default());
+    Ok(second)
+}
+
 fn phase_verify_workspace_isolation(
     win_work: WindowId,
     env: &mut SmokeEnv,
 ) -> Result<WorkspaceIsolationPhaseOutcome, String> {
-    let fx = with_controller_mut(|c| {
-        c.create_and_open_workspace(win_work, "Personal", Some("Personal".into()))
-    })
-    .unwrap_or_default();
-    execute_effects(fx);
-    let win_personal = WindowId(2);
-    let personal_ws_id =
-        with_controller(|c| c.persisted().registry.workspace_for_window(win_personal))
-            .flatten()
-            .ok_or("missing Personal workspace UUID")?;
-    env.created_workspaces.push(personal_ws_id);
-
-    let shared_vault_ok = verify_cross_workspace_bitwarden_sharing(win_work, win_personal, env)?;
-
-    let set_a = format!("{}/cookie-set?value=work-alpha", env.origin_a);
-    let read_url = format!("{}/cookie-read", env.origin_a);
-    let set_b = format!("{}/cookie-set?value=personal-beta", env.origin_a);
-
-    execute_effects(
-        with_controller_mut(|c| c.submit_address_bar(win_work, &set_a)).unwrap_or_default(),
-    );
-    wait_until_loaded(win_work, 4_000);
+    let work_ws_id = workspace_of(win_work)?;
     let work_tab = active_tab_of(win_work)?;
-    let ws_a_cookie = eval_js(win_work, work_tab, "document.cookie");
-
+    let read_url = format!("{}/cookie-read", env.origin_a);
+    let ws_a_cookie = navigate_for_cookie(
+        win_work,
+        &format!("{}/cookie-set?value=work-alpha", env.origin_a),
+    )?;
+    navigate_for_cookie(win_work, &read_url)?;
     execute_effects(
-        with_controller_mut(|c| c.submit_address_bar(win_personal, &read_url)).unwrap_or_default(),
+        with_controller_mut(|c| {
+            c.create_and_open_workspace(win_work, "Personal", Some("Personal".into()))
+        })
+        .unwrap_or_default(),
     );
-    wait_until_loaded(win_personal, 4_000);
-    let personal_tab = active_tab_of(win_personal)?;
-    let ws_b_before = eval_js(win_personal, personal_tab, "document.cookie");
-
-    execute_effects(
-        with_controller_mut(|c| c.submit_address_bar(win_personal, &set_b)).unwrap_or_default(),
-    );
-    wait_until_loaded(win_personal, 4_000);
-    let ws_b_after = eval_js(win_personal, personal_tab, "document.cookie");
-
-    execute_effects(
-        with_controller_mut(|c| c.submit_address_bar(win_work, &read_url)).unwrap_or_default(),
-    );
-    wait_until_loaded(win_work, 4_000);
+    let personal_ws_id = workspace_of(win_work)?;
+    env.created_workspaces.push(personal_ws_id);
+    check_binding(win_work, personal_ws_id, 1)?;
+    let personal_tab = active_tab_of(win_work)?;
+    if personal_ws_id == work_ws_id || personal_tab == work_tab {
+        return Err("Personal did not replace Work in place".into());
+    }
+    let ws_b_before = navigate_for_cookie(win_work, &read_url)?;
+    let ws_b_after = navigate_for_cookie(
+        win_work,
+        &format!("{}/cookie-set?value=personal-beta", env.origin_a),
+    )?;
+    navigate_for_cookie(win_work, &read_url)?;
+    switch_from_menu(win_work, work_ws_id, 1)?;
     let ws_a_recheck = eval_js(win_work, work_tab, "document.cookie");
+    switch_from_menu(win_work, personal_ws_id, 1)?;
+    if active_tab_of(win_work)? != personal_tab
+        || !eval_js(win_work, personal_tab, "document.cookie")
+            .contains("starstream_ws=personal-beta")
+    {
+        return Err("Personal tab not restored in place".into());
+    }
+    switch_from_menu(win_work, work_ws_id, 1)?;
+    if active_tab_of(win_work)? != work_tab {
+        return Err("Work tab not restored in place".into());
+    }
 
     let cookie_isolated = ws_a_cookie.contains("starstream_ws=work-alpha")
         && ws_b_before.trim().is_empty()
@@ -1788,16 +1868,13 @@ fn phase_verify_workspace_isolation(
         ));
     }
 
-    let close_ok = verify_window_close_and_reopen(win_personal, personal_ws_id)?;
+    let win_personal = verify_new_window(win_work, personal_ws_id, personal_tab, &read_url)?;
+    let shared_vault_ok = verify_cross_workspace_bitwarden_sharing(win_work, win_personal, env)?;
+    let datastore_removed = verify_sandbox_datastore_deletion(win_work, win_personal, env)?;
+    let close_ok = verify_window_close_and_reopen(win_work, win_personal, personal_ws_id)?;
     let (ws_select_ok, ws_plus_ok) = verify_sidebar_workspace_menus(win_work, personal_ws_id)?;
-    let datastore_removed = verify_sandbox_datastore_deletion(win_work, env)?;
 
-    let work_ws_id = with_controller(|c| c.persisted().registry.workspace_for_window(win_work))
-        .flatten()
-        .ok_or("missing Work workspace UUID")?;
-    execute_effects(
-        with_controller_mut(|c| c.open_or_focus_workspace(work_ws_id)).unwrap_or_default(),
-    );
+    check_binding(win_work, work_ws_id, 2)?;
     // SAFETY: Prepare the Work window before Workspace sheet screenshots.
     unsafe {
         ss_macos_window_focus(win_work.0);
@@ -1830,7 +1907,16 @@ fn phase_verify_workspace_isolation(
     })
 }
 
+fn reopen_personal(work: WindowId, personal: Uuid) -> Result<WindowId, String> {
+    let second = open_second_window(work)?;
+    let blank = active_tab_of(second)?;
+    switch_from_menu(second, personal, 2)?;
+    execute_effects(with_controller_mut(|c| c.close_tab(work, blank)).unwrap_or_default());
+    Ok(second)
+}
+
 fn verify_window_close_and_reopen(
+    win_work: WindowId,
     initial_personal_win: WindowId,
     personal_ws_id: Uuid,
 ) -> Result<bool, String> {
@@ -1853,13 +1939,7 @@ fn verify_window_close_and_reopen(
     }
 
     // 2. Reopen Personal, then close via `ShortcutCommand::CloseWindow` (`Cmd+Shift+W`).
-    execute_effects(
-        with_controller_mut(|c| c.open_or_focus_workspace(personal_ws_id)).unwrap_or_default(),
-    );
-    let reopened_win =
-        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
-            .flatten()
-            .ok_or("Personal workspace failed to reopen after performClose")?;
+    let reopened_win = reopen_personal(win_work, personal_ws_id)?;
     execute_effects(
         with_controller_mut(|c| c.dispatch_shortcut(reopened_win, ShortcutCommand::CloseWindow))
             .unwrap_or_default(),
@@ -1878,50 +1958,89 @@ fn verify_window_close_and_reopen(
     }
 
     // 3. Reopen Personal again so multi-window state remains active for Workspace sheet verification.
-    execute_effects(
-        with_controller_mut(|c| c.open_or_focus_workspace(personal_ws_id)).unwrap_or_default(),
-    );
-    wait_until_loaded(
-        with_controller(|c| c.persisted().registry.window_for_workspace(personal_ws_id))
-            .flatten()
-            .ok_or("Personal workspace failed to reopen after CloseWindow shortcut")?,
-        4_000,
-    );
+    reopen_personal(win_work, personal_ws_id)?;
     Ok(true)
 }
 
 fn verify_sandbox_datastore_deletion(
     win_work: WindowId,
+    win_personal: WindowId,
     env: &mut SmokeEnv,
 ) -> Result<bool, String> {
+    let work = workspace_of(win_work)?;
+    let personal = workspace_of(win_personal)?;
     execute_effects(
         with_controller_mut(|c| c.create_and_open_workspace(win_work, "Sandbox", None))
             .unwrap_or_default(),
     );
-    let sandbox_id = with_controller(|c| {
-        c.persisted()
-            .registry
-            .workspaces()
-            .iter()
-            .find(|w| w.name() == "Sandbox")
-            .map(crate::workspace::Workspace::id)
-    })
-    .flatten()
-    .ok_or("missing Sandbox workspace")?;
-    env.created_workspaces.push(sandbox_id);
+    let sandbox = workspace_of(win_work)?;
+    if sandbox == work || sandbox == personal {
+        return Err("Sandbox creation failed".into());
+    }
+    env.created_workspaces.push(sandbox);
+    let uuid = CString::new(sandbox.to_string()).map_err(|e| e.to_string())?;
+    switch_from_menu(win_personal, sandbox, 2)?;
+    check_binding(win_work, sandbox, 2)?;
+    let written = navigate_for_cookie(
+        win_work,
+        &format!("{}/cookie-set?value=sandbox-secret", env.origin_a),
+    )?;
+    let observed = navigate_for_cookie(win_personal, &format!("{}/cookie-read", env.origin_a))?;
+    for cookie in [written, observed] {
+        if !cookie
+            .split(';')
+            .any(|part| part.trim() == "starstream_ws=sandbox-secret")
+        {
+            return Err("Sandbox cookie was not shared by both windows".into());
+        }
+    }
+    // SAFETY: Main-thread identifier enumeration with a valid UUID string.
+    if !unsafe { super::ss_macos_datastore_identifier_exists(uuid.as_ptr()) } {
+        return Err("Sandbox datastore missing before deletion".into());
+    }
+
     execute_effects(
-        with_controller_mut(|c| c.confirm_delete_workspace(win_work, sandbox_id))
-            .unwrap_or_default(),
+        with_controller_mut(|c| c.request_delete_workspace(win_work, sandbox))
+            .ok_or("missing controller")?,
     );
-    let sandbox_c = CString::new(sandbox_id.to_string()).map_err(|e| e.to_string())?;
-    // SAFETY: Verifies `removeDataStoreForIdentifier:` succeeds on main thread.
-    Ok(unsafe { ss_macos_remove_datastore_sync(sandbox_c.as_ptr()) })
+    super::execute_checked_effects(
+        with_controller_mut(|c| c.confirm_delete_workspace(win_work, sandbox))
+            .ok_or("missing controller")?,
+    )?;
+    check_binding(win_work, work, 2)?;
+    check_binding(win_personal, work, 2)?;
+    // SAFETY: Enumerate before opening a fresh store, which may recreate the identifier.
+    if !unsafe { super::ss_macos_datastore_identifier_absent(uuid.as_ptr()) } {
+        return Err("Could not confirm Sandbox datastore deletion".into());
+    }
+    // SAFETY: Main-thread cookie query and cleanup use the same live UUID string.
+    let (cookies, cleaned) = unsafe {
+        let count = super::ss_macos_datastore_cookie_count(uuid.as_ptr());
+        let removed = ss_macos_remove_datastore_sync(uuid.as_ptr());
+        (
+            count,
+            removed && super::ss_macos_datastore_identifier_absent(uuid.as_ptr()),
+        )
+    };
+    if !cleaned {
+        return Err("Failed to clean up reopened Sandbox datastore".into());
+    }
+    env.created_workspaces.retain(|id| *id != sandbox);
+    if cookies != 0 {
+        return Err(format!(
+            "Expected an empty Sandbox cookie store, got {cookies}"
+        ));
+    }
+    switch_from_menu(win_personal, personal, 2)?;
+    check_binding(win_work, work, 2)?;
+    Ok(true)
 }
 
 fn verify_min_window_crowded_workspace_sheet(
     win_work: WindowId,
     env: &mut SmokeEnv,
 ) -> Result<(), String> {
+    let work = workspace_of(win_work)?;
     let mut temp_ws_ids = Vec::new();
     for idx in 1..=6 {
         let name = format!("Project-{idx}");
@@ -1929,31 +2048,14 @@ fn verify_min_window_crowded_workspace_sheet(
             with_controller_mut(|c| c.create_and_open_workspace(win_work, &name, None))
                 .unwrap_or_default(),
         );
-        if let Some((ws_id, maybe_win)) = with_controller(|c| {
-            let ws = c
-                .persisted()
-                .registry
-                .workspaces()
-                .iter()
-                .find(|w| w.name() == name)?;
-            Some((
-                ws.id(),
-                c.persisted().registry.window_for_workspace(ws.id()),
-            ))
-        })
-        .flatten()
-        {
-            env.created_workspaces.push(ws_id);
-            temp_ws_ids.push(ws_id);
-            if let Some(w) = maybe_win {
-                execute_effects(
-                    with_controller_mut(|c| c.dispatch_shortcut(w, ShortcutCommand::CloseWindow))
-                        .unwrap_or_default(),
-                );
-            }
+        let ws_id = workspace_of(win_work)?;
+        if ws_id == work {
+            return Err("temporary Workspace missing".into());
         }
+        env.created_workspaces.push(ws_id);
+        temp_ws_ids.push(ws_id);
     }
-
+    switch_from_menu(win_work, work, 2)?;
     // SAFETY: Resize Work window to minimum 800x560 and display Workspace sheet with 8 items +
     // delete confirmation + validation error banner simultaneously.
     unsafe {
@@ -1972,8 +2074,7 @@ fn verify_min_window_crowded_workspace_sheet(
             })
             .unwrap_or_default(),
         );
-        // Trigger validation error while keeping pending_delete_workspace_id active? Wait:
-        // create_and_open_workspace("") sets overlay_error without clearing pending_delete_workspace_id!
+        // Keep the pending deletion visible alongside the validation error.
         execute_effects(
             with_controller_mut(|c| c.create_and_open_workspace(win_work, "", None))
                 .unwrap_or_default(),
@@ -2006,16 +2107,16 @@ fn record_lru_step(
     let (v_count, r_live) = with_controller(|c| {
         let ws_id = c.persisted().registry.workspace_for_window(win_id)?;
         let ws = c.persisted().registry.workspace(ws_id)?;
-        Some((ws.virtual_tabs().len(), ws.tabs().live_webview_count()))
+        Some((ws.virtual_tabs().len(), c.live_webview_count(win_id)?))
     })
     .flatten()
     .ok_or("missing Work workspace for LRU metric")?;
     // SAFETY: Reads live Objective-C `liveWebViews.count` on main thread.
     let n_live = unsafe { ss_macos_window_live_webview_count(win_id.0) };
     *max_obs = (*max_obs).max(n_live);
-    if r_live > 2 || n_live > 2 {
+    if r_live > 2 || n_live > 2 || usize::try_from(n_live) != Ok(r_live) {
         return Err(format!(
-            "live WebView budget exceeded at {label}: rust={r_live}, native={n_live}"
+            "unexpected live WebView count at {label}: rust={r_live}, native={n_live}"
         ));
     }
     steps.push(TabLruStepMetric {
