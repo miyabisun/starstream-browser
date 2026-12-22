@@ -73,6 +73,11 @@ extern void ss_rust_on_stack_toggle_collapsed(uint64_t win_id, const char *stack
 extern void ss_rust_on_stack_open_new_tab(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_stack_ungroup(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_stack_close_all_tabs(uint64_t win_id, const char *stack_uuid);
+extern void ss_rust_on_webview_navigation_failed(uint64_t win_id, const char *tab_uuid,
+    const char *domain, int64_t code, const char *failed_url, const char *description);
+extern void ss_rust_on_webview_navigation_committed(uint64_t win_id, const char *tab_uuid);
+extern bool ss_rust_on_popup_navigation_failed(const char *domain, int64_t code,
+    const char *failed_url, const char *description, char *out, size_t cap);
 extern void ss_rust_on_webview_state(
     uint64_t win_id,
     const char *tab_uuid,
@@ -1359,6 +1364,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, strong) SSSurfaceBandView *originBar;
 @property (nonatomic, strong) NSTextField *originLabel;
+@property (nonatomic, strong) SSToastBannerView *errorBanner;
 @property (nonatomic) BOOL isProvisionalNavigation;
 @property (nonatomic, strong) WKNavigation *provisionalNavigation;
 @property (nonatomic, copy) NSString *committedURL;
@@ -2287,6 +2293,14 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     return allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
 }
 
+static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
+    id text = error.userInfo[NSURLErrorFailingURLStringErrorKey];
+    if ([text isKindOfClass:NSString.class] && [text length]) return text;
+    id url = error.userInfo[NSURLErrorFailingURLErrorKey];
+    if ([url isKindOfClass:NSURL.class]) return [url absoluteString];
+    return webView.URL.absoluteString;
+}
+
 @implementation SSPopupWindowController
 - (void)presentView:(SSWebView *)view features:(WKWindowFeatures *)features {
     SSPopupSize size = ss_rust_popup_size(features.width ? features.width.doubleValue : NAN,
@@ -2322,6 +2336,14 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     view.navigationDelegate = self;
     view.UIDelegate = self;
     [win.contentView addSubview:view];
+    self.errorBanner = [[SSToastBannerView alloc] initWithFrame:
+        NSMakeRect(10, size.height - barHeight - 44, size.width - 20, 34)];
+    self.errorBanner.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    self.errorBanner.tone = @"danger";
+    self.errorBanner.hidden = YES;
+    __weak SSToastBannerView *banner = self.errorBanner;
+    self.errorBanner.onDismiss = ^{ banner.hidden = YES; };
+    [win.contentView addSubview:self.errorBanner];
     [self applyPalette:self.ownerWindow.palette];
     for (NSString *key in @[@"URL", @"title"]) {
         [view addObserver:self forKeyPath:key options:0 context:kSSWebViewKVOContext];
@@ -2338,6 +2360,8 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     self.originBar.bottomBorderColor = palette.borderSubtle;
     self.originBar.needsDisplay = YES;
     self.originLabel.textColor = palette.onSurface;
+    self.errorBanner.palette = palette;
+    self.errorBanner.needsDisplay = YES;
     self.webView.underPageBackgroundColor = palette.surface;
 }
 
@@ -2378,6 +2402,7 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     self.provisionalNavigation = nil;
     self.isProvisionalNavigation = NO;
     self.committedURL = webView.URL.absoluteString;
+    self.errorBanner.hidden = YES;
     [self updateOrigin];
 }
 
@@ -2387,22 +2412,29 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     if (!self.isProvisionalNavigation) [self updateOrigin];
 }
 
+- (void)showNavigationError:(NSError *)error webView:(WKWebView *)webView {
+    char message[1024];
+    if (!ss_rust_on_popup_navigation_failed(error.domain.UTF8String, (int64_t)error.code,
+            ssFailedNavigationURL(error, webView).UTF8String, error.localizedDescription.UTF8String,
+            message, sizeof(message))) return;
+    self.errorBanner.message = [NSString stringWithUTF8String:message];
+    self.errorBanner.toolTip = self.errorBanner.message;
+    self.errorBanner.hidden = NO;
+    self.errorBanner.needsDisplay = YES;
+}
+
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
-    (void)webView;
-    (void)error;
     if (navigation != self.provisionalNavigation) return;
     self.provisionalNavigation = nil;
     self.isProvisionalNavigation = NO;
-    [self updateOrigin];
+    [self showNavigationError:error webView:webView];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
-    (void)webView;
     (void)navigation;
-    (void)error;
-    if (!self.isProvisionalNavigation) [self updateOrigin];
+    if (!self.isProvisionalNavigation) [self showNavigationError:error webView:webView];
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
@@ -2584,6 +2616,8 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     self.isProvisionalNavigation = NO;
     NSString *live = webView.URL.absoluteString;
     self.committedURL = (live.length > 0) ? live : @"about:blank";
+    SSBrowserWindowController *owner = self.ownerWindow;
+    if (owner) ss_rust_on_webview_navigation_committed(owner.windowId, self.tabId.UTF8String);
     [self reportStateToRustWithWebView:webView];
 }
 
@@ -2641,20 +2675,26 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     }
 }
 
-- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    (void)navigation;
-    (void)error;
+- (void)reportNavigationError:(NSError *)error webView:(WKWebView *)webView {
     self.isProvisionalNavigation = NO;
     self.hasPendingRestoreScroll = NO;
     [self reportStateToRustWithWebView:webView];
+    SSBrowserWindowController *owner = self.ownerWindow;
+    if (owner) {
+        ss_rust_on_webview_navigation_failed(owner.windowId, self.tabId.UTF8String,
+            error.domain.UTF8String, (int64_t)error.code, ssFailedNavigationURL(error, webView).UTF8String,
+            error.localizedDescription.UTF8String);
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)navigation;
+    [self reportNavigationError:error webView:webView];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)navigation;
-    (void)error;
-    self.isProvisionalNavigation = NO;
-    self.hasPendingRestoreScroll = NO;
-    [self reportStateToRustWithWebView:webView];
+    [self reportNavigationError:error webView:webView];
 }
 
 - (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender {

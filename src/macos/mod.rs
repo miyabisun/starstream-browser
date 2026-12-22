@@ -1189,6 +1189,75 @@ pub extern "C" fn ss_rust_on_stack_close_all_tabs(win_id: u64, stack_uuid: *cons
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_webview_navigation_failed(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    domain: *const c_char,
+    code: i64,
+    failed_url: *const c_char,
+    description: *const c_char,
+) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.on_webview_navigation_failed(
+            WindowId(win_id),
+            TabId(tid),
+            cstr_to_str(domain).unwrap_or_default(),
+            code,
+            cstr_to_str(failed_url),
+            cstr_to_str(description).unwrap_or_default(),
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_webview_navigation_committed(win_id: u64, tab_uuid: *const c_char) {
+    let Some(tid) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.on_webview_navigation_committed(WindowId(win_id), TabId(tid))
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+/// # Safety
+/// The caller supplies a writable buffer of at least `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_on_popup_navigation_failed(
+    domain: *const c_char,
+    code: i64,
+    failed_url: *const c_char,
+    description: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> bool {
+    let Some(message) = crate::url_input::format_navigation_error_message(
+        cstr_to_str(domain).unwrap_or_default(),
+        code,
+        cstr_to_str(failed_url),
+        cstr_to_str(description).unwrap_or_default(),
+    ) else {
+        return false;
+    };
+    let message = to_cstring_lossy(&message);
+    let bytes = message.as_bytes_with_nul();
+    if out.is_null() || bytes.len() > cap {
+        return false;
+    }
+    // SAFETY: The caller owns the output buffer and the copy includes the terminator.
+    unsafe {
+        std::ptr::copy_nonoverlapping(message.as_ptr(), out, bytes.len());
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_webview_state(
     win_id: u64,
     tab_uuid: *const c_char,

@@ -789,6 +789,15 @@ pub fn macos_info_plist_xml(version: &str) -> String {
     <string>{clean_ver}</string>
     <key>CFBundleVersion</key>
     <string>{clean_ver}</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ローカルネットワーク上でユーザーが開いた Web サービスや管理画面に接続するために使用します。</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -1105,6 +1114,40 @@ mod tests {
         );
     }
 
+    fn assert_network_plist(plist: &str) {
+        fn value<'a>(dict: roxmltree::Node<'a, 'a>, key: &str) -> roxmltree::Node<'a, 'a> {
+            assert!(dict.has_tag_name("dict"), "expected dictionary for {key}");
+            dict.children()
+                .find(|n| n.has_tag_name("key") && n.text() == Some(key))
+                .and_then(|n| n.next_sibling_element())
+                .unwrap_or_else(|| panic!("missing {key}"))
+        }
+        let doc = roxmltree::Document::parse_with_options(
+            plist,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = doc.root_element().first_element_child().unwrap();
+        let ats = value(root, "NSAppTransportSecurity");
+        for key in [
+            "NSAllowsArbitraryLoadsInWebContent",
+            "NSAllowsLocalNetworking",
+        ] {
+            assert!(
+                value(ats, key).has_tag_name("true"),
+                "{key} must be enabled"
+            );
+        }
+        let usage = value(root, "NSLocalNetworkUsageDescription");
+        assert!(
+            usage.has_tag_name("string") && usage.text().unwrap().contains("ローカルネットワーク"),
+            "explain LAN access"
+        );
+    }
+
     #[test]
     fn parses_cli_flags_state_paths_and_generates_macos_14_info_plist() {
         let mac_path = default_state_path_from_env("macos", Some(Path::new("/Users/alice")), None);
@@ -1175,6 +1218,7 @@ mod tests {
         );
 
         let plist = macos_info_plist_xml("0.1.0");
+        assert_network_plist(&plist);
         assert!(
             plist.contains("<key>CFBundleExecutable</key>")
                 && plist.contains("<string>starstream-browser</string>")

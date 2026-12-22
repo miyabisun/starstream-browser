@@ -178,6 +178,12 @@ impl Drop for ActiveUnlockJob {
     }
 }
 
+#[derive(Debug)]
+enum SessionNotice {
+    General(StatusNotice),
+    NavigationError(TabId, String),
+}
+
 #[derive(Default)]
 struct WindowSession {
     live: Option<WindowLiveState>,
@@ -194,10 +200,28 @@ struct WindowSession {
     pending_two_factor_mode: Option<VaultConnectionMode>,
     pending_two_factor_server_url: Option<String>,
     pending_two_factor_provider: Option<String>,
-    status_notice: Option<StatusNotice>,
+    status_notice: Option<SessionNotice>,
+}
+
+impl SessionNotice {
+    fn to_notice(&self) -> StatusNotice {
+        match self {
+            Self::General(n) => n.clone(),
+            Self::NavigationError(_, message) => StatusNotice {
+                tone: StatusTone::Danger,
+                message: message.clone(),
+            },
+        }
+    }
 }
 
 impl WindowSession {
+    fn clear_general_notice(&mut self) {
+        if matches!(self.status_notice, Some(SessionNotice::General(_))) {
+            self.status_notice = None;
+        }
+    }
+
     fn clear_pending_two_factor(&mut self) {
         if let Some(mut pw) = self.pending_two_factor_password.take() {
             pw.zeroize();
@@ -515,10 +539,10 @@ impl AppController {
         let mut sessions = BTreeMap::new();
         if let Some(err) = recovered.recovery_error {
             let mut initial_session = WindowSession::default();
-            initial_session.status_notice = Some(StatusNotice {
+            initial_session.status_notice = Some(SessionNotice::General(StatusNotice {
                 tone: StatusTone::Danger,
                 message: format!("保存状態の復元に失敗したため初期化しました ({err})"),
-            });
+            }));
             sessions.insert(WindowId(1), initial_session);
         }
         Self {
@@ -888,6 +912,10 @@ impl AppController {
         let mut effects = Vec::new();
         self.last_workspace = Some(workspace_id);
         if let Some(session) = self.sessions.get_mut(&window_id) {
+            if matches!(session.status_notice, Some(SessionNotice::NavigationError(id, _)) if id != transition.active_tab_id)
+            {
+                session.status_notice = None;
+            }
             session.settings_open = false;
         }
         Self::emit_transition(&mut effects, window_id, workspace_id, transition, true);
@@ -944,7 +972,7 @@ impl AppController {
 
     fn clear_tab_notices(&mut self, window_id: WindowId) {
         if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
+            session.clear_general_notice();
             if session.overlay == ActiveOverlay::VaultCandidatePopover {
                 session.overlay = ActiveOverlay::None;
             }
@@ -1148,7 +1176,7 @@ impl AppController {
             return Vec::new();
         }
         if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
+            session.clear_general_notice();
         }
         self.persist();
         self.sync_workspace(ws_id)
@@ -1167,7 +1195,7 @@ impl AppController {
             return Vec::new();
         }
         if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
+            session.clear_general_notice();
         }
         self.persist();
         self.sync_workspace(ws_id)
@@ -1186,7 +1214,7 @@ impl AppController {
             return Vec::new();
         }
         if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
+            session.clear_general_notice();
         }
         self.persist();
         self.sync_workspace(ws_id)
@@ -1405,7 +1433,7 @@ impl AppController {
             return vec![PlatformEffect::SyncWindowUi { window_id }];
         }
         if let Some(session) = self.sessions.get_mut(&window_id) {
-            session.status_notice = None;
+            session.clear_general_notice();
             session.settings_open = false;
             if session.overlay == ActiveOverlay::VaultCandidatePopover {
                 session.overlay = ActiveOverlay::None;
@@ -1472,6 +1500,45 @@ impl AppController {
             tab.history.can_go_forward,
             tab.is_loading,
         ))
+    }
+
+    pub fn on_webview_navigation_failed(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        domain: &str,
+        code: i64,
+        failed_url: Option<&str>,
+        description: &str,
+    ) -> Vec<PlatformEffect> {
+        if self.active_tab_id(window_id) != Some(tab_id) {
+            return Vec::new();
+        }
+        let Some(message) = crate::url_input::format_navigation_error_message(
+            domain,
+            code,
+            failed_url,
+            description,
+        ) else {
+            return Vec::new();
+        };
+        self.sessions.entry(window_id).or_default().status_notice =
+            Some(SessionNotice::NavigationError(tab_id, message));
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn on_webview_navigation_committed(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id)
+            && matches!(session.status_notice, Some(SessionNotice::NavigationError(id, _)) if id == tab_id)
+        {
+            session.status_notice = None;
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        Vec::new()
     }
 
     pub fn on_webview_state_changed(
@@ -2037,10 +2104,10 @@ impl AppController {
             session.overlay_error = None;
             session.vault_connection_mode = Some(mode);
             session.vault_needs_two_factor = false;
-            session.status_notice = Some(StatusNotice {
+            session.status_notice = Some(SessionNotice::General(StatusNotice {
                 tone: StatusTone::Success,
                 message: format!("Bitwarden を解錠しました ({count} 件のログイン項目)"),
-            });
+            }));
         }
     }
 
@@ -2267,7 +2334,7 @@ impl AppController {
 
     pub fn set_window_notice(&mut self, window_id: WindowId, tone: StatusTone, message: String) {
         let session = self.sessions.entry(window_id).or_default();
-        session.status_notice = Some(StatusNotice { tone, message });
+        session.status_notice = Some(SessionNotice::General(StatusNotice { tone, message }));
     }
 
     pub fn clear_window_notice(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
@@ -2478,7 +2545,7 @@ impl AppController {
                 .map(|id| id.to_string()),
             pending_delete_workspace_name,
             overlay_error: session.overlay_error.clone(),
-            status_notice: session.status_notice.clone(),
+            status_notice: session.status_notice.as_ref().map(SessionNotice::to_notice),
             sidebar_rows,
             stacks,
             tabs,
@@ -2878,6 +2945,105 @@ mod tests {
             workspace_id: ws_default
         }));
         assert_eq!(ctrl.open_window_ids(), [w]);
+    }
+
+    #[test]
+    fn navigation_errors_follow_active_tab_and_clear_only_on_its_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let w = WindowId(1);
+        let background = ctrl.active_tab_id(w).unwrap();
+        ctrl.open_new_tab(w, None);
+        let tab = ctrl.active_tab_id(w).unwrap();
+        let notice = |c: &AppController| {
+            c.build_window_view_model(w, 1280., 800.)
+                .unwrap()
+                .status_notice
+        };
+        assert_eq!(
+            ctrl.on_webview_navigation_failed(w, background, "NSURLErrorDomain", -1004, None, ""),
+            Vec::new()
+        );
+        assert_eq!(
+            ctrl.on_webview_navigation_failed(w, tab, "NSURLErrorDomain", -999, None, ""),
+            Vec::new()
+        );
+        assert_eq!(notice(&ctrl), None);
+        let sync = vec![PlatformEffect::SyncWindowUi { window_id: w }];
+        assert_eq!(
+            ctrl.on_webview_navigation_failed(
+                w,
+                tab,
+                "NSURLErrorDomain",
+                -1004,
+                Some("http://studio:5028/?secret"),
+                ""
+            ),
+            sync
+        );
+        assert_eq!(
+            ctrl.on_webview_navigation_committed(w, background),
+            Vec::new()
+        );
+        assert_eq!(
+            notice(&ctrl),
+            Some(StatusNotice {
+                tone: StatusTone::Danger,
+                message: "http://studio:5028：サーバーへ接続できません".into()
+            })
+        );
+        ctrl.submit_address_bar(w, "http://studio:5028/retry");
+        assert_eq!(notice(&ctrl).unwrap().tone, StatusTone::Danger);
+        assert_eq!(ctrl.on_webview_navigation_committed(w, tab), sync);
+        assert_eq!(notice(&ctrl), None);
+        ctrl.on_webview_navigation_failed(w, tab, "NSURLErrorDomain", -1004, None, "");
+        ctrl.set_window_notice(w, StatusTone::Danger, "other".into());
+        assert_eq!(ctrl.on_webview_navigation_committed(w, tab), Vec::new());
+        assert_eq!(notice(&ctrl).unwrap().message, "other");
+    }
+
+    #[test]
+    fn navigation_error_survives_tab_actions_until_switch_or_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let w = WindowId(1);
+        let other = ctrl.active_tab_id(w).unwrap();
+        ctrl.open_new_tab(w, None);
+        let background = ctrl.active_tab_id(w).unwrap();
+        ctrl.open_new_tab(w, None);
+        let tab = ctrl.active_tab_id(w).unwrap();
+        let notice = |c: &AppController| {
+            c.build_window_view_model(w, 1280., 800.)
+                .unwrap()
+                .status_notice
+        };
+
+        ctrl.on_webview_navigation_failed(w, tab, "NSURLErrorDomain", -1004, None, "");
+        let error = notice(&ctrl).unwrap();
+        ctrl.select_tab(w, tab);
+        assert_eq!(notice(&ctrl).as_ref(), Some(&error));
+        ctrl.pin_tab(w, tab);
+        assert_eq!(notice(&ctrl).as_ref(), Some(&error));
+        ctrl.unpin_tab(w, tab);
+        assert_eq!(notice(&ctrl).as_ref(), Some(&error));
+        ctrl.toggle_pin_tab(w, tab);
+        assert_eq!(notice(&ctrl).as_ref(), Some(&error));
+        ctrl.toggle_pin_tab(w, tab);
+        assert_eq!(notice(&ctrl).as_ref(), Some(&error));
+        ctrl.close_tab(w, background);
+        assert_eq!(notice(&ctrl), Some(error));
+        ctrl.on_webview_navigation_committed(w, tab);
+        assert_eq!(notice(&ctrl), None);
+
+        ctrl.on_webview_navigation_failed(w, tab, "NSURLErrorDomain", -1004, None, "");
+        ctrl.select_tab(w, other);
+        assert_eq!(notice(&ctrl), None);
+        ctrl.select_tab(w, tab);
+        assert_eq!(notice(&ctrl), None);
     }
 
     #[test]
@@ -4025,6 +4191,7 @@ mod tests {
             cmd_w_fx,
             vec![PlatformEffect::SyncWindowUi { window_id: win }]
         );
+        assert_eq!(ctrl.on_webview_navigation_committed(win, t_pin), Vec::new());
         let vm_after_cmd_w = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
         assert_eq!(
             vm_after_cmd_w.tabs.len(),

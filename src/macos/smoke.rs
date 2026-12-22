@@ -22,7 +22,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    controller::{AppController, VaultConnectionMode},
+    controller::{AppController, PlatformEffect, StatusTone, VaultConnectionMode},
     macos::{
         execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
         ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
@@ -1347,6 +1347,84 @@ fn verify_oauth(win: WindowId, env: &mut SmokeEnv) -> Result<OAuthMetrics, Strin
     })
 }
 
+fn verify_navigation_errors(window_id: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let tab_id = active_tab_of(window_id)?;
+    let tab = CString::new(tab_id.to_string()).map_err(|e| e.to_string())?;
+    let live_url = || {
+        // SAFETY: The active tab and its identifier remain live on the AppKit thread.
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(window_id.0, tab.as_ptr()) })
+    };
+    let view = || {
+        with_controller(|c| c.build_window_view_model(window_id, 1280., 800.))
+            .flatten()
+            .ok_or("missing navigation test window")
+    };
+    // Bypass address submission so only a commit can clear the failure.
+    let navigate = |url: String| {
+        execute_effects(vec![PlatformEffect::WebViewNavigate {
+            window_id,
+            tab_id,
+            url,
+        }]);
+    };
+    let previous = live_url().ok_or("missing committed page before navigation failure")?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let refused = format!(
+        "http://{}",
+        listener.local_addr().map_err(|e| e.to_string())?
+    );
+    drop(listener);
+    navigate(format!("{refused}/private?token=secret"));
+    let start = Instant::now();
+    loop {
+        pump_ms(20);
+        let vm = view()?;
+        if let Some(notice) = vm.status_notice
+            && notice.tone == StatusTone::Danger
+            && notice.message.contains(&refused)
+        {
+            if notice.message.contains("secret")
+                || vm.address_text != previous
+                || live_url().as_ref() != Some(&previous)
+            {
+                return Err(
+                    "provisional failure exposed request data or changed the committed URL".into(),
+                );
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("missing connection refusal notice".into());
+        }
+    }
+    capture_png(window_id, env, "navigation-error.png")?;
+    let recovery = format!("{}/login", env.origin_a);
+    navigate(recovery.clone());
+    wait_until_loaded(window_id, 4000);
+    if live_url().as_ref() != Some(&recovery) || view()?.status_notice.is_some() {
+        return Err("successful commit did not recover from navigation failure".into());
+    }
+
+    let path = "/stall-provisional-stop";
+    navigate(format!("{}{path}", env.origin_a));
+    let start = Instant::now();
+    while !env.has_origin_a_hit(path) {
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err("missing stalled navigation request".into());
+        }
+        pump_ms(10);
+    }
+    if live_url().is_some() {
+        return Err("navigation committed before stopLoading".into());
+    }
+    execute_effects(vec![PlatformEffect::WebViewStop { window_id, tab_id }]);
+    wait_until_loaded(window_id, 4000);
+    if live_url().as_ref() != Some(&recovery) || view()?.status_notice.is_some() {
+        return Err("stopLoading changed the committed URL or raised a notice".into());
+    }
+    Ok(())
+}
+
 fn execute_smoke_phases(
     env: &mut SmokeEnv,
     reinit_safety: ReinitSafetyMetrics,
@@ -1367,6 +1445,8 @@ fn execute_smoke_phases(
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
+
+    verify_navigation_errors(win_work, env)?;
 
     // SAFETY: Read final live WebView count on Work window before closing in-process windows.
     let final_live = unsafe { ss_macos_window_live_webview_count(win_work.0) };
@@ -3152,6 +3232,19 @@ fn prepare_packaged_bundle_and_bare_binary(
     fs::write(&plist_path, plist_bytes).map_err(|e| format!("write Info.plist failed: {e}"))?;
     let plist_str = plist_path.to_str().ok_or("non-UTF-8 plist_path")?;
     let _ = run_checked_cmd("/usr/bin/plutil", &["-lint", plist_str])?;
+    for key in [
+        "NSAppTransportSecurity.NSAllowsArbitraryLoadsInWebContent",
+        "NSAppTransportSecurity.NSAllowsLocalNetworking",
+        "NSLocalNetworkUsageDescription",
+    ] {
+        let value = run_checked_cmd("/usr/bin/plutil", &["-extract", key, "raw", plist_str])?;
+        let value = String::from_utf8_lossy(&value);
+        if value.trim().is_empty()
+            || (key.starts_with("NSAppTransportSecurity.") && value.trim() != "true")
+        {
+            return Err(format!("invalid Info.plist value for {key}"));
+        }
+    }
 
     let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle path")?;
     let _ = run_checked_cmd(

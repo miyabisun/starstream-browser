@@ -8,6 +8,8 @@ starstream-browser（Starstream）は、Workspace ごとに Cookie とサイト�
 
 macOS 14（Sonoma）以降の Mac（Apple シリコンまたは Intel）で動作します。自動ログイン機能は公式 Bitwarden クラウド（US / EU）および HTTPS で到達できる独自サーバー（セルフホスト Vaultwarden など。ローカル開発用の loopback 接続のみ HTTP 可）に対応し、V1 アカウント暗号と V2（COSE）アカウント暗号の双方を復号できます。
 
+ブラウザでは LAN や Tailscale 上の Web サービスを HTTP で開けます。macOS がローカルネットワークへのアクセスを求めたら、接続先を確認して許可してください。
+
 ## インストール
 
 [GitHub Releases](https://github.com/miyabisun/starstream-browser/releases) から `Starstream-universal-apple-darwin.app.zip` と同名の `.sha256` ファイルをダウンロードします。保存先のディレクトリでチェックサムを照合してから展開し、`/Applications` へ配置します。

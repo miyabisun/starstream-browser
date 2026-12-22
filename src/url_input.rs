@@ -44,6 +44,32 @@ const NON_WEB_SCHEMES: &[&str] = &[
     "iosapp",
 ];
 
+/// Descriptions can contain full request URLs. Use only the code for unknown errors.
+pub fn format_navigation_error_message(
+    domain: &str,
+    code: i64,
+    failed_url: Option<&str>,
+    _description: &str,
+) -> Option<String> {
+    let cause = match (domain, code) {
+        ("NSURLErrorDomain", -999) | ("WebKitErrorDomain", 102) => return None,
+        ("NSURLErrorDomain", -1022) => "ATS により平文 HTTP 接続が拒否されました",
+        ("NSURLErrorDomain", -1003) => "ホストが見つかりません",
+        ("NSURLErrorDomain", -1004) => "サーバーへ接続できません",
+        ("NSURLErrorDomain", -1001) => "接続がタイムアウトしました",
+        ("NSURLErrorDomain", -1005) => "ネットワーク接続が切れました",
+        ("NSURLErrorDomain", -1009) => "オフラインです",
+        ("NSURLErrorDomain", -1206..=-1200) => "安全な接続（TLS/証明書）を確立できません",
+        _ => &format!("ページの読み込みに失敗しました ({code})"),
+    };
+    let origin = failed_url
+        .and_then(|s| Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .filter(|u| u.host_str().is_some_and(|host| host.len() <= 254))
+        .map(|u| u.origin().ascii_serialization());
+    Some(origin.map_or_else(|| cause.to_owned(), |o| format!("{o}：{cause}")))
+}
+
 /// HTTP scheme for navigable web origins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HttpScheme {
@@ -622,6 +648,69 @@ fn complete_bare_host_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_errors_expose_only_web_origins_and_domain_specific_causes() {
+        let url = Some("http://user:password@studio:5028/private?token=secret#fragment");
+        let message = |domain, code| {
+            format_navigation_error_message(
+                domain,
+                code,
+                url,
+                "http://user:password@studio/?token=secret",
+            )
+        };
+        assert_eq!(message("NSURLErrorDomain", -999), None);
+        assert_eq!(message("WebKitErrorDomain", 102), None);
+        for (code, cause) in [
+            (-1022, "ATS により平文 HTTP 接続が拒否されました"),
+            (-1003, "ホストが見つかりません"),
+            (-1004, "サーバーへ接続できません"),
+            (-1001, "接続がタイムアウトしました"),
+            (-1005, "ネットワーク接続が切れました"),
+            (-1009, "オフラインです"),
+        ] {
+            assert_eq!(
+                message("NSURLErrorDomain", code).unwrap(),
+                format!("http://studio:5028：{cause}")
+            );
+        }
+        for code in -1206..=-1200 {
+            assert_eq!(
+                message("NSURLErrorDomain", code).unwrap(),
+                "http://studio:5028：安全な接続（TLS/証明書）を確立できません"
+            );
+        }
+        for code in [-999, 102, -1003, -1200] {
+            assert_eq!(
+                message("Other", code).unwrap(),
+                format!("http://studio:5028：ページの読み込みに失敗しました ({code})")
+            );
+        }
+        let oversized = format!("https://{}.example.com/", "x".repeat(1024));
+        for url in [
+            Some(oversized.as_str()),
+            None,
+            Some("bad?secret"),
+            Some("file:///private"),
+            Some("data:text/plain,secret"),
+        ] {
+            assert_eq!(
+                format_navigation_error_message("NSURLErrorDomain", -1207, url, "").unwrap(),
+                "ページの読み込みに失敗しました (-1207)"
+            );
+        }
+        assert_eq!(
+            format_navigation_error_message(
+                "NSURLErrorDomain",
+                -1003,
+                Some("https://[::1]:443/?secret"),
+                ""
+            )
+            .unwrap(),
+            "https://[::1]：ホストが見つかりません"
+        );
+    }
 
     #[test]
     fn navigation_policy_distinguishes_windows_and_frames() {
