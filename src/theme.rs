@@ -461,4 +461,17 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn update_indicator_contrast() {
+        for variant in [ThemeVariant::Sumi, ThemeVariant::Yuki] {
+            let p = variant.palette();
+            for bg in [p.surface_subtle, p.warning_subtle] {
+                assert!(
+                    p.warning.contrast_ratio(bg) >= 3.0,
+                    "badge outline and icon must contrast"
+                );
+            }
+        }
+    }
 }

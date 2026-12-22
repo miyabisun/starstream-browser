@@ -109,7 +109,7 @@ pub struct ChromeLayout {
     pub address_bar: RectF,
     pub vault_button: RectF,
     pub vault_manage_button: Option<RectF>,
-    pub theme_button: RectF,
+    pub hamburger_button: RectF,
     pub workspace_select_button: RectF,
     pub workspace_add_button: RectF,
     /// Vertical scrollable viewport inside the left sidebar between Workspace header and footer.
@@ -184,6 +184,7 @@ pub enum CliAction {
     },
     RunApp {
         state_path: PathBuf,
+        background: bool,
         smoke_capture_png: Option<PathBuf>,
     },
 }
@@ -196,8 +197,9 @@ pub fn resolve_vault_toolbar_control(
     is_unlocked: bool,
     candidate_count: usize,
     overlay: ActiveOverlay,
+    update_primary: bool,
 ) -> VaultToolbarControl {
-    let allow_primary = overlay == ActiveOverlay::None;
+    let allow_primary = !update_primary && overlay == ActiveOverlay::None;
 
     if !is_unlocked {
         return VaultToolbarControl {
@@ -295,17 +297,17 @@ impl ChromeLayout {
         let reload_stop_button =
             RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
 
-        let theme_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
+        let hamburger_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
         let (vault_manage_button, right_anchor_x) = if show_vault_manage_button {
             let mgr = RectF::new(
-                theme_button.x - nav_gap - nav_size,
+                hamburger_button.x - nav_gap - nav_size,
                 ctrl_y,
                 nav_size,
                 nav_size,
             );
             (Some(mgr), mgr.x)
         } else {
-            (None, theme_button.x)
+            (None, hamburger_button.x)
         };
 
         let vault_width = if w >= 1040.0 { 150.0 } else { 140.0 };
@@ -364,7 +366,7 @@ impl ChromeLayout {
             address_bar,
             vault_button,
             vault_manage_button,
-            theme_button,
+            hamburger_button,
             workspace_select_button,
             workspace_add_button,
             tabs_viewport_rect,
@@ -584,6 +586,7 @@ pub fn cli_usage_text() -> &'static str {
     "Usage: starstream-browser [OPTIONS]\n\n\
      Options:\n  \
        --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
+       --smoke-background                  Keep smoke windows transparent and inactive\n  \
        --smoke-verify <DIR>                Run automated macOS UI & isolation verification into <DIR>\n  \
        --smoke-capture-window-png <PATH>   Capture initial macOS window screenshot to <PATH> (.png)\n  \
        --print-info-plist                  Print macOS Starstream.app Info.plist XML to stdout\n  \
@@ -622,6 +625,7 @@ where
     let _program = iter.next();
 
     let mut explicit_state: Option<PathBuf> = None;
+    let mut background = false;
     let mut smoke_out_dir: Option<PathBuf> = None;
     let mut smoke_capture_png: Option<PathBuf> = None;
 
@@ -641,6 +645,7 @@ where
                 }
                 explicit_state = Some(PathBuf::from(trimmed));
             }
+            "--smoke-background" => background = true,
             "--smoke-verify" => {
                 let Some(val) = iter.next() else {
                     return Err("--smoke-verify requires an output directory argument".into());
@@ -682,6 +687,7 @@ where
         .unwrap_or(default_state_path);
     Ok(CliAction::RunApp {
         state_path,
+        background: background || smoke_capture_png.is_some(),
         smoke_capture_png,
     })
 }
@@ -774,7 +780,7 @@ mod tests {
 
     #[test]
     fn enforces_single_primary_and_max_two_bordered_buttons_in_toolbar() {
-        let locked = resolve_vault_toolbar_control(false, 0, ActiveOverlay::None);
+        let locked = resolve_vault_toolbar_control(false, 0, ActiveOverlay::None, false);
         assert_eq!(
             locked.tier,
             ButtonTier::Primary,
@@ -786,7 +792,7 @@ mod tests {
             "locked state does not need separate manage button"
         );
 
-        let unlocked_zero = resolve_vault_toolbar_control(true, 0, ActiveOverlay::None);
+        let unlocked_zero = resolve_vault_toolbar_control(true, 0, ActiveOverlay::None, false);
         assert_eq!(
             unlocked_zero.tier,
             ButtonTier::Secondary,
@@ -797,7 +803,7 @@ mod tests {
             "unlocked zero-match label"
         );
 
-        let unlocked_one = resolve_vault_toolbar_control(true, 1, ActiveOverlay::None);
+        let unlocked_one = resolve_vault_toolbar_control(true, 1, ActiveOverlay::None, false);
         assert_eq!(unlocked_one.tier, ButtonTier::Primary, "1 match is Primary");
         assert_eq!(unlocked_one.label, "自動入力", "1 match concise label");
         assert!(
@@ -805,7 +811,7 @@ mod tests {
             "separate Quiet manage/lock icon shown alongside autofill"
         );
 
-        let unlocked_multi = resolve_vault_toolbar_control(true, 2, ActiveOverlay::None);
+        let unlocked_multi = resolve_vault_toolbar_control(true, 2, ActiveOverlay::None, false);
         assert_eq!(
             unlocked_multi.tier,
             ButtonTier::Primary,
@@ -822,13 +828,13 @@ mod tests {
             ActiveOverlay::VaultManageSheet,
             ActiveOverlay::VaultCandidatePopover,
         ] {
-            let bg_locked = resolve_vault_toolbar_control(false, 0, overlay);
+            let bg_locked = resolve_vault_toolbar_control(false, 0, overlay, false);
             assert_eq!(
                 bg_locked.tier,
                 ButtonTier::Secondary,
                 "toolbar drops Primary while {overlay:?} is open"
             );
-            let bg_matched = resolve_vault_toolbar_control(true, 3, overlay);
+            let bg_matched = resolve_vault_toolbar_control(true, 3, overlay, false);
             assert_eq!(
                 bg_matched.tier,
                 ButtonTier::Secondary,
@@ -885,18 +891,18 @@ mod tests {
                 && layout.address_bar.width >= 400.0
                 && layout.address_bar.right() < layout.vault_button.x
                 && layout.vault_button.width >= 140.0
-                && layout.theme_button.right() <= w - 8.0 + 0.01,
+                && layout.hamburger_button.right() <= w - 8.0 + 0.01,
             "toolbar controls ordered cleanly without Workspace button"
         );
         if let Some(mgr_rect) = layout.vault_manage_button {
             assert!(
                 layout.vault_button.right() < mgr_rect.x
-                    && mgr_rect.right() < layout.theme_button.x,
+                    && mgr_rect.right() < layout.hamburger_button.x,
                 "vault -> manage -> theme ordered cleanly"
             );
         } else {
             assert!(
-                layout.vault_button.right() < layout.theme_button.x,
+                layout.vault_button.right() < layout.hamburger_button.x,
                 "vault -> theme ordered cleanly"
             );
         }
@@ -1111,6 +1117,7 @@ mod tests {
             .unwrap(),
             CliAction::RunApp {
                 state_path: mac_path.clone(),
+                background: false,
                 smoke_capture_png: None,
             },
             "macOS LaunchServices -psn_ argument ignored cleanly"
@@ -1152,6 +1159,7 @@ mod tests {
             .unwrap(),
             CliAction::RunApp {
                 state_path: PathBuf::from("/tmp/app-state.json"),
+                background: true,
                 smoke_capture_png: Some(PathBuf::from("/tmp/launch-window.png")),
             },
             "--smoke-capture-window-png with valid .png path parsed into RunApp"
@@ -1254,5 +1262,26 @@ mod tests {
             parse_png_dimensions(&truncated).is_err(),
             "truncated PNG missing trailing IEND chunk must be rejected"
         );
+    }
+
+    #[test]
+    fn background_and_primary() {
+        assert!(
+            matches!(
+                parse_cli_args(["app", "--smoke-background"], None, PathBuf::new()),
+                Ok(CliAction::RunApp {
+                    background: true,
+                    ..
+                })
+            ),
+            "explicit background"
+        );
+        for unlocked in [true, false] {
+            assert_eq!(
+                resolve_vault_toolbar_control(unlocked, 1, ActiveOverlay::None, true).tier,
+                ButtonTier::Secondary,
+                "update owns primary"
+            );
+        }
     }
 }

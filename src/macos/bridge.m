@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
@@ -10,6 +11,8 @@
 #include <string.h>
 
 // --- Callbacks implemented in Rust (`src/macos/mod.rs`) ---
+extern void ss_rust_settings_save(uint64_t, const char *, const char *);
+extern void ss_rust_update_ready(void);
 extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
 extern void ss_rust_on_vault_unlock_job_ready(uint64_t job_id);
@@ -86,7 +89,7 @@ enum {
     SSToolbarActionWorkspace = 4,
     SSToolbarActionVaultPrimary = 5,
     SSToolbarActionVaultManage = 6,
-    SSToolbarActionThemeCycle = 7,
+    SSToolbarActionSettings = 7,
     SSToolbarActionNewTab = 8,
     SSToolbarActionDismissNotice = 9,
 };
@@ -107,9 +110,7 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconVaultLocked,
     SSIconKey,
     SSIconShield,
-    SSIconThemeSumi,
-    SSIconThemeYuki,
-    SSIconThemeAuto,
+    SSIconHamburger,
     SSIconCheck,
     SSIconAlert,
     SSIconTrash,
@@ -412,58 +413,13 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path stroke];
             break;
         }
-        case SSIconThemeSumi: {
-            [path moveToPoint:ssIconPt(rect, 20.5, 14.2)];
-            [path curveToPoint:ssIconPt(rect, 9.8, 3.5)
-                 controlPoint1:ssIconPt(rect, 14.6, 14.8)
-                 controlPoint2:ssIconPt(rect, 9.2, 9.4)];
-            [path curveToPoint:ssIconPt(rect, 4.0, 12.2)
-                 controlPoint1:ssIconPt(rect, 6.2, 4.8)
-                 controlPoint2:ssIconPt(rect, 4.0, 8.3)];
-            [path curveToPoint:ssIconPt(rect, 12.8, 20.5)
-                 controlPoint1:ssIconPt(rect, 4.0, 16.9)
-                 controlPoint2:ssIconPt(rect, 7.9, 20.5)];
-            [path curveToPoint:ssIconPt(rect, 20.5, 14.2)
-                 controlPoint1:ssIconPt(rect, 16.5, 20.5)
-                 controlPoint2:ssIconPt(rect, 19.6, 17.9)];
-            [path closePath];
-            [path stroke];
-            break;
-        }
-        case SSIconThemeYuki: {
-            CGPoint c = ssIconPt(rect, 12.0, 12.0);
-            CGFloat r = 4.0 * scale;
-            NSBezierPath *sun = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(c.x - r, c.y - r, r * 2.0, r * 2.0)];
-            ssConfigureIconPath(sun, rect);
-            [sun stroke];
-            const CGFloat rays[8][4] = {
-                {12.0, 3.2, 12.0, 5.4},   {12.0, 18.6, 12.0, 20.8},
-                {3.2, 12.0, 5.4, 12.0},   {18.6, 12.0, 20.8, 12.0},
-                {5.8, 5.8, 7.3, 7.3},     {16.7, 16.7, 18.2, 18.2},
-                {18.2, 5.8, 16.7, 7.3},   {7.3, 16.7, 5.8, 18.2},
-            };
-            for (int i = 0; i < 8; i++) {
-                [path moveToPoint:ssIconPt(rect, rays[i][0], rays[i][1])];
-                [path lineToPoint:ssIconPt(rect, rays[i][2], rays[i][3])];
+        case SSIconHamburger:
+            for (int y = 6; y <= 18; y += 6) {
+                [path moveToPoint:ssIconPt(rect,3,y)];
+                [path lineToPoint:ssIconPt(rect,21,y)];
             }
             [path stroke];
             break;
-        }
-        case SSIconThemeAuto: {
-            CGPoint c = ssIconPt(rect, 12.0, 12.0);
-            CGFloat r = 7.2 * scale;
-            NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(c.x - r, c.y - r, r * 2.0, r * 2.0)];
-            ssConfigureIconPath(circle, rect);
-            [circle moveToPoint:ssIconPt(rect, 12.0, 4.8)];
-            [circle lineToPoint:ssIconPt(rect, 12.0, 19.2)];
-            [circle stroke];
-            NSBezierPath *half = [NSBezierPath bezierPath];
-            [half moveToPoint:c];
-            [half appendBezierPathWithArcWithCenter:c radius:r - 1.0 * scale startAngle:90.0 endAngle:270.0 clockwise:NO];
-            [half closePath];
-            [half fill];
-            break;
-        }
         case SSIconCheck: {
             [path moveToPoint:ssIconPt(rect, 5.0, 12.5)];
             [path lineToPoint:ssIconPt(rect, 10.0, 17.5)];
@@ -507,6 +463,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 // --- Custom 4-tier vector/text button with keyboard accessibility & focus ring ---
 @interface SSButton : NSView
 @property (nonatomic) SSButtonTier tier;
+@property (nonatomic) BOOL updateHighlight;
 @property (nonatomic) BOOL selectedChoice;
 @property (nonatomic) SSIconKind leadingIcon;
 @property (nonatomic) SSIconKind trailingIcon;
@@ -697,6 +654,16 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
                 break;
             }
             case SSButtonTierQuiet: {
+                if (self.updateHighlight) {
+                    fgColor = p.warning;
+                    [p.warningSubtle setFill];
+                    [bgPath fill];
+                    [p.warning setStroke];
+                    [bgPath stroke];
+                    [p.warning setFill];
+                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(21,3,6,6)] fill];
+                    break;
+                }
                 if (self.pressed) {
                     [p.active setFill];
                     [bgPath fill];
@@ -1387,6 +1354,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @interface SSBrowserWindow : NSWindow
 @property (nonatomic) uint64_t starstreamWindowId;
 @property (nonatomic) BOOL hasActiveModalSheet;
+@property (nonatomic) BOOL settingsOpen;
 @end
 
 @implementation SSBrowserWindow
@@ -1398,7 +1366,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     BOOL ctrl = (flags & NSEventModifierFlagControl) != 0;
 
     if (!cmd && !shift && !alt && !ctrl && event.keyCode == 53) {
-        if (self.hasActiveModalSheet) {
+        if (self.hasActiveModalSheet || self.settingsOpen) {
             ss_rust_on_overlay_dismiss(self.starstreamWindowId);
             return YES;
         }
@@ -1471,6 +1439,162 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 }
 @end
 
+@interface SSSettingsPaneView : SSFlippedView
+@property(nonatomic,strong) SSButton *closeButton;
+@property(nonatomic,strong) SSButton *updateButton;
+@property(nonatomic,strong) SSButton *saveButton;
+@property(nonatomic,strong) SSInputBoxView *nameBox;
+@property(nonatomic,strong) SSInputBoxView *folderBox;
+@property(nonatomic,strong) NSMutableArray<SSButton *> *themes;
+@property(nonatomic,strong) NSArray *projection;
+@property(nonatomic,strong) SSPalette *palette;
+@end
+
+@implementation SSSettingsPaneView
+- (SSButton *)button:(NSString *)title in:(NSView *)parent frame:(NSRect)frame
+                tier:(SSButtonTier)tier action:(void (^)(void))action {
+    SSButton *button = [[SSButton alloc] initWithFrame:frame];
+    button.palette = self.palette;
+    button.title = title;
+    button.tier = tier;
+    button.onClick = action;
+    button.accessibilityLabel = title;
+    [parent addSubview:button];
+    return button;
+}
+
+- (NSView *)card:(NSString *)title frame:(NSRect)frame {
+    SSFlippedView *card = [[SSFlippedView alloc] initWithFrame:frame];
+    card.wantsLayer = YES;
+    card.layer.backgroundColor = self.palette.surfaceRaised.CGColor;
+    card.layer.borderColor = self.palette.borderSubtle.CGColor;
+    card.layer.borderWidth = 1;
+    card.layer.cornerRadius = 12;
+    [card addSubview:ssMakeLabel(NSMakeRect(20,16,frame.size.width-40,22), title,16,NSFontWeightSemibold,self.palette.onSurface)];
+    [self addSubview:card];
+    return card;
+}
+
+- (SSInputBoxView *)field:(NSString *)label value:(NSString *)value in:(NSView *)card y:(CGFloat)y {
+    CGFloat width = card.bounds.size.width - 40;
+    [card addSubview:ssMakeLabel(NSMakeRect(20,y,width,18),label,13,NSFontWeightMedium,self.palette.muted)];
+    SSInputBoxView *box = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(20,y+22,width,32) secure:NO];
+    box.textField.accessibilityLabel = label;
+    box.textField.stringValue = value;
+    [box applyPalette:self.palette];
+    [card addSubview:box];
+    return box;
+}
+
+- (void)render:(NSDictionary *)vm width:(CGFloat)width palette:(SSPalette *)p {
+    NSDictionary *settings = vm[@"settings"], *vault = vm[@"vault"];
+    NSArray *projection = @[settings,vm[@"theme_mode"],vm[@"workspace_name"],vault, @(width),@(p.isDark)];
+    if ([self.projection isEqual:projection]) return;
+    NSString *name = vm[@"workspace_name"], *folder = settings[@"preferred_folder"];
+    if (self.projection && [self.projection[2] isEqual:name] &&
+        [self.projection[0][@"preferred_folder"] isEqual:folder]) {
+        name = self.nameBox.textField.stringValue;
+        folder = self.folderBox.textField.stringValue;
+    }
+    self.projection = projection;
+    self.palette = p;
+    self.subviews = @[];
+    uint64_t wid = [vm[@"window_id"] unsignedLongLongValue];
+    CGFloat w = MIN(720,width-48), x = floor((width-w)/2), inner = w-40;
+    [self addSubview:ssMakeLabel(NSMakeRect(x,21,w-44,28),@"設定",20,NSFontWeightSemibold,p.onSurface)];
+    self.closeButton = [self button:@"" in:self frame:NSMakeRect(x+w-32,18,32,32) tier:SSButtonTierQuiet
+                            action:^{ ss_rust_on_toolbar_action(wid,10); }];
+    self.closeButton.leadingIcon = SSIconClose;
+    self.closeButton.toolTip = @"設定を閉じる";
+    self.closeButton.accessibilityLabel = self.closeButton.toolTip;
+
+    BOOL available = [vm[@"hamburger_update_highlight"] boolValue];
+    NSDictionary *release = [settings[@"release"] isKindOfClass:NSDictionary.class] ? settings[@"release"] : nil;
+    NSString *notes = release[@"notes"][@"text"], *error = settings[@"error"];
+    CGFloat y = 68, h = 160 + (notes.length ? 144 : 0) + (error.length ? 42 : 0);
+    NSView *card = [self card:@"アップデート & リリースノート" frame:NSMakeRect(x,y,w,h)];
+    NSString *version = [@"現在のバージョン " stringByAppendingString:settings[@"version"]];
+    [card addSubview:ssMakeLabel(NSMakeRect(20,44,inner,19),version,13,NSFontWeightRegular,p.muted)];
+    [card addSubview:ssMakeLabel(NSMakeRect(20,68,inner,22),settings[@"status"],15,NSFontWeightMedium,p.onSurface)];
+    if (notes.length) {
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20,100,inner,130)];
+        scroll.drawsBackground = NO;
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        NSTextField *body = ssMakeWrappingLabel(NSMakeRect(0,0,inner-20,130),notes,14,NSFontWeightRegular,p.onSurface);
+        body.selectable = YES;
+        CGFloat height = [body.cell cellSizeForBounds:NSMakeRect(0,0,inner-20,CGFLOAT_MAX)].height;
+        body.frame = NSMakeRect(0,0,inner-20,ceil(height)+4);
+        SSFlippedView *doc = [[SSFlippedView alloc] initWithFrame:body.frame];
+        [doc addSubview:body];
+        scroll.documentView = doc;
+        [card addSubview:scroll];
+    }
+    if (error.length) [card addSubview:ssMakeWrappingLabel(NSMakeRect(20,h-100,inner,40),error,14,NSFontWeightMedium,p.danger)];
+    self.updateButton = [self button:available ? @"今すぐ更新して再起動" : @"アップデートを確認"
+        in:card frame:NSMakeRect(20,h-54,220,34)
+        tier:[settings[@"update_primary"] boolValue] ? SSButtonTierPrimary : SSButtonTierSecondary
+        action:^{ ss_rust_on_toolbar_action(wid,available ? 12 : 11); }];
+    self.updateButton.enabled = ![settings[@"busy"] boolValue];
+
+    y += h+24;
+    card = [self card:@"外観テーマ" frame:NSMakeRect(x,y,w,104)];
+    self.themes = [NSMutableArray array];
+    CGFloat segment = floor((inner-16)/3);
+    for (uint32_t i=0; i<3; i++) {
+        SSButton *button = [self button:@[@"Sumi（暗色）",@"Yuki（明色）",@"自動（OS 追従）"][i]
+            in:card frame:NSMakeRect(20+i*(segment+8),50,segment,34) tier:SSButtonTierSecondary
+            action:^{ ss_rust_on_menu_theme(i); }];
+        button.selectedChoice = [vm[@"theme_mode"] isEqual:@[@"sumi",@"yuki",@"auto"][i]];
+        [self.themes addObject:button];
+    }
+
+    y += 128;
+    BOOL unlocked = [vault[@"is_unlocked"] boolValue];
+    NSString *server = @{@"us":@"Bitwarden 公式 US",@"eu":@"Bitwarden 公式 EU"}[vault[@"connection_mode"]] ?: vault[@"server_url"];
+    NSString *status = [NSString stringWithFormat:@"%@  ·  %@",unlocked ? @"解錠済み" : @"施錠中",server];
+    NSTextField *connection = ssMakeWrappingLabel(NSMakeRect(20,46,inner,20),status,14,NSFontWeightRegular,p.muted);
+    CGFloat lineHeight = ceil([connection.cell cellSizeForBounds:NSMakeRect(0,0,inner,CGFLOAT_MAX)].height)+4;
+    connection.frame = NSMakeRect(20,46,inner,lineHeight);
+    h = 114+lineHeight;
+    card = [self card:@"Bitwarden（全 Workspace 共通）" frame:NSMakeRect(x,y,w,h)];
+    [card addSubview:connection];
+    [self button:unlocked ? @"接続管理…" : @"Bitwarden を解錠…" in:card frame:NSMakeRect(20,h-54,184,34)
+        tier:SSButtonTierSecondary action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionVaultManage); }];
+    if (unlocked) [self button:@"今すぐ施錠" in:card frame:NSMakeRect(216,h-54,136,34)
+        tier:SSButtonTierDestructive action:^{ ss_rust_on_toolbar_action(wid,13); }];
+
+    y += h+24;
+    card = [self card:@"現在の Workspace" frame:NSMakeRect(x,y,w,250)];
+    self.nameBox = [self field:@"Workspace 名" value:name in:card y:50];
+    self.folderBox = [self field:@"優先 Bitwarden フォルダ（任意）" value:folder in:card y:118];
+    __weak SSSettingsPaneView *weakPane = self;
+    self.saveButton = [self button:@"Workspace 設定を保存" in:card frame:NSMakeRect(20,194,196,34)
+        tier:SSButtonTierSecondary action:^{
+            SSSettingsPaneView *pane = weakPane;
+            ss_rust_settings_save(wid,pane.nameBox.textField.stringValue.UTF8String,pane.folderBox.textField.stringValue.UTF8String);
+        }];
+    [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,194,inner-208,34)
+        tier:SSButtonTierSecondary action:^{ ss_rust_on_open_workspace_sheet(wid,false); }];
+    self.frame = NSMakeRect(0,0,width,y+274);
+}
+@end
+
+
+static BOOL gBackgroundSmokeMode;
+static id gFocusObserver;
+static uint32_t gFocusChanges;
+static void ssPresentWindow(NSWindow *window) {
+    if (gBackgroundSmokeMode) {
+        window.alphaValue = 0.0;
+        window.ignoresMouseEvents = YES;
+        window.collectionBehavior = NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorStationary;
+        [window orderBack:nil];
+    } else {
+        [window makeKeyAndOrderFront:nil];
+    }
+}
+
 // --- Per-Workspace Browser Window Controller ---
 @interface SSBrowserWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic) uint64_t windowId;
@@ -1483,6 +1607,8 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, strong) SSSurfaceBandView *sidebarFooterView;
 @property (nonatomic, strong) SSTabScrollView *tabScrollView;
 @property (nonatomic, strong) SSFlippedView *tabDocumentView;
+@property (nonatomic, strong) NSScrollView *settingsScroll;
+@property (nonatomic, strong) SSSettingsPaneView *settingsPane;
 @property (nonatomic, strong) NSView *webViewContainer;
 @property (nonatomic, strong) SSToastBannerView *toastView;
 @property (nonatomic, strong) SSOverlayBackdropView *overlayBackdrop;
@@ -1493,7 +1619,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, strong) SSInputBoxView *addressBox;
 @property (nonatomic, strong) SSButton *vaultButton;
 @property (nonatomic, strong) SSButton *vaultManageButton;
-@property (nonatomic, strong) SSButton *themeButton;
+@property (nonatomic, strong) SSButton *hamburgerButton;
 @property (nonatomic, strong) SSButton *workspaceSelectButton;
 @property (nonatomic, strong) SSButton *workspaceAddButton;
 @property (nonatomic, strong) SSButton *addTabButton;
@@ -2538,12 +2664,17 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         [_rootView addSubview:_toolbarView];
         [_rootView addSubview:_sidebarView];
         [_rootView addSubview:_webViewContainer];
+        _settingsScroll = [[NSScrollView alloc] initWithFrame:_webViewContainer.frame];
+        _settingsScroll.hasVerticalScroller = YES;
+        _settingsScroll.autohidesScrollers = YES;
+        _settingsScroll.hidden = YES;
+        [_rootView addSubview:_settingsScroll];
         [_rootView addSubview:_toastView];
         [_rootView addSubview:_overlayBackdrop];
 
         [self setupToolbarAndSidebarControls];
         [_window setContentSize:contentRect.size];
-        [_window makeKeyAndOrderFront:nil];
+        ssPresentWindow(_window);
     }
     return self;
 }
@@ -2682,13 +2813,13 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultManage);
     };
 
-    _themeButton = [[SSButton alloc] initWithFrame:NSZeroRect];
-    _themeButton.tier = SSButtonTierQuiet;
-    _themeButton.leadingIcon = SSIconThemeSumi;
-    _themeButton.toolTip = @"外観テーマ切り替え (Sumi / Yuki / 自動)";
-    _themeButton.onClick = ^{
+    _hamburgerButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _hamburgerButton.tier = SSButtonTierQuiet;
+    _hamburgerButton.leadingIcon = SSIconHamburger;
+    _hamburgerButton.toolTip = @"設定";
+    _hamburgerButton.onClick = ^{
         SSBrowserWindowController *s = weakSelf;
-        if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionThemeCycle);
+        if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionSettings);
     };
 
     [_toolbarView addSubview:_backButton];
@@ -2697,7 +2828,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
     [_toolbarView addSubview:_addressBox];
     [_toolbarView addSubview:_vaultButton];
     [_toolbarView addSubview:_vaultManageButton];
-    [_toolbarView addSubview:_themeButton];
+    [_toolbarView addSubview:_hamburgerButton];
 
     _workspaceSelectButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _workspaceSelectButton.tier = SSButtonTierSecondary;
@@ -3085,17 +3216,27 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
         self.vaultManageButton.hidden = YES;
     }
 
-    self.themeButton.frame = ssRectFromDict(vm[@"theme_rect"]);
-    self.themeButton.palette = p;
-    NSString *themeMode = vm[@"theme_mode"];
-    if ([themeMode isEqualToString:@"yuki"]) {
-        self.themeButton.leadingIcon = SSIconThemeYuki;
-    } else if ([themeMode isEqualToString:@"auto"]) {
-        self.themeButton.leadingIcon = SSIconThemeAuto;
-    } else {
-        self.themeButton.leadingIcon = SSIconThemeSumi;
+    self.hamburgerButton.frame = ssRectFromDict(vm[@"hamburger_rect"]);
+    self.hamburgerButton.palette = p;
+    self.hamburgerButton.updateHighlight = [vm[@"hamburger_update_highlight"] boolValue];
+    self.hamburgerButton.accessibilityLabel = self.hamburgerButton.updateHighlight ? @"設定（更新あり）" : @"設定";
+    BOOL openSettings = [vm[@"settings_open"] boolValue];
+    self.window.settingsOpen = openSettings;
+    self.webViewContainer.hidden = openSettings;
+    self.settingsScroll.hidden = !openSettings;
+    if (openSettings) {
+        self.settingsScroll.frame = webRect;
+        self.settingsScroll.backgroundColor = p.surface;
+        if (!self.settingsPane) {
+            self.settingsPane = [[SSSettingsPaneView alloc] initWithFrame:NSZeroRect];
+            self.settingsScroll.documentView = self.settingsPane;
+        }
+        [self.settingsPane render:vm width:self.settingsScroll.contentSize.width palette:p];
+    } else if (self.settingsPane) {
+        self.settingsScroll.documentView = nil;
+        self.settingsPane = nil;
     }
-    [self.themeButton setNeedsDisplay:YES];
+    [self.hamburgerButton setNeedsDisplay:YES];
 
     NSRect tabsViewportGlobal = ssRectFromDict(vm[@"tabs_viewport_rect"]);
     CGFloat tabsContentHeight = (CGFloat)[vm[@"tabs_content_height"] doubleValue];
@@ -4490,15 +4631,10 @@ bool ss_macos_app_init(void) {
             return false;
         }
         [NSApplication sharedApplication];
-        // Bundled `.app` launches start in `NSApplicationActivationPolicyRegular` (0), where
-        // calling `setActivationPolicy:` again returns `NO`; unbundled CLI binaries start in
-        // `NSApplicationActivationPolicyProhibited` (2) and must promote to `Regular`.
-        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
-            if (![NSApp setActivationPolicy:NSApplicationActivationPolicyRegular] ||
-                [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
-                return false;
-            }
-        }
+        NSApplicationActivationPolicy policy = gBackgroundSmokeMode ?
+            NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular;
+        if (NSApp.activationPolicy != policy && ![NSApp setActivationPolicy:policy] &&
+            NSApp.activationPolicy != policy) return false;
         gAppLoopRunning = NO;
         ssTeardownAllWindowsAndObservers();
         gWindows = [NSMutableDictionary dictionary];
@@ -4517,7 +4653,7 @@ bool ss_macos_app_init(void) {
             gAppFinishedLaunching = YES;
             gFinishLaunchingCount += 1;
         }
-        [NSApp activateIgnoringOtherApps:YES];
+        if (!gBackgroundSmokeMode) [NSApp activateIgnoringOtherApps:YES];
         return true;
     }
 }
@@ -4658,8 +4794,8 @@ void ss_macos_window_focus(uint64_t win_id) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
         if (ctrl) {
-            [ctrl.window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            ssPresentWindow(ctrl.window);
+            if (!gBackgroundSmokeMode) [NSApp activateIgnoringOtherApps:YES];
         }
     }
 }
@@ -5080,7 +5216,7 @@ bool ss_macos_capture_window_png(uint64_t win_id, const char *output_png_path) {
 
         WKWebView *activeWV = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
         NSImage *wvImage = nil;
-        if (activeWV && !activeWV.isHidden && !NSIsEmptyRect(activeWV.bounds)) {
+        if (!ctrl.webViewContainer.hidden && activeWV && !activeWV.isHidden && !NSIsEmptyRect(activeWV.bounds)) {
             WKSnapshotConfiguration *snapCfg = [[WKSnapshotConfiguration alloc] init];
             snapCfg.rect = activeWV.bounds;
             snapCfg.afterScreenUpdates = YES;
@@ -5259,7 +5395,7 @@ bool ss_macos_query_onscreen_window_for_pid(
             return false;
         }
         CFArrayRef windowList = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            (gBackgroundSmokeMode ? kCGWindowListOptionAll : kCGWindowListOptionOnScreenOnly) | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID
         );
         if (!windowList) {
@@ -5276,13 +5412,14 @@ bool ss_macos_query_onscreen_window_for_pid(
             if ([info[(id)kCGWindowLayer] integerValue] != 0) {
                 continue;
             }
-            if (![info[(id)kCGWindowIsOnscreen] boolValue]) {
+            if (!gBackgroundSmokeMode && ![info[(id)kCGWindowIsOnscreen] boolValue]) {
                 continue;
             }
             NSDictionary *boundsDict = info[(id)kCGWindowBounds];
             CGRect bounds = CGRectZero;
             if ([boundsDict isKindOfClass:[NSDictionary class]] &&
                 CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                if (bounds.size.width < 400 || bounds.size.height < 300) continue;
                 double area = bounds.size.width * bounds.size.height;
                 if (area > bestArea) {
                     bestArea = area;
@@ -5642,5 +5779,86 @@ char *ss_macos_webview_test_context_menu_json(
             @"identifiers": identifiers,
             @"invoked": invoked ? @YES : @NO,
         });
+    }
+}
+
+void ss_macos_dispatch_update(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ ss_rust_update_ready(); });
+}
+
+void ss_macos_quit_for_update(void) {
+    [NSApp terminate:nil];
+}
+
+int32_t ss_macos_frontmost_app_pid(void) {
+    @autoreleasepool {
+        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    }
+}
+
+void ss_macos_set_background_smoke_mode(bool enabled) {
+    @autoreleasepool {
+        gBackgroundSmokeMode = enabled;
+        NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
+        if (gFocusObserver) [center removeObserver:gFocusObserver];
+        gFocusChanges = 0;
+        if (!enabled) return;
+        int32_t initial = ss_macos_frontmost_app_pid();
+        gFocusObserver = [center addObserverForName:NSWorkspaceDidActivateApplicationNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *event) {
+                NSRunningApplication *app = event.userInfo[NSWorkspaceApplicationKey];
+                if (app.processIdentifier != initial) gFocusChanges++;
+            }];
+    }
+}
+
+uint32_t ss_macos_focus_changes(void) { return gFocusChanges; }
+
+bool ss_macos_settings_probe(uint64_t win, uint32_t action) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win)];
+        SSSettingsPaneView *pane = ctrl.settingsPane;
+        if (!ctrl) return false;
+        switch (action) {
+            case 0: return ctrl.hamburgerButton.updateHighlight;
+            case 1: ctrl.hamburgerButton.onClick(); break;
+            case 2: if (!pane) return false; pane.closeButton.onClick(); break;
+            case 3:
+            case 4:
+                for (NSView *row in ctrl.tabDocumentView.subviews) {
+                    if (![row isKindOfClass:SSTabRowView.class]) continue;
+                    SSTabRowView *tab = (SSTabRowView *)row;
+                    if (tab.isActiveTab == (action == 3)) {
+                        tab.onSelect(tab.tabId);
+                        return true;
+                    }
+                }
+                return false;
+            case 5: if (!pane) return false; pane.themes[1].onClick(); break;
+            case 6:
+                if (!pane) return false;
+                pane.nameBox.textField.stringValue = @"Settings Probe";
+                pane.saveButton.onClick();
+                break;
+            case 7:
+                if (!pane || !pane.updateButton.enabled || pane.updateButton.tier != SSButtonTierPrimary) return false;
+                pane.updateButton.onClick();
+                break;
+            case 8: return !ctrl.webViewContainer.hidden && ctrl.settingsScroll.hidden &&
+                ctrl.liveWebViews[ctrl.activeTabId] && !ctrl.liveWebViews[ctrl.activeTabId].webView.hidden;
+            case 10: {
+                NSEvent *escape = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                    modifierFlags:0 timestamp:0 windowNumber:ctrl.window.windowNumber context:nil
+                    characters:@"\033" charactersIgnoringModifiers:@"\033" isARepeat:NO keyCode:53];
+                return [ctrl.window performKeyEquivalent:escape];
+            }
+            case 11:
+                ctrl.addTabButton.onClick();
+                break;
+            case 9: return ctrl.webViewContainer.hidden && !ctrl.settingsScroll.hidden &&
+                pane.updateButton.tier == SSButtonTierPrimary && [pane.updateButton.title isEqual:@"今すぐ更新して再起動"];
+            default: return false;
+        }
+        return true;
     }
 }

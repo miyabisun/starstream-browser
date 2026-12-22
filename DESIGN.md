@@ -172,12 +172,25 @@ components:
 
 | 階層 | 外観規則 | 割り当て基準 |
 | --- | --- | --- |
-| Primary | `primary` 塗り + `on-primary` 文字（ホバー時 `primary-hover`） | 画面または開いているシートにつき最大 1 つだけの主操作 |
+| Primary | `primary` 塗り + `on-primary` 文字（ホバー時 `primary-hover`） | シートを含むウィンドウ全体で最大 1 つだけの主操作 |
 | Secondary | `surface-raised` 面 + `border-control` 枠 + 無彩色 `hover` / `active` | Workspace 切替やキャンセルなどの副操作 |
 | Quiet | 透明面・枠なし + 無彩色 `hover` / `active` | 履歴移動、再読込/停止、タブ追加、タブ閉鎖などの高頻度補助操作 |
 | Destructive | 通常 `danger-subtle` 面 + `danger` 枠/文字、ホバー時 `danger` 塗り + `on-danger` 文字 | Workspace 削除・データ消去などの破壊的操作 |
 
 単一選択の切替ボタン群では選択中の項目を `primary-subtle` 面・`primary` 枠・太字の `on-surface` 文字で表し、`primary` 塗りを重ねて Primary ボタンを増やさない。無効状態の操作部品は不透明度 50% と `border-control` 破線枠を併用し、色だけで可否を示さない。キーボード操作では全操作部品へ到達可能とし、ボタンやタブなどの一般部品には `2px` の `primary` 外側フォーカス輪郭（`2px` オフセット）を描く。自身の外枠を持つ入力欄は二重枠にせず、枠自体を隙間なしの `2px` 相当 `primary` 単線に切り替えてフォーカスを示す。アニメーションは `150ms` 以内に留め、OS の視差効果・動きを減らす設定が有効なときは停止する。
+
+## 設定画面
+
+ツールバー右端の 30×30px のハンバーガーボタンで設定を開閉する。左サイドバーは操作できる状態を保ち、ページ領域だけを縦スクロール可能な設定画面に切り替える。右上の閉じるボタンは 32×32px。シートや候補がない状態での Escape、現在のタブを含むタブ選択、新規タブの作成でも設定を閉じる。
+
+カードは最大幅 720px の `surface-raised` 面に 1px の `border-subtle` 枠を付け、24px 間隔で縦に並べる。通常窓（1280×800px）と最小窓（800×560px）で同じ順序を保つ。
+
+1. **アップデートとリリースノート**。GitHub API を使わず、`releases/latest` と `releases.atom` で更新を確認する。更新があると全窓のハンバーガーボタンを `warning-subtle` 面に変え、枠、三本線、右上のドットを `warning` で描く。設定には新バージョン、スクロールできる変更点、Primary の「今すぐ更新して再起動」を直接表示する。更新がないときの「アップデートを確認」は Secondary。処理中は再操作を無効にし、SHA-256 の不一致などはカード内に `danger` で示す。
+2. **外観テーマ**。Sumi、Yuki、自動の選択には Secondary の選択状態を使う。
+3. **Bitwarden**。全 Workspace 共通の接続先と施錠状態を示す。解錠と接続管理は Secondary、施錠は Destructive とする。
+4. **現在の Workspace**。名前と優先フォルダを編集できる。保存と管理シートを開く操作は Secondary とする。
+
+更新の主操作がある間はツールバーの解錠・自動入力を Secondary にする。シートを開くと更新ボタンも Secondary になり、シートだけが Primary を使える。
 
 ## 禁止する表現と配置
 

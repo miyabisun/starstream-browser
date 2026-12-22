@@ -195,6 +195,10 @@ pub struct VerticalTabsStacksMetrics {
 
 #[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
+    frontmost_app_pid: i32,
+    final_frontmost_app_pid: i32,
+    frontmost_changes: u32,
+    forbidden_update_requests: usize,
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
     pub min_window_chrome_ratio: f64,
@@ -233,6 +237,7 @@ impl Drop for LoopbackServerHandle {
 }
 
 struct SmokeEnv {
+    frontmost: i32,
     temp_dir: PathBuf,
     state_path: PathBuf,
     out_dir: PathBuf,
@@ -867,6 +872,11 @@ impl Drop for TempSmokeDir {
 }
 
 pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> Result<(), String> {
+    // SAFETY: Capture the foreground application and register notifications before AppKit startup.
+    let frontmost = unsafe {
+        super::ss_macos_set_background_smoke_mode(true);
+        super::ss_macos_frontmost_app_pid()
+    };
     fs::create_dir_all(out_dir).map_err(|e| format!("failed to create out_dir: {e}"))?;
 
     // SAFETY: Initializes `NSApplication` and menus on the main thread.
@@ -893,6 +903,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
 
     install_runtime(ctrl, Some(pb_cstr.clone()), true);
     let mut env = SmokeEnv {
+        frontmost,
         temp_dir: temp_dir.path().to_path_buf(),
         state_path,
         out_dir: out_dir.to_path_buf(),
@@ -930,13 +941,35 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
     }
     shutdown_runtime_now();
 
-    result
+    pump_ms(100);
+    // SAFETY: Main-thread workspace queries after the last child exits.
+    let (final_frontmost_app_pid, frontmost_changes) = unsafe {
+        (
+            super::ss_macos_frontmost_app_pid(),
+            super::ss_macos_focus_changes(),
+        )
+    };
+    let mut metrics = result?;
+    metrics.final_frontmost_app_pid = final_frontmost_app_pid;
+    metrics.frontmost_changes = frontmost_changes;
+    let metrics_json =
+        serde_json::to_vec_pretty(&metrics).map_err(|e| format!("metrics serialize: {e}"))?;
+    fs::write(env.out_dir.join("smoke-metrics.json"), metrics_json)
+        .map_err(|e| format!("write smoke-metrics.json failed: {e}"))?;
+    if frontmost_changes != 0
+        || env.frontmost <= 0
+        || final_frontmost_app_pid != env.frontmost
+        || metrics.forbidden_update_requests != 0
+    {
+        return Err("foreground change or forbidden update request".into());
+    }
+    Ok(())
 }
 
 fn execute_smoke_phases(
     env: &mut SmokeEnv,
     reinit_safety: ReinitSafetyMetrics,
-) -> Result<(), String> {
+) -> Result<SmokeMetrics, String> {
     let boot_fx = with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_fx);
     let win_work = WindowId(1);
@@ -955,6 +988,7 @@ fn execute_smoke_phases(
 
     // SAFETY: Read final live WebView count on Work window before closing in-process windows.
     let final_live = unsafe { ss_macos_window_live_webview_count(win_work.0) };
+    let forbidden_update_requests = phase_update(win_work, env)?;
 
     for wid in with_controller(AppController::open_window_ids).unwrap_or_default() {
         // SAFETY: Close in-process smoke windows before launching packaged `.app` & bare binary.
@@ -967,6 +1001,10 @@ fn execute_smoke_phases(
     let app_launch = phase_verify_packaged_and_bare_launch(env)?;
 
     let metrics = SmokeMetrics {
+        frontmost_app_pid: env.frontmost,
+        final_frontmost_app_pid: 0,
+        frontmost_changes: 0,
+        forbidden_update_requests,
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
         min_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / MIN_WINDOW_HEIGHT,
@@ -994,11 +1032,7 @@ fn execute_smoke_phases(
         screenshots: env.screenshots.clone(),
     };
 
-    let metrics_json =
-        serde_json::to_vec_pretty(&metrics).map_err(|e| format!("metrics serialize: {e}"))?;
-    fs::write(env.out_dir.join("smoke-metrics.json"), metrics_json)
-        .map_err(|e| format!("write smoke-metrics.json failed: {e}"))?;
-    Ok(())
+    Ok(metrics)
 }
 
 fn focused_overlay_field(win_id: WindowId) -> Option<String> {
@@ -1376,7 +1410,7 @@ fn phase_verify_workspace_isolation(
     execute_effects(
         with_controller_mut(|c| c.open_or_focus_workspace(work_ws_id)).unwrap_or_default(),
     );
-    // SAFETY: Ensure Work window is key & front before Workspace sheet screenshots.
+    // SAFETY: Prepare the Work window before Workspace sheet screenshots.
     unsafe {
         ss_macos_window_focus(win_work.0);
     }
@@ -2482,13 +2516,13 @@ fn phase_verify_reinit_safety() -> Result<(ReinitSafetyMetrics, Uuid), String> {
         ));
     }
 
-    // SAFETY: Consecutive `ss_macos_app_init()` while `activationPolicy` is already `Regular`
+    // SAFETY: Consecutive `ss_macos_app_init()` while `activationPolicy` is already `Accessory`
     // and live window/WebView/timer/KVO are active.
     let reinit_ok = unsafe { ss_macos_app_init() };
     pump_ms(40);
     if !reinit_ok {
         return Err(
-            "consecutive ss_macos_app_init() failed when activationPolicy was already Regular"
+            "consecutive ss_macos_app_init() failed when activationPolicy was already Accessory"
                 .into(),
         );
     }
@@ -2705,10 +2739,13 @@ fn verify_open_a_app_bundle_launch(
     let _ = run_checked_cmd(
         "/usr/bin/open",
         &[
+            "-g",
+            "-j",
             "-n",
             "-a",
             bundle_str,
             "--args",
+            "--smoke-background",
             "--state",
             state_str,
             "--smoke-capture-window-png",
@@ -2797,7 +2834,7 @@ fn poll_open_app_ready(
         );
         if !terminated
             && finished
-            && policy == 0
+            && matches!(policy, 0 | 1)
             && has_win
             && win_w >= MIN_WINDOW_WIDTH
             && win_h >= MIN_WINDOW_HEIGHT
@@ -2845,7 +2882,7 @@ fn verify_pid_still_resident_with_window(pid: i32, label: &str) -> Result<(), St
             ),
         )
     };
-    if !alive || !app_ok || terminated || !finished || policy != 0 || !has_win {
+    if !alive || !app_ok || terminated || !finished || !matches!(policy, 0 | 1) || !has_win {
         return Err(format!(
             "{label} exited or lost window during residency check: alive={alive}, app_ok={app_ok}, terminated={terminated}, policy={policy}, has_win={has_win}"
         ));
@@ -2868,6 +2905,8 @@ fn verify_bare_binary_direct_launch(
     let _ = fs::remove_file(&png_path);
 
     let child = Command::new(bare_bin)
+        .env("STARSTREAM_SMOKE_BACKGROUND", "1")
+        .arg("--smoke-background")
         .arg("--state")
         .arg(&state_path)
         .arg("--smoke-capture-window-png")
@@ -2966,7 +3005,7 @@ fn poll_bare_child_ready(
         if app_ok
             && !terminated
             && finished
-            && policy == 0
+            && matches!(policy, 0 | 1)
             && has_win
             && win_w >= MIN_WINDOW_WIDTH
             && win_h >= MIN_WINDOW_HEIGHT
@@ -3043,6 +3082,8 @@ fn run_headless_probe_with_timeout(
     let mut child = Command::new("/usr/bin/sandbox-exec")
         .args(["-p", policy])
         .arg(exe)
+        .env("STARSTREAM_SMOKE_BACKGROUND", "1")
+        .arg("--smoke-background")
         .arg("--state")
         .arg(state_path)
         .env_remove("STARSTREAM_STATE_PATH")
@@ -3153,4 +3194,282 @@ fn phase_verify_packaged_and_bare_launch(
         bare_binary_direct,
         headless_guard,
     })
+}
+
+fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServerHandle, String> {
+    use sha2::{Digest, Sha256};
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let handle = LoopbackServerHandle {
+        base_url: format!(
+            "http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        ),
+        stop_flag: Arc::default(),
+        observed_paths: Arc::default(),
+    };
+    let stop = Arc::clone(&handle.stop_flag);
+    let paths = Arc::clone(&handle.observed_paths);
+    thread::spawn(move || {
+        let digest = crate::updater::hex_digest(&Sha256::digest(&zip));
+        let asset = crate::updater::APP_ASSET;
+        let download = format!("/download/v9.9.0/{asset}");
+        for conn in listener.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = conn else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            if let Ok(mut seen) = paths.lock() {
+                seen.insert(path.to_owned());
+            }
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let checksum = format!(
+                "{}  {asset}\n",
+                if corrupt.load(Ordering::SeqCst) {
+                    "0".repeat(64)
+                } else {
+                    digest.clone()
+                }
+            );
+            let atom = r#"<feed><entry><id>repo/v9.9.0</id><updated>2026-01-01</updated>
+                <content type="html">&lt;h2&gt;変更点&lt;/h2&gt;&lt;li&gt;タブの復元を改善しました&lt;/li&gt;</content>
+                </entry></feed>"#;
+            let (status, body): (&str, &[u8]) =
+                match path.strip_prefix("/miyabisun/starstream-browser/releases") {
+                    Some("/latest") => (
+                        "302 Found\r\nLocation: /miyabisun/starstream-browser/releases/tag/v9.9.0",
+                        b"",
+                    ),
+                    Some(".atom") => ("200 OK", atom.as_bytes()),
+                    Some(p) if p == download => ("200 OK", &zip),
+                    Some(p) if p == format!("{download}.sha256") => ("200 OK", checksum.as_bytes()),
+                    _ => ("404 Not Found", b""),
+                };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    Ok(handle)
+}
+
+fn signed_fixture(root: &Path) -> Result<Vec<u8>, String> {
+    let app = root.join("Starstream.app");
+    let bin = app.join("Contents/MacOS/starstream-browser");
+    let source = root.join("probe.c");
+    let zip = root.join("release.zip");
+    fs::create_dir_all(app.join("Contents/MacOS")).map_err(|e| e.to_string())?;
+    fs::write(
+        app.join("Contents/Info.plist"),
+        crate::ui_state::macos_info_plist_xml("9.9.0")
+            .replace("</dict>", "<key>LSUIElement</key><true/></dict>"),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &source,
+        r#"#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+ if (argc == 2 && !strcmp(argv[1],"--version")) return puts("starstream-browser 9.9.0") < 0;
+ if (argc != 5 || strcmp(argv[1],"--smoke-background") || strcmp(argv[3],"--state") || argv[4][0] != '/') return 1;
+ FILE *out = fopen(argv[2],"wx");
+ if (!out) return 2;
+ fprintf(out,"%d",getpid());
+ return fclose(out);
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    run_checked_cmd("/usr/bin/clang", &[&path(&source), "-o", &path(&bin)])?;
+    run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--force", "--deep", "--sign", "-", &path(&app)],
+    )?;
+    run_checked_cmd(
+        "/usr/bin/ditto",
+        &["-c", "-k", "--keepParent", &path(&app), &path(&zip)],
+    )?;
+    fs::read(zip).map_err(|e| e.to_string())
+}
+
+fn settings_probe(w: WindowId, action: u32) -> Result<(), String> {
+    // SAFETY: Invokes native controls on the smoke window on the main thread.
+    if unsafe { super::ss_macos_settings_probe(w.0, action) } {
+        Ok(())
+    } else {
+        Err(format!("settings action {action} failed"))
+    }
+}
+fn update_view(w: WindowId) -> Result<crate::controller::WindowViewModel, String> {
+    for _ in 0..400 {
+        pump_ms(50);
+        let vm = with_controller(|c| c.build_window_view_model(w, 800., 560.))
+            .flatten()
+            .ok_or("missing settings window")?;
+        if !vm.settings.busy {
+            return Ok(vm);
+        }
+    }
+    Err("update timed out".into())
+}
+fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let windows = with_controller(AppController::open_window_ids).unwrap_or_default();
+    if windows.len() < 2 {
+        return Err("missing second update window".into());
+    }
+    for id in windows {
+        settings_probe(id, 0)?;
+    }
+    for (i, name) in ["sumi", "yuki"].into_iter().enumerate() {
+        if i == 0 {
+            super::ss_rust_on_menu_theme(0);
+            settings_probe(w, 1)?;
+        } else {
+            settings_probe(w, 5)?;
+        }
+        let vm = update_view(w)?;
+        if vm.theme_mode != name
+            || !vm.settings.status.contains("v9.9.0")
+            || vm
+                .settings
+                .release
+                .is_none_or(|r| r.notes.text != "変更点\n• タブの復元を改善しました")
+        {
+            return Err("settings release projection failed".into());
+        }
+        settings_probe(w, 9)?;
+        for (width, height, suffix) in [
+            (1280., 800., "update-ready-1280x800"),
+            (800., 560., "min-800x560"),
+        ] {
+            // SAFETY: Main-thread resizing of the existing smoke window.
+            unsafe {
+                ss_macos_window_set_content_size(w.0, width, height);
+            }
+            capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
+        }
+    }
+    settings_probe(w, 6)?;
+    if update_view(w)?.workspace_name != "Settings Probe" {
+        return Err("settings rename failed".into());
+    }
+    let active = update_view(w)?.active_tab_id;
+    for action in [2, 10, 3, 4] {
+        settings_probe(w, action)?;
+        settings_probe(w, 8)?;
+        let vm = update_view(w)?;
+        if vm.settings_open || (vm.active_tab_id != active) != (action == 4) {
+            return Err("settings tab transition failed".into());
+        }
+        settings_probe(w, 1)?;
+    }
+    settings_probe(w, 11)?;
+    settings_probe(w, 8)?;
+    let tab = active_tab_of(w)?;
+    invoke_tab_menu_item(w, tab, "新しいタブスタックを作成")?;
+    let stack = update_view(w)?
+        .stacks
+        .into_iter()
+        .find(|s| s.contains_active_tab)
+        .ok_or("missing stack")?;
+    settings_probe(w, 1)?;
+    invoke_stack_menu_item(w, &stack.id, "スタック内に新規タブを開く")?;
+    settings_probe(w, 8)?;
+    if active_tab_of(w)? == tab || update_view(w)?.settings_open {
+        return Err("new stack tab failed".into());
+    }
+    settings_probe(w, 1)
+}
+
+fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
+    let root = env.temp_dir.join("update");
+    let (_, exe, _) = prepare_packaged_bundle_and_bare_binary(&root)?;
+    let original = fs::read(&exe).map_err(|e| e.to_string())?;
+    let marker = root.join("restarted");
+    let corrupt = Arc::new(AtomicBool::new(true));
+    let server = update_server(signed_fixture(&root.join("fixture"))?, Arc::clone(&corrupt))?;
+    super::PROBE_UPDATE.set(Some(super::ProbeUpdate {
+        base: format!("{}/miyabisun/starstream-browser", server.base_url),
+        exe: exe.clone(),
+        marker: marker.clone(),
+    }));
+    execute_effects(
+        with_controller_mut(|c| c.create_and_open_workspace(w, "Update", None)).unwrap_or_default(),
+    );
+    if let Some(id) = with_controller(|c| {
+        c.persisted()
+            .registry
+            .workspaces()
+            .iter()
+            .find(|ws| ws.name() == "Update")
+            .map(crate::workspace::Workspace::id)
+    })
+    .flatten()
+    {
+        env.created_workspaces.push(id);
+    }
+    execute_effects(with_controller_mut(|c| c.open_new_tab(w, None)).unwrap_or_default());
+    execute_effects(with_controller_mut(|c| c.open_new_tab(w, None)).unwrap_or_default());
+    super::start_update(false);
+    update_view(w)?;
+    settings_matrix(w, env)?;
+    settings_probe(w, 7)?;
+    if update_view(w)?.settings.error != crate::updater::UpdaterError::ChecksumMismatch.message()
+        || fs::read(&exe).map_err(|e| e.to_string())? != original
+    {
+        return Err("corrupted release not rejected".into());
+    }
+    corrupt.store(false, Ordering::SeqCst);
+    settings_probe(w, 7)?;
+    let vm = update_view(w)?;
+    super::PROBE_UPDATE.set(None);
+    let mut child = super::PROBE_CHILD
+        .take()
+        .ok_or_else(|| format!("update failed: {}", vm.settings.error))?;
+    if !child.wait().map_err(|e| e.to_string())?.success() {
+        return Err("helper failed".into());
+    }
+    for _ in 0..100 {
+        pump_ms(50);
+        if let Some(pid) = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            // SAFETY: Only checks whether the PID recorded by the temporary fixture has exited.
+            if !unsafe { ss_macos_pid_is_alive(pid) } {
+                break;
+            }
+        }
+    }
+    let pid = fs::read_to_string(marker)
+        .map_err(|e| e.to_string())?
+        .parse::<i32>()
+        .map_err(|e| e.to_string())?;
+    // SAFETY: Read-only liveness query for the signed fixture.
+    if unsafe { ss_macos_pid_is_alive(pid) }
+        || run_checked_cmd(exe.to_str().ok_or("exe")?, &["--version"])?
+            != b"starstream-browser 9.9.0\n"
+    {
+        return Err("replacement failed".into());
+    }
+    let hits = server.observed_paths.lock().map_err(|e| e.to_string())?;
+    Ok(hits
+        .iter()
+        .filter(|p| p.contains("/api/") || p.contains("api.github.com"))
+        .count())
 }

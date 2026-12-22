@@ -47,6 +47,7 @@ fn main() {
         }
         CliAction::RunApp {
             state_path,
+            background,
             smoke_capture_png,
         } => {
             #[cfg(target_os = "macos")]
@@ -54,6 +55,8 @@ fn main() {
                 if let Err(err) = starstream_browser::macos::run_native_app(
                     state_path,
                     smoke_capture_png.as_deref(),
+                    background
+                        || std::env::var("STARSTREAM_SMOKE_BACKGROUND").as_deref() == Ok("1"),
                 ) {
                     eprintln!("starstream-browser error: {err}");
                     std::process::exit(1);
@@ -61,7 +64,7 @@ fn main() {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (state_path, smoke_capture_png);
+                let _ = (state_path, smoke_capture_png, background);
                 println!(
                     "starstream-browser {} (native GUI shell requires macOS 14+)",
                     starstream_browser::version()

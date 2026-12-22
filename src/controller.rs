@@ -178,6 +178,7 @@ impl Drop for ActiveUnlockJob {
 
 #[derive(Default)]
 struct WindowUiSession {
+    settings_open: bool,
     overlay: ActiveOverlay,
     workspace_sheet_focus_create: bool,
     pending_delete_workspace_id: Option<Uuid>,
@@ -429,6 +430,17 @@ pub struct VaultCandidateViewModel {
     pub is_recommended_primary: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPaneViewModel {
+    pub version: String,
+    pub preferred_folder: String,
+    pub release: Option<crate::updater::Release>,
+    pub update_primary: bool,
+    pub busy: bool,
+    pub status: String,
+    pub error: String,
+}
+
 /// Complete per-window UI snapshot consumed by the native `AppKit` presenter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowViewModel {
@@ -449,7 +461,10 @@ pub struct WindowViewModel {
     pub address_rect: SerializedRect,
     pub vault_rect: SerializedRect,
     pub vault_manage_rect: Option<SerializedRect>,
-    pub theme_rect: SerializedRect,
+    pub settings_open: bool,
+    pub hamburger_update_highlight: bool,
+    pub settings: SettingsPaneViewModel,
+    pub hamburger_rect: SerializedRect,
     pub workspace_select_rect: SerializedRect,
     pub workspace_add_rect: SerializedRect,
     pub tabs_viewport_rect: SerializedRect,
@@ -476,6 +491,7 @@ pub struct WindowViewModel {
 
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
+    update: SettingsPaneViewModel,
     state_path: PathBuf,
     persisted: PersistedBrowserState,
     state_dirty: bool,
@@ -489,6 +505,7 @@ pub struct AppController {
 
 impl AppController {
     pub fn load_from_disk(state_path: PathBuf, system_appearance: SystemAppearance) -> Self {
+        let state_path = std::path::absolute(&state_path).unwrap_or(state_path);
         let recovered = load_state_or_recover(&state_path);
         let mut sessions = BTreeMap::new();
         if let Some(err) = recovered.recovery_error {
@@ -502,6 +519,7 @@ impl AppController {
         Self {
             state_path,
             persisted: recovered.state,
+            update: SettingsPaneViewModel::default(),
             state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
@@ -513,9 +531,11 @@ impl AppController {
     }
 
     pub fn new_in_memory(state_path: PathBuf, system_appearance: SystemAppearance) -> Self {
+        let state_path = std::path::absolute(&state_path).unwrap_or(state_path);
         Self {
             state_path,
             persisted: PersistedBrowserState::default(),
+            update: SettingsPaneViewModel::default(),
             state_dirty: false,
             system_appearance,
             vault: VaultwardenVault::new(),
@@ -524,6 +544,19 @@ impl AppController {
             next_window_seq: 0,
             sessions: BTreeMap::new(),
         }
+    }
+
+    pub fn restart_cli_args(&self) -> Result<[String; 2], String> {
+        let abs = if self.state_path.is_absolute() {
+            self.state_path.clone()
+        } else {
+            std::path::absolute(&self.state_path)
+                .map_err(|_| "状態ファイルのパスを解決できませんでした。".to_owned())?
+        };
+        let path_str = abs
+            .to_str()
+            .ok_or_else(|| "状態ファイルのパスに無効な文字が含まれています。".to_owned())?;
+        Ok(["--state".to_owned(), path_str.to_owned()])
     }
 
     pub const fn persisted(&self) -> &PersistedBrowserState {
@@ -567,8 +600,76 @@ impl AppController {
     }
 
     pub fn persist(&mut self) {
-        let _ = save_state_atomic(&self.state_path, &self.persisted);
+        let _ = self.flush_pending_save();
+    }
+
+    pub fn flush_pending_save(&mut self) -> Result<(), String> {
+        save_state_atomic(&self.state_path, &self.persisted)
+            .map_err(|_| "設定を保存できませんでした。".to_owned())?;
         self.state_dirty = false;
+        Ok(())
+    }
+
+    pub fn begin_update(&mut self, install: bool) -> Option<Vec<PlatformEffect>> {
+        if self.update.busy || install != self.update.release.as_ref().is_some_and(|r| r.available)
+        {
+            return None;
+        }
+        self.update.busy = true;
+        self.update.error.clear();
+        self.update.status = if install {
+            "更新ファイルを取得・検証中…"
+        } else {
+            "確認中…"
+        }
+        .into();
+        Some(self.sync_all_windows_effects())
+    }
+
+    pub fn available_tag(&self) -> Option<String> {
+        self.update
+            .release
+            .as_ref()
+            .filter(|r| r.available)
+            .map(|r| r.tag.clone())
+    }
+
+    pub fn finish_check(
+        &mut self,
+        result: Result<Option<crate::updater::Release>, String>,
+    ) -> Vec<PlatformEffect> {
+        self.update.busy = false;
+        match result {
+            Ok(release) => {
+                self.update.error.clear();
+                self.update.release = release;
+            }
+            Err(e) => self.update.error = e,
+        }
+        self.update.status = match self.available_tag() {
+            Some(tag) => format!("新しいバージョン {tag} が利用可能です"),
+            None if self.update.error.is_empty() => "最新のバージョンです".into(),
+            None => String::new(),
+        };
+        self.sync_all_windows_effects()
+    }
+
+    pub fn toggle_settings_pane(&mut self, w: WindowId) -> Vec<PlatformEffect> {
+        if self.sessions.get(&w).is_some_and(|s| s.settings_open) {
+            return self.close_settings_pane(w);
+        }
+        self.sessions
+            .entry(w)
+            .or_default()
+            .pending_delete_workspace_id = None;
+        let effects = self.dismiss_overlay(w);
+        self.sessions.entry(w).or_default().settings_open = true;
+        effects
+    }
+
+    pub fn close_settings_pane(&mut self, w: WindowId) -> Vec<PlatformEffect> {
+        self.sessions.entry(w).or_default().settings_open = false;
+        vec![PlatformEffect::SyncWindowUi { window_id: w }]
     }
 
     pub fn flush_dirty_state(&mut self) -> bool {
@@ -720,11 +821,13 @@ impl AppController {
     }
 
     fn apply_tab_transition(
+        &mut self,
         window_id: WindowId,
         workspace_id: Uuid,
         transition: TabTransition,
     ) -> Vec<PlatformEffect> {
         let mut effects = Vec::new();
+        self.sessions.entry(window_id).or_default().settings_open = false;
         if !transition.destroy_webviews.is_empty() {
             effects.push(PlatformEffect::DestroyWebViews {
                 window_id,
@@ -769,7 +872,7 @@ impl AppController {
         match transition_res {
             Ok(transition) => {
                 self.persist();
-                let mut effects = Self::apply_tab_transition(window_id, ws_id, transition);
+                let mut effects = self.apply_tab_transition(window_id, ws_id, transition);
                 if url.is_none() {
                     effects.push(PlatformEffect::FocusAddressBar { window_id });
                 }
@@ -806,7 +909,7 @@ impl AppController {
             return Vec::new();
         };
         self.persist();
-        Self::apply_tab_transition(window_id, ws_id, transition)
+        self.apply_tab_transition(window_id, ws_id, transition)
     }
 
     pub fn close_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
@@ -829,7 +932,7 @@ impl AppController {
             return Vec::new();
         };
         self.persist();
-        Self::apply_tab_transition(window_id, ws_id, transition)
+        self.apply_tab_transition(window_id, ws_id, transition)
     }
 
     pub fn close_active_tab(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
@@ -1058,7 +1161,7 @@ impl AppController {
             return Vec::new();
         };
         self.persist();
-        let mut effects = Self::apply_tab_transition(window_id, ws_id, transition);
+        let mut effects = self.apply_tab_transition(window_id, ws_id, transition);
         effects.push(PlatformEffect::FocusAddressBar { window_id });
         effects
     }
@@ -1087,7 +1190,7 @@ impl AppController {
             return Vec::new();
         };
         self.persist();
-        Self::apply_tab_transition(window_id, ws_id, transition)
+        self.apply_tab_transition(window_id, ws_id, transition)
     }
 
     pub fn open_link_in_tab_stack(
@@ -1114,7 +1217,7 @@ impl AppController {
         match transition_res {
             Ok(transition) => {
                 self.persist();
-                Self::apply_tab_transition(window_id, ws_id, transition)
+                self.apply_tab_transition(window_id, ws_id, transition)
             }
             Err(err) => {
                 self.set_window_notice(
@@ -1161,6 +1264,7 @@ impl AppController {
         }
         if let Some(session) = self.sessions.get_mut(&window_id) {
             session.status_notice = None;
+            session.settings_open = false;
             if session.overlay == ActiveOverlay::VaultCandidatePopover {
                 session.overlay = ActiveOverlay::None;
             }
@@ -1342,6 +1446,9 @@ impl AppController {
 
     pub fn dismiss_overlay(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
         if let Some(session) = self.sessions.get_mut(&window_id) {
+            if session.overlay == ActiveOverlay::None && session.settings_open {
+                return self.close_settings_pane(window_id);
+            }
             if session.pending_delete_workspace_id.is_some() {
                 session.pending_delete_workspace_id = None;
             } else {
@@ -2063,6 +2170,21 @@ impl AppController {
             .map_or_default(|list| list.into_iter().map(|m| m.item.cipher_id.clone()).collect())
     }
 
+    fn settings_model(
+        &self,
+        session: &WindowUiSession,
+        folder: Option<&str>,
+    ) -> SettingsPaneViewModel {
+        SettingsPaneViewModel {
+            version: format!("v{}", crate::version()),
+            preferred_folder: folder.unwrap_or_default().into(),
+            update_primary: session.settings_open
+                && self.available_tag().is_some()
+                && session.overlay == ActiveOverlay::None,
+            ..self.update.clone()
+        }
+    }
+
     pub fn build_window_view_model(
         &self,
         window_id: WindowId,
@@ -2080,8 +2202,14 @@ impl AppController {
             .candidates_for_url(&active_tab.url, ws.preferred_vault_folder())
             .unwrap_or_default();
 
-        let vault_ctrl =
-            resolve_vault_toolbar_control(self.vault.is_unlocked(), matched.len(), session.overlay);
+        let hamburger_update_highlight = self.available_tag().is_some();
+        let settings = self.settings_model(session, ws.preferred_vault_folder());
+        let vault_ctrl = resolve_vault_toolbar_control(
+            self.vault.is_unlocked(),
+            matched.len(),
+            session.overlay,
+            settings.update_primary,
+        );
         let (layout, stacks, stack_rails, sidebar_rows, tabs) = Self::build_sidebar_projection(
             ws,
             content_width,
@@ -2133,7 +2261,10 @@ impl AppController {
             address_rect: layout.address_bar.into(),
             vault_rect: layout.vault_button.into(),
             vault_manage_rect: layout.vault_manage_button.map(Into::into),
-            theme_rect: layout.theme_button.into(),
+            settings_open: session.settings_open,
+            settings,
+            hamburger_update_highlight,
+            hamburger_rect: layout.hamburger_button.into(),
             workspace_select_rect: layout.workspace_select_button.into(),
             workspace_add_rect: layout.workspace_add_button.into(),
             tabs_viewport_rect: layout.tabs_viewport_rect.into(),
@@ -3469,5 +3600,96 @@ mod tests {
         let vm_after_explicit_close = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
         assert_eq!(vm_after_explicit_close.tabs.len(), 2);
         assert!(vm_after_explicit_close.pinned_divider_rect.is_none());
+    }
+
+    #[test]
+    fn settings_navigation_and_update() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        c.create_and_open_workspace(w, "Work", None);
+        let vm =
+            |ctrl: &AppController, id| ctrl.build_window_view_model(id, 800., 560.).expect("vm");
+        let first = TabId(Uuid::parse_str(&vm(&c, w).active_tab_id).expect("id"));
+        c.toggle_settings_pane(w);
+        let effects = c.finish_check(Ok(Some(crate::updater::Release {
+            tag: "v9.9.0".into(),
+            available: true,
+            notes: crate::updater::ReleaseNotesEntry {
+                text: "notes".into(),
+                updated: String::new(),
+            },
+        })));
+        for id in [w, WindowId(2)] {
+            assert!(
+                effects.contains(&PlatformEffect::SyncWindowUi { window_id: id })
+                    && vm(&c, id).hamburger_update_highlight,
+                "sync all"
+            );
+        }
+        assert!(
+            vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "secondary",
+            "only update primary"
+        );
+        c.open_overlay(w, ActiveOverlay::WorkspaceSheet);
+        assert!(
+            !vm(&c, w).settings.update_primary && vm(&c, w).vault.tier == "secondary",
+            "only sheet primary"
+        );
+        c.dismiss_overlay(w);
+        assert!(vm(&c, w).settings_open, "sheet dismissed first");
+        c.dismiss_overlay(w);
+        assert!(!vm(&c, w).settings_open, "escape");
+        c.toggle_settings_pane(w);
+        c.close_settings_pane(w);
+        assert!(!vm(&c, w).settings_open, "close");
+        c.toggle_settings_pane(w);
+        c.select_tab(w, first);
+        assert!(!vm(&c, w).settings_open, "same tab");
+        c.toggle_settings_pane(w);
+        c.open_new_tab(w, None);
+        assert!(!vm(&c, w).settings_open, "new tab");
+        c.toggle_settings_pane(w);
+        c.select_tab(w, first);
+        assert!(
+            !vm(&c, w).settings_open && vm(&c, w).active_tab_id == first.to_string(),
+            "other tab"
+        );
+
+        c.create_stack_from_tab(w, first);
+        let stack = TabStackId(Uuid::parse_str(&vm(&c, w).stacks[0].id).expect("stack"));
+        c.toggle_settings_pane(w);
+        c.open_new_tab_in_stack(w, stack);
+        assert!(
+            !vm(&c, w).settings_open && vm(&c, w).active_tab_id != first.to_string(),
+            "stack tab"
+        );
+        assert!(
+            c.begin_update(true).is_some() && c.begin_update(true).is_none(),
+            "no double install"
+        );
+        c.finish_check(Err("error".into()));
+        c.toggle_settings_pane(w);
+        let model = vm(&c, w);
+        assert!(
+            model.settings.update_primary
+                && !model.settings.busy
+                && model.settings.status.contains("v9.9.0"),
+            "retry with release details"
+        );
+
+        let relative_ctrl = AppController::new_in_memory(
+            PathBuf::from("profiles/custom-state.json"),
+            SystemAppearance::Dark,
+        );
+        let args = relative_ctrl.restart_cli_args().expect("restart args");
+        assert_eq!(args[0], "--state", "forwards --state flag");
+        assert!(
+            std::path::Path::new(&args[1]).is_absolute()
+                && args[1].ends_with("profiles/custom-state.json"),
+            "absolutizes relative custom state path for self-update relaunch"
+        );
     }
 }

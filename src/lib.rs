@@ -9,6 +9,7 @@ pub mod tabs;
 pub mod theme;
 pub mod totp;
 pub mod ui_state;
+pub mod updater;
 pub mod url_input;
 pub mod vaultwarden;
 pub mod workspace;

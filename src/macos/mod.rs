@@ -22,6 +22,7 @@ use crate::{
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{ActiveOverlay, KeyModifiers, resolve_shortcut},
+    updater::{BASE, Release, Staged, Updater, UpdaterError},
     url_input::sanitize_navigable_url,
     vaultwarden::{SecretString, VaultError, VaultwardenVault},
     workspace::{WindowId, WindowRect},
@@ -33,6 +34,12 @@ const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
 // `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
+    fn ss_macos_dispatch_update();
+    fn ss_macos_quit_for_update();
+    fn ss_macos_set_background_smoke_mode(enabled: bool);
+    fn ss_macos_frontmost_app_pid() -> i32;
+    fn ss_macos_focus_changes() -> u32;
+    fn ss_macos_settings_probe(win: u64, action: u32) -> bool;
     pub(crate) fn ss_macos_app_init() -> bool;
     pub(crate) fn ss_macos_app_run();
     pub(crate) fn ss_macos_app_teardown();
@@ -307,9 +314,16 @@ pub(crate) fn take_owned_cstring(ptr: *mut c_char) -> Option<String> {
     Some(text)
 }
 
-pub fn run_native_app(state_path: PathBuf, smoke_capture_png: Option<&Path>) -> Result<(), String> {
+pub fn run_native_app(
+    state_path: PathBuf,
+    smoke_capture_png: Option<&Path>,
+    background: bool,
+) -> Result<(), String> {
     // SAFETY: Main thread initialization of `NSApplication` and menus before entering the run loop.
-    let initialized = unsafe { ss_macos_app_init() };
+    let initialized = unsafe {
+        ss_macos_set_background_smoke_mode(background);
+        ss_macos_app_init()
+    };
     if !initialized {
         return Err("failed to initialize macOS NSApplication (WindowServer unavailable)".into());
     }
@@ -327,6 +341,9 @@ pub fn run_native_app(state_path: PathBuf, smoke_capture_png: Option<&Path>) -> 
     let boot_effects =
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
+    if !background || std::env::var_os("STARSTREAM_UPDATE_BASE_URL").is_some() {
+        start_update(false);
+    }
 
     if let Some(capture_cstr) = smoke_capture_png
         .filter(|p| !p.as_os_str().is_empty())
@@ -666,6 +683,10 @@ pub extern "C" fn ss_rust_on_system_appearance_changed(is_dark: bool) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
     let wid = WindowId(win_id);
+    if matches!(action_code, 11 | 12) {
+        start_update(action_code == 12);
+        return;
+    }
     let effects = with_controller_mut(|ctrl| match action_code {
         1 => ctrl.navigate_back(wid),
         2 => ctrl.navigate_forward(wid),
@@ -673,7 +694,9 @@ pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
         4 => ctrl.open_overlay(wid, ActiveOverlay::WorkspaceSheet),
         5 => ctrl.trigger_vault_primary_action(wid),
         6 => ctrl.open_vault_manage_or_unlock_sheet(wid),
-        7 => ctrl.cycle_theme_mode(),
+        7 => ctrl.toggle_settings_pane(wid),
+        10 => ctrl.close_settings_pane(wid),
+        13 => ctrl.lock_vault(Some(wid)),
         8 => ctrl.open_new_tab(wid, None),
         9 => ctrl.clear_window_notice(wid),
         _ => Vec::new(),
@@ -1090,4 +1113,128 @@ pub extern "C" fn ss_rust_on_autofill_finished(
         with_controller_mut(|ctrl| ctrl.record_autofill_report(WindowId(win_id), &report))
             .unwrap_or_default();
     execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_settings_save(win: u64, name: *const c_char, folder: *const c_char) {
+    let w = WindowId(win);
+    let name = cstr_to_str(name).unwrap_or("").trim();
+    let folder = cstr_to_str(folder)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    execute_effects(
+        with_controller_mut(|c| {
+            let Some(id) = c.persisted().registry.workspace_for_window(w) else {
+                return Vec::new();
+            };
+            c.configure_workspace(id, name, folder).unwrap_or_else(|_| {
+                c.set_window_notice(
+                    w,
+                    StatusTone::Danger,
+                    "Workspace 名を確認してください。".into(),
+                );
+                vec![PlatformEffect::SyncWindowUi { window_id: w }]
+            })
+        })
+        .unwrap_or_default(),
+    );
+}
+
+enum UpdateResult {
+    Checked(Option<Release>),
+    Prepared(Staged),
+}
+static UPDATE_RESULT: Mutex<Option<Result<UpdateResult, UpdaterError>>> = Mutex::new(None);
+#[derive(Clone)]
+struct ProbeUpdate {
+    base: String,
+    exe: PathBuf,
+    marker: PathBuf,
+}
+thread_local! {
+    static PROBE_UPDATE: RefCell<Option<ProbeUpdate>> = const { RefCell::new(None) };
+    static PROBE_CHILD: RefCell<Option<std::process::Child>> = const { RefCell::new(None) };
+}
+fn start_update(install: bool) {
+    let Some(Some(effects)) = with_controller_mut(|c| c.begin_update(install)) else {
+        return;
+    };
+    execute_effects(effects);
+    let tag = with_controller(AppController::available_tag).flatten();
+    let probe = PROBE_UPDATE.with_borrow(Clone::clone);
+    thread::spawn(move || {
+        let result = (|| {
+            let base = probe.as_ref().map_or_else(
+                || std::env::var("STARSTREAM_UPDATE_BASE_URL").unwrap_or_else(|_| BASE.into()),
+                |p| p.base.clone(),
+            );
+            let updater = Updater::new(&base)?;
+            if let Some(tag) = tag {
+                let exe = probe.map_or_else(std::env::current_exe, |p| Ok(p.exe))?;
+                updater.stage(&exe, &tag).map(UpdateResult::Prepared)
+            } else {
+                updater
+                    .check_for_updates(crate::version())
+                    .map(UpdateResult::Checked)
+            }
+        })();
+        if let Ok(mut slot) = UPDATE_RESULT.lock() {
+            *slot = Some(result);
+        }
+        // SAFETY: This bridge only schedules a callback on the main queue.
+        unsafe {
+            ss_macos_dispatch_update();
+        }
+    });
+}
+
+fn restart(prepared: Staged) -> Result<(), String> {
+    let restart_args = with_controller_mut(|c| {
+        c.flush_pending_save()?;
+        c.restart_cli_args()
+    })
+    .ok_or("ウィンドウがありません。")??;
+    if let Some(probe) = PROBE_UPDATE.with_borrow(Clone::clone) {
+        let mut parent = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        parent.wait().map_err(|e| e.to_string())?;
+        let child = prepared
+            .restart(
+                parent.id(),
+                true,
+                &[
+                    "--smoke-background",
+                    probe.marker.to_str().ok_or("invalid path")?,
+                    &restart_args[0],
+                    &restart_args[1],
+                ],
+            )
+            .map_err(|e| e.message().to_owned())?;
+        PROBE_CHILD.set(Some(child));
+    } else {
+        let arg_refs = [restart_args[0].as_str(), restart_args[1].as_str()];
+        let _helper = prepared
+            .restart(std::process::id(), false, &arg_refs)
+            .map_err(|e| e.message().to_owned())?;
+        // SAFETY: Replacement is ready and state is durable. Callback runs on the main queue.
+        unsafe {
+            ss_macos_quit_for_update();
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_update_ready() {
+    let Some(result) = UPDATE_RESULT.lock().ok().and_then(|mut r| r.take()) else {
+        return;
+    };
+    let outcome = match result {
+        Ok(UpdateResult::Checked(release)) => Ok(release),
+        Ok(UpdateResult::Prepared(staged)) => restart(staged).map(|()| None),
+        Err(e) => Err(e.message().into()),
+    };
+    execute_effects(with_controller_mut(|c| c.finish_check(outcome)).unwrap_or_default());
 }

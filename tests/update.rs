@@ -1,0 +1,103 @@
+use starstream_browser::updater::*;
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+};
+
+#[test]
+fn check_and_stage_on_loopback() {
+    let socket = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!(
+        "http://{}/miyabisun/starstream-browser",
+        socket.local_addr().expect("addr")
+    );
+    let server = std::thread::spawn(move || {
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let atom = r#"<entry><id>repo/v9.9.0</id><content type="html">&lt;p&gt;Fixed&lt;/p&gt;</content></entry>"#;
+        for index in 0..10 {
+            let (mut stream, _) = socket.accept().expect("accept");
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            while reader.read_line(&mut req).expect("request") > 2 {}
+            let path = match index {
+                1 | 8 => ".atom".into(),
+                2 | 4 | 9 => format!("/download/v9.9.0/{BIN_ASSET}.sha256"),
+                3 | 5 => format!("/download/v9.9.0/{BIN_ASSET}"),
+                _ => "/latest".into(),
+            };
+            assert!(
+                req.contains("Chrome/")
+                    && req.starts_with(&format!(
+                        "GET /miyabisun/starstream-browser/releases{path} HTTP/"
+                    )),
+                "unexpected request {req}"
+            );
+            let (status, body) = match index {
+                0 | 7 => (
+                    "302 Found\r\nLocation: /miyabisun/starstream-browser/releases/tag/v9.9.0",
+                    String::new(),
+                ),
+                1 => ("200 OK", atom.into()),
+                2 => ("200 OK", format!("{}  {BIN_ASSET}\n", "0".repeat(64))),
+                4 => ("200 OK", format!("{digest}  {BIN_ASSET}\n")),
+                6 => ("404 Not Found", String::new()),
+                8 | 9 => (
+                    "307 Temporary Redirect\r\nLocation: https://api.github.com/forbidden",
+                    String::new(),
+                ),
+                _ => ("200 OK", "abc".into()),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("respond");
+        }
+    });
+    let client = Updater::new(&base).expect("client");
+    let release = client
+        .check_for_updates("0.1.1")
+        .expect("check")
+        .expect("release");
+    assert!(
+        release.available && release.notes.text == "Fixed",
+        "parsed release"
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let bin = dir.path().join("old");
+    fs::write(&bin, "old").expect("old");
+    assert!(
+        matches!(
+            client.stage(&bin, &release.tag),
+            Err(UpdaterError::ChecksumMismatch)
+        ),
+        "reject corruption"
+    );
+    assert_eq!(
+        fs::read_dir(dir.path()).expect("files").count(),
+        1,
+        "cleaned"
+    );
+    let staged = client.stage(&bin, &release.tag).expect("stage");
+    assert_eq!(fs::read(staged.path()).expect("asset"), b"abc", "verified");
+    assert_eq!(fs::read(&bin).expect("original"), b"old", "still running");
+    assert!(
+        client.check_for_updates("1.0.0").expect("404").is_none(),
+        "no release"
+    );
+    assert_eq!(
+        client.check_for_updates("0.1.1"),
+        Err(UpdaterError::ForbiddenApiHost),
+        "reject Atom redirect"
+    );
+    assert!(
+        matches!(
+            client.stage(&bin, &release.tag),
+            Err(UpdaterError::ForbiddenApiHost)
+        ),
+        "reject checksum redirect"
+    );
+    server.join().expect("server");
+}
