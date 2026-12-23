@@ -1737,6 +1737,11 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
     }
     super::ss_rust_on_window_focused(first.0);
     shutdown_smoke_windows();
+    let cold = [
+        format!("{}/login?cold=1", env.origin_a),
+        format!("{}/login?cold=2", env.origin_a),
+    ];
+    send_external_urls(&cold)?;
     let ctrl = AppController::load_from_disk(path, SystemAppearance::Dark);
     install_runtime(ctrl, Some(env.pb_cstr.clone()), true);
     execute_effects(
@@ -1765,7 +1770,79 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
             ));
         }
     }
+    // SAFETY: The restored windows are ready for queued main-thread delegate callbacks.
+    unsafe { super::ss_macos_runtime_ready() };
+    verify_external_batch(third, &cold)?;
+    verify_live_links(env, second, other)
+}
+
+unsafe extern "C" {
+    fn ss_macos_smoke_open_urls(json: *const std::ffi::c_char) -> bool;
+}
+
+fn send_external_urls(urls: &[impl AsRef<str>]) -> Result<(), String> {
+    let strings = urls.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    let json = CString::new(serde_json::to_vec(&strings).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: The delegate consumes the JSON synchronously on the main thread.
+    if !unsafe { ss_macos_smoke_open_urls(json.as_ptr()) } {
+        return Err("delegate rejected smoke URLs".into());
+    }
     Ok(())
+}
+
+fn verify_external_batch(w: WindowId, urls: &[String; 2]) -> Result<(), String> {
+    wait_until_loaded(w, 4000);
+    let vm = update_view(w)?;
+    let active = CString::new(vm.active_tab_id).map_err(|e| e.to_string())?;
+    // SAFETY: Main-thread synchronous lookup with a valid tab identifier.
+    let live = take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(w.0, active.as_ptr()) });
+    if vm.settings_open
+        || live.as_deref() != Some(urls[1].as_str())
+        || !vm
+            .tabs
+            .into_iter()
+            .map(|t| t.url)
+            .collect::<Vec<_>>()
+            .ends_with(urls)
+    {
+        return Err(format!("external URL order or active view mismatch in {w}"));
+    }
+    Ok(())
+}
+
+fn verify_live_links(env: &SmokeEnv, w: WindowId, workspace: Uuid) -> Result<(), String> {
+    super::ss_rust_on_window_focused(w.0);
+    settings_probe(w, 1)?;
+    let before = update_view(w)?;
+    send_external_urls(&["javascript:void(0)", "file:///tmp/a", "data:,x"])?;
+    let after = update_view(w)?;
+    check_binding(w, workspace, 3)?;
+    if !before.settings_open || !after.settings_open || before.tabs != after.tabs {
+        return Err("unsafe delegate URL changed tabs or settings".into());
+    }
+    let batch = |phase: &str| {
+        [
+            format!("{}/login?{phase}=1", env.origin_a),
+            format!("{}/login?{phase}=2", env.origin_a),
+        ]
+    };
+    let live = batch("live");
+    send_external_urls(&live)?;
+    verify_external_batch(w, &live)?;
+    for id in [WindowId(1), WindowId(3), w] {
+        // SAFETY: Exercise the normal AppKit close callback on a background window.
+        unsafe { ss_macos_window_perform_close(id.0) };
+        pump_ms(100);
+    }
+    // SAFETY: Main-thread native registry query.
+    if unsafe { ss_macos_open_window_count() } != 0 {
+        return Err("external reopen fixture still has windows".into());
+    }
+    let reopened = batch("reopened");
+    send_external_urls(&reopened)?;
+    check_binding(WindowId(4), workspace, 1)?;
+    verify_external_batch(WindowId(4), &reopened)
 }
 
 unsafe extern "C" {
@@ -4526,6 +4603,21 @@ fn prepare_packaged_bundle_and_bare_binary(
         }
     }
 
+    for (key, expected) in [
+        ("CFBundleURLTypes.0.CFBundleURLSchemes", ["http", "https"]),
+        (
+            "CFBundleDocumentTypes.0.LSItemContentTypes",
+            ["public.html", "public.xhtml"],
+        ),
+    ] {
+        let json = run_checked_cmd(
+            "/usr/bin/plutil",
+            &["-extract", key, "json", "-o", "-", plist_str],
+        )?;
+        if serde_json::from_slice::<Vec<String>>(&json).map_err(|e| e.to_string())? != expected {
+            return Err(format!("invalid Info.plist array for {key}"));
+        }
+    }
     let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle path")?;
     let _ = run_checked_cmd(
         "/usr/bin/codesign",
@@ -5236,6 +5328,35 @@ fn verify_search_settings(w: WindowId, env: &SmokeEnv) -> Result<(), String> {
     settings_probe(w, 17)
 }
 
+fn verify_default_browser(w: WindowId) -> Result<(), String> {
+    for action in 23..=25 {
+        settings_probe(w, action)?;
+        let start = Instant::now();
+        let settings = loop {
+            let model = update_view(w)?.settings;
+            if !model.default_browser.busy {
+                break model;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                return Err("browser request timed out".into());
+            }
+        };
+        match action {
+            23 => settings_probe(w, 28)?,
+            24 => {
+                settings_probe(w, 22)?;
+                if !settings.default_browser.error.is_empty() {
+                    return Err("cancel reported as failure".into());
+                }
+            }
+            _ => settings_probe(w, 26)?,
+        }
+    }
+    settings_probe(w, 21)?;
+    settings_probe(w, 27)?;
+    settings_probe(w, 29)
+}
+
 fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let windows = with_controller(AppController::open_window_ids).unwrap_or_default();
     if windows.len() < 2 {
@@ -5244,6 +5365,7 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     for id in windows {
         settings_probe(id, 0)?;
     }
+    settings_probe(w, 20)?;
     for (i, name) in ["sumi", "yuki"].into_iter().enumerate() {
         if i == 0 {
             super::ss_rust_on_menu_theme(0);
@@ -5274,10 +5396,17 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
             verify_chrome(w, width, height, false)?;
             settings_probe(w, 17)?;
             capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
+            settings_probe(w, 22)?;
+            capture_png(
+                w,
+                env,
+                &format!("{name}-settings-default-browser-{suffix}.png"),
+            )?;
             settings_probe(w, 18)?;
             capture_png(w, env, &format!("{name}-settings-bitwarden-{suffix}.png"))?;
         }
     }
+    verify_default_browser(w)?;
     // The matrix ends at the minimum window size with Settings open.
     execute_effects(
         with_controller_mut(|c| c.open_overlay(w, ActiveOverlay::WorkspaceSheet))

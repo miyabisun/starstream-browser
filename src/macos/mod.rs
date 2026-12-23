@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 use crate::{
     autofill::{autofill_function_body, parse_autofill_report_json},
     controller::{
-        AppController, PlatformEffect, StatusTone, VaultConnectionMode, VaultSessionStore,
-        WebViewStateUpdate,
+        AppController, DefaultBrowserState, PlatformEffect, StatusTone, VaultConnectionMode,
+        VaultSessionStore, WebViewStateUpdate,
     },
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
@@ -37,6 +37,10 @@ const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
 // `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
+    fn ss_macos_query_default_browser() -> u32;
+    fn ss_macos_request_set_default_browser();
+    fn ss_macos_activate_window(id: u64);
+    fn ss_macos_runtime_ready();
     fn ss_macos_hardware_uuid(out_uuid: *mut u8) -> bool;
     fn ss_macos_session_load(
         service: *const c_char,
@@ -486,9 +490,12 @@ pub fn run_native_app(
     }
     install_runtime(controller, None, false);
 
+    ss_rust_refresh_default_browser();
     let boot_effects =
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default();
     execute_effects(boot_effects);
+    // SAFETY: All restored windows are installed before delegate delivery resumes.
+    unsafe { ss_macos_runtime_ready() };
     start_async_vault_restore();
     if !background || std::env::var_os("STARSTREAM_UPDATE_BASE_URL").is_some() {
         start_update(false);
@@ -534,6 +541,14 @@ fn execute_checked_effects(effects: Vec<PlatformEffect>) -> Result<(), String> {
 
 fn execute_single_effect(effect: PlatformEffect) -> Result<(), String> {
     match effect {
+        PlatformEffect::ActivateWindow { window_id } => {
+            // SAFETY: Main-thread lookup by window ID.
+            unsafe { ss_macos_activate_window(window_id.0) };
+        }
+        PlatformEffect::RequestSetDefaultBrowser => {
+            // SAFETY: AppKit handles the asynchronous request on the main thread.
+            unsafe { ss_macos_request_set_default_browser() };
+        }
         PlatformEffect::CreateWindow {
             window_id,
             workspace_id,
@@ -851,9 +866,45 @@ pub extern "C" fn ss_rust_on_system_appearance_changed(is_dark: bool) {
     execute_effects(effects);
 }
 
+fn default_browser_state() -> DefaultBrowserState {
+    // SAFETY: Synchronous NSWorkspace lookup on the main thread.
+    match unsafe { ss_macos_query_default_browser() } {
+        1 => DefaultBrowserState::NotDefault,
+        2 => DefaultBrowserState::Default,
+        _ => DefaultBrowserState::Unavailable,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_refresh_default_browser() {
+    let state = default_browser_state();
+    execute_effects(
+        with_controller_mut(|c| c.set_default_browser_state(state)).unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_default_browser_request_finished(error: *const c_char) {
+    let state = default_browser_state();
+    let message = cstr_to_str(error).map(str::to_owned);
+    execute_effects(
+        with_controller_mut(|c| c.finish_set_default_browser(state, message)).unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_open_external_url(url: *const c_char) {
+    if let Some(url) = cstr_to_str(url) {
+        execute_effects(with_controller_mut(|c| c.open_external_url(url)).unwrap_or_default());
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
     let wid = WindowId(win_id);
+    if action_code == 7 {
+        ss_rust_refresh_default_browser();
+    }
     if matches!(action_code, 11 | 12) {
         start_update(action_code == 12);
         return;
@@ -868,6 +919,7 @@ pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
         7 => ctrl.toggle_settings_pane(wid),
         10 => ctrl.close_settings_pane(wid),
         13 => ctrl.lock_vault(Some(wid)),
+        14 => ctrl.request_set_default_browser(wid),
         8 => ctrl.open_new_tab(wid, None),
         9 => ctrl.clear_window_notice(wid),
         _ => Vec::new(),

@@ -148,6 +148,9 @@ extern void ss_rust_on_window_focused(uint64_t win_id);
 extern void ss_rust_on_window_closed(uint64_t win_id);
 extern void ss_rust_on_window_resized(uint64_t win_id, double x, double y, double w, double h);
 extern void ss_rust_on_system_appearance_changed(bool is_dark);
+extern void ss_rust_refresh_default_browser(void);
+extern void ss_rust_on_default_browser_request_finished(const char *error);
+extern void ss_rust_on_open_external_url(const char *url);
 extern void ss_rust_on_toolbar_action(uint64_t win_id, uint32_t action_code);
 extern void ss_rust_on_address_submitted(uint64_t win_id, const char *raw_text);
 extern void ss_rust_on_tab_selected(uint64_t win_id, const char *tab_uuid);
@@ -246,6 +249,7 @@ enum {
     SSToolbarActionNewTab = 8,
     SSToolbarActionDismissNotice = 9,
     SSToolbarActionVaultLock = 13,
+    SSToolbarActionSetDefaultBrowser = 14,
 };
 
 // Unified 24x24 vector icon dictionary (`2px` stroke, round cap/join, `currentColor`).
@@ -1666,6 +1670,9 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
 @end
 
 @interface SSSettingsPaneView : SSFlippedView
+@property(nonatomic,strong) SSButton *browserButton;
+@property(nonatomic,strong) NSTextField *browserStatus;
+@property(nonatomic,strong) NSTextField *browserError;
 @property(nonatomic,strong) NSButton *persistSession;
 @property(nonatomic,strong) SSButton *closeButton;
 @property(nonatomic,strong) SSButton *updateButton;
@@ -1832,6 +1839,38 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
                 SSInputBoxView *box = weakPane.searchBox;
                 if (box) box.onSubmit(box.textField.stringValue);
             }];
+    }
+
+    y += h+24;
+    NSString *browserState = settings[@"default_browser_state"];
+    BOOL canSet = [browserState isEqual:@"NotDefault"];
+    BOOL pending = [settings[@"default_browser_busy"] boolValue];
+    NSString *browserText = canSet ? @"現在、デフォルトのブラウザに設定されていません。" :
+        [browserState isEqual:@"Default"] ? @"デフォルトのブラウザに設定されています。" :
+        @"Starstream.app から起動するとデフォルトのブラウザに設定できます。";
+    self.browserStatus = ssMakeWrappingLabel(NSMakeRect(20,46,inner,20),browserText,14,NSFontWeightRegular,p.onSurface);
+    self.browserButton = nil;
+    self.browserError = nil;
+    NSString *browserError = settings[@"default_browser_error"];
+    if (browserError.length) {
+        self.browserError = ssMakeWrappingLabel(NSMakeRect(20,0,inner,20),browserError,14,NSFontWeightMedium,p.danger);
+    }
+    h = 46;
+    NSArray *labels = self.browserError ? @[self.browserStatus,self.browserError] : @[self.browserStatus];
+    for (NSTextField *label in labels) {
+        CGFloat lines = ceil([label.cell cellSizeForBounds:NSMakeRect(0,0,inner,CGFLOAT_MAX)].height)+4;
+        label.frame = NSMakeRect(20,h,inner,lines);
+        h += lines+8;
+    }
+    h += canSet ? 58 : 12;
+    card = [self card:@"デフォルトブラウザ" frame:NSMakeRect(x,y,w,h)];
+    [card addSubview:self.browserStatus];
+    if (self.browserError) [card addSubview:self.browserError];
+    if (canSet) {
+        self.browserButton = [self button:pending ? @"確認中…" : @"デフォルトに設定" in:card
+            frame:NSMakeRect(20,h-54,168,34) tier:SSButtonTierSecondary
+            action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionSetDefaultBrowser); }];
+        self.browserButton.enabled = !pending;
     }
 
     y += h+24;
@@ -5511,7 +5550,109 @@ static void ssTeardownAllWindowsAndObservers(void) {
     gAppDelegate = nil;
 }
 
+static BOOL gRuntimeReady;
+static NSMutableArray<NSString *> *gPendingExternalURLs;
+
+void ss_macos_runtime_ready(void) {
+    gRuntimeReady = YES;
+    NSArray *pending = gPendingExternalURLs;
+    gPendingExternalURLs = nil;
+    for (NSString *url in pending) ss_rust_on_open_external_url(url.UTF8String);
+}
+
+void ss_macos_activate_window(uint64_t wid) {
+    if (gBackgroundSmokeMode) return;
+    NSWindow *window = gWindows[@(wid)].window;
+    if (!window) return;
+    [window makeKeyAndOrderFront:nil];
+    [NSApp activate];
+}
+
+typedef NS_ENUM(uint32_t, SSBrowserState) {
+    SSBrowserUnavailable, SSBrowserNotDefault, SSBrowserDefault
+};
+
+static NSNumber *gSmokeBrowserState;
+static SSBrowserState gSmokeBrowserResult = SSBrowserDefault;
+static NSError *gSmokeBrowserError;
+static NSUInteger gSmokeBrowserRequests;
+
+static BOOL ssHandlesWebURL(NSURL *bundle, NSString *url) {
+    NSURL *handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:[NSURL URLWithString:url]];
+    if (!handler) return NO;
+    if ([handler.URLByResolvingSymlinksInPath.standardizedURL
+            isEqual:bundle.URLByResolvingSymlinksInPath.standardizedURL]) return YES;
+    NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
+    return identifier.length && [identifier isEqual:[NSBundle bundleWithURL:handler].bundleIdentifier];
+}
+
+static SSBrowserState ssQueryDefaultBrowserState(void) {
+    if (gBackgroundSmokeMode && gSmokeBrowserState) return gSmokeBrowserState.unsignedIntValue;
+    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+    if (![bundle.pathExtension.lowercaseString isEqual:@"app"]) return SSBrowserUnavailable;
+    BOOL http = ssHandlesWebURL(bundle, @"http://example.com");
+    BOOL https = ssHandlesWebURL(bundle, @"https://example.com");
+    return http && https ? SSBrowserDefault : SSBrowserNotDefault;
+}
+
+uint32_t ss_macos_query_default_browser(void) {
+    return ssQueryDefaultBrowserState();
+}
+
+static void ssFinishBrowserRequest(NSError *error) {
+    BOOL cancelled = ([error.domain isEqual:NSCocoaErrorDomain] && error.code == NSUserCancelledError)
+        || error.code == -128;
+    BOOL failed = error && !cancelled;
+    ss_rust_on_default_browser_request_finished(failed ? "デフォルトのブラウザに設定できませんでした。" : NULL);
+}
+
+static void ssRequestBrowserScheme(NSURL *bundle, NSString *scheme) {
+    [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:bundle toOpenURLsWithScheme:scheme
+        completionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!error && [scheme isEqual:@"http"] &&
+                    ssQueryDefaultBrowserState() != SSBrowserDefault &&
+                    !ssHandlesWebURL(bundle, @"https://example.com")) {
+                    ssRequestBrowserScheme(bundle, @"https");
+                    return;
+                }
+                ssFinishBrowserRequest(error);
+            });
+        }];
+}
+
+void ss_macos_request_set_default_browser(void) {
+    if (gBackgroundSmokeMode) {
+        gSmokeBrowserRequests++;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gSmokeBrowserState = @(gSmokeBrowserResult);
+            ssFinishBrowserRequest(gSmokeBrowserError);
+        });
+        return;
+    }
+    if (ssQueryDefaultBrowserState() != SSBrowserNotDefault) {
+        ssFinishBrowserRequest(nil);
+        return;
+    }
+    ssRequestBrowserScheme(NSBundle.mainBundle.bundleURL, @"http");
+}
+
 @implementation SSAppDelegate
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    ss_rust_refresh_default_browser();
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    for (NSURL *url in urls) {
+        NSString *raw = url.absoluteString;
+        if (!raw.length) continue;
+        if (gRuntimeReady) ss_rust_on_open_external_url(raw.UTF8String);
+        else [gPendingExternalURLs addObject:raw];
+    }
+}
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
@@ -5786,6 +5927,8 @@ bool ss_macos_app_init(void) {
         gAppLoopRunning = NO;
         ssTeardownAllWindowsAndObservers();
         gWindows = [NSMutableDictionary dictionary];
+        gRuntimeReady = NO;
+        gPendingExternalURLs = [NSMutableArray array];
         gAppDelegate = [[SSAppDelegate alloc] init];
         [NSApp setDelegate:gAppDelegate];
         ssBuildMainMenu(gAppDelegate);
@@ -6930,7 +7073,8 @@ static BOOL ssCheckPageKeyViewLoop(SSBrowserWindowController *ctrl, BOOL setting
     } while (view != menu);
     if (menu.previousKeyView != ctrl.downloadsButton ||
         ![visited containsObject:ctrl.workspaceSelectButton]) return NO;
-    if (settingsOpen && (![visited containsObject:pane.persistSession] ||
+    if (settingsOpen && ((pane.browserButton.enabled && ![visited containsObject:pane.browserButton]) ||
+                         ![visited containsObject:pane.persistSession] ||
                          ![visited containsObject:pane.nameBox.textField] ||
                          ![visited containsObject:pane.folderBox.textField] ||
                          ![ctrl.workspaceSelectButton.previousKeyView isDescendantOf:pane])) return NO;
@@ -7295,11 +7439,74 @@ void ss_macos_set_background_smoke_mode(bool enabled) {
 
 uint32_t ss_macos_focus_changes(void) { return gFocusChanges; }
 
+bool ss_macos_smoke_open_urls(const char *json) {
+    if (!gBackgroundSmokeMode || !json || !gAppDelegate) return false;
+    NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+    NSArray *strings = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![strings isKindOfClass:NSArray.class]) return false;
+    NSMutableArray *urls = [NSMutableArray array];
+    for (NSString *string in strings) {
+        NSURL *url = [NSURL URLWithString:string];
+        if (!url) return false;
+        [urls addObject:url];
+    }
+    [gAppDelegate application:NSApp openURLs:urls];
+    return true;
+}
+
+static BOOL ssBrowserProbe(SSSettingsPaneView *pane, uint32_t action) {
+    if (!gBackgroundSmokeMode) return NO;
+    switch (action) {
+        case 20:
+        case 21:
+            gSmokeBrowserState = @(action == 20 ? SSBrowserNotDefault : SSBrowserUnavailable);
+            ss_rust_refresh_default_browser();
+            return YES;
+        case 22: {
+            NSView *card = pane.browserStatus.superview;
+            if (!card || !pane.browserButton.enabled || pane.browserButton.tier != SSButtonTierSecondary ||
+                ![pane.browserButton.title isEqual:@"デフォルトに設定"] ||
+                ![pane.browserStatus.stringValue isEqual:@"現在、デフォルトのブラウザに設定されていません。"] ||
+                !NSContainsRect(card.bounds,pane.browserButton.frame) ||
+                NSMaxY(pane.browserStatus.frame) >= NSMinY(pane.browserButton.frame)) return NO;
+            [pane scrollRectToVisible:NSInsetRect(card.frame,0,-12)];
+            return NSContainsRect(pane.visibleRect,card.frame);
+        }
+        case 23:
+        case 24:
+        case 25: {
+            if (!pane.browserButton.enabled) return NO;
+            gSmokeBrowserResult = action == 25 ? SSBrowserDefault : SSBrowserNotDefault;
+            gSmokeBrowserError = action == 25 ? nil : [NSError errorWithDomain:NSCocoaErrorDomain
+                code:action == 23 ? NSFileWriteNoPermissionError : NSUserCancelledError userInfo:nil];
+            NSUInteger before = gSmokeBrowserRequests;
+            pane.browserButton.onClick();
+            return gSmokeBrowserRequests == before+1 && !pane.browserButton.enabled &&
+                [pane.browserButton.title isEqual:@"確認中…"] && !pane.browserError;
+        }
+        case 26:
+            return !pane.browserButton && !pane.browserError &&
+                [pane.browserStatus.stringValue isEqual:@"デフォルトのブラウザに設定されています。"];
+        case 27:
+            return !pane.browserButton && !pane.browserError &&
+                [pane.browserStatus.stringValue isEqual:@"Starstream.app から起動するとデフォルトのブラウザに設定できます。"];
+        case 28:
+            return pane.browserError.stringValue.length && [pane.browserError.textColor isEqual:pane.palette.danger]
+                && NSMaxY(pane.browserError.frame) < NSMinY(pane.browserButton.frame);
+        case 29:
+            gSmokeBrowserState = nil;
+            ss_rust_refresh_default_browser();
+            return YES;
+        default: return NO;
+    }
+}
+
 bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win)];
         SSSettingsPaneView *pane = ctrl.settingsPane;
         if (!ctrl) return false;
+        if (action >= 20) return ssBrowserProbe(pane, action);
         switch (action) {
             case 0: return ctrl.hamburgerButton.updateHighlight;
             case 1: ctrl.hamburgerButton.onClick(); break;

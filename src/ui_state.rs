@@ -787,6 +787,38 @@ pub fn macos_info_plist_xml(version: &str) -> String {
     <string>{clean_ver}</string>
     <key>CFBundleVersion</key>
     <string>{clean_ver}</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>Web site URL</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>http</string>
+                <string>https</string>
+            </array>
+            <key>LSHandlerRank</key>
+            <string>Default</string>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>HTML Document</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.html</string>
+                <string>public.xhtml</string>
+            </array>
+        </dict>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoadsInWebContent</key>
@@ -1123,6 +1155,51 @@ mod tests {
         )
         .unwrap();
         let root = doc.root_element().first_element_child().unwrap();
+        for (key, name_key, name, rank, items, expected) in [
+            (
+                "CFBundleURLTypes",
+                "CFBundleURLName",
+                "Web site URL",
+                "Default",
+                "CFBundleURLSchemes",
+                ["http", "https"],
+            ),
+            (
+                "CFBundleDocumentTypes",
+                "CFBundleTypeName",
+                "HTML Document",
+                "Alternate",
+                "LSItemContentTypes",
+                ["public.html", "public.xhtml"],
+            ),
+        ] {
+            let types = value(root, key);
+            assert!(types.has_tag_name("array"), "{key}");
+            let dict = types.first_element_child().unwrap();
+            assert!(dict.next_sibling_element().is_none(), "single {key}");
+            for (field, text) in [
+                (name_key, name),
+                ("CFBundleTypeRole", "Viewer"),
+                ("LSHandlerRank", rank),
+            ] {
+                let node = value(dict, field);
+                assert!(node.has_tag_name("string"), "{field}");
+                assert_eq!(node.text(), Some(text));
+            }
+            let array = value(dict, items);
+            assert!(array.has_tag_name("array"), "{items}");
+            assert_eq!(
+                array
+                    .children()
+                    .filter(roxmltree::Node::is_element)
+                    .map(|n| {
+                        assert!(n.has_tag_name("string"), "{items}");
+                        n.text().unwrap()
+                    })
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
         let ats = value(root, "NSAppTransportSecurity");
         for key in [
             "NSAllowsArbitraryLoadsInWebContent",

@@ -76,6 +76,10 @@ impl VaultConnectionMode {
 /// Imperative side effects executed by the native OS shell (`AppKit` + `WKWebView` on macOS).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlatformEffect {
+    ActivateWindow {
+        window_id: WindowId,
+    },
+    RequestSetDefaultBrowser,
     CreateWindow {
         window_id: WindowId,
         workspace_id: Uuid,
@@ -478,8 +482,28 @@ pub struct VaultCandidateViewModel {
     pub is_recommended_primary: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefaultBrowserState {
+    Default,
+    NotDefault,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultBrowserViewModel {
+    #[serde(rename = "default_browser_state")]
+    pub state: DefaultBrowserState,
+    #[serde(rename = "default_browser_busy")]
+    pub busy: bool,
+    #[serde(rename = "default_browser_error")]
+    pub error: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
+    #[serde(flatten)]
+    pub default_browser: DefaultBrowserViewModel,
     pub persist_vault_session: bool,
     pub search_engine_preset: SearchEnginePreset,
     pub custom_search_template: Option<String>,
@@ -914,6 +938,45 @@ impl AppController {
         self.sync_all_windows_effects()
     }
 
+    pub fn set_default_browser_state(&mut self, state: DefaultBrowserState) -> Vec<PlatformEffect> {
+        if self.update.default_browser.state == state
+            && (state != DefaultBrowserState::Default
+                || self.update.default_browser.error.is_empty())
+        {
+            return Vec::new();
+        }
+        self.update.default_browser.state = state;
+        if state == DefaultBrowserState::Default {
+            self.update.default_browser.error.clear();
+        }
+        self.sync_all_windows_effects()
+    }
+
+    pub fn request_set_default_browser(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if !self.sessions.contains_key(&window_id)
+            || self.update.default_browser.state != DefaultBrowserState::NotDefault
+            || self.update.default_browser.busy
+        {
+            return Vec::new();
+        }
+        self.update.default_browser.busy = true;
+        self.update.default_browser.error.clear();
+        let mut effects = self.sync_all_windows_effects();
+        effects.push(PlatformEffect::RequestSetDefaultBrowser);
+        effects
+    }
+
+    pub fn finish_set_default_browser(
+        &mut self,
+        state: DefaultBrowserState,
+        error: Option<String>,
+    ) -> Vec<PlatformEffect> {
+        self.update.default_browser.busy = false;
+        self.update.default_browser.state = state;
+        self.update.default_browser.error = error.unwrap_or_default();
+        self.sync_all_windows_effects()
+    }
+
     pub fn toggle_settings_pane(&mut self, w: WindowId) -> Vec<PlatformEffect> {
         if self.sessions.get(&w).is_some_and(|s| s.settings_open) {
             return self.close_settings_pane(w);
@@ -1000,6 +1063,44 @@ impl AppController {
                 )
             })
             .collect()
+    }
+
+    pub fn open_external_url(&mut self, raw_url: &str) -> Vec<PlatformEffect> {
+        let Ok(url) = crate::url_input::sanitize_external_http_url(raw_url) else {
+            return Vec::new();
+        };
+        let windows = self.open_window_ids();
+        let (window_id, mut effects) = if let Some(id) = self
+            .focused_window
+            .filter(|id| windows.contains(id))
+            .or_else(|| windows.first().copied())
+        {
+            self.handle_window_focused(id);
+            (id, self.open_new_tab(id, Some(&url)))
+        } else {
+            let registry = &mut self.persisted.registry;
+            let target = [self.last_workspace, self.persisted.last_workspace_id]
+                .into_iter()
+                .flatten()
+                .find(|id| registry.workspace(*id).is_some())
+                .unwrap_or_else(|| registry.workspaces()[0].id());
+            let Some(ws) = registry.workspace_mut(target) else {
+                return Vec::new();
+            };
+            if ws.tabs_mut().open_tab(&url).is_err() {
+                return Vec::new();
+            }
+            ws.tabs_mut().reset_residency();
+            let rect = ws.window_rect();
+            let effects = self.create_window(target, rect, WindowStart::Restore(None));
+            let Some(id) = self.focused_window else {
+                return Vec::new();
+            };
+            self.persist();
+            (id, effects)
+        };
+        effects.push(PlatformEffect::ActivateWindow { window_id });
+        effects
     }
 
     pub fn open_new_window(&mut self, anchor_window: Option<WindowId>) -> Vec<PlatformEffect> {
@@ -5825,6 +5926,173 @@ mod tests {
                 .unwrap()
                 .search_engine_preset,
             Custom
+        );
+    }
+
+    #[test]
+    fn external_links_use_focused_window_and_reopen_last_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = restart(path.clone());
+        let w = WindowId(1);
+        c.open_new_window(Some(w));
+        c.create_and_open_workspace(WindowId(2), "Work", None);
+        let work = layout(&c)[1].0;
+        c.handle_window_focused(w);
+        c.toggle_settings_pane(w);
+        let second = layout(&c)[1];
+        let fx = c.open_external_url("https://example.com/a");
+        assert!(
+            fx.contains(&PlatformEffect::ActivateWindow { window_id: w }),
+            "activate focused"
+        );
+        assert!(!c.sessions[&w].settings_open, "close settings");
+        assert_eq!(layout(&c)[1], second);
+        assert_eq!(
+            c.build_window_view_model(w, 800., 560.)
+                .unwrap()
+                .address_text,
+            "https://example.com/a"
+        );
+        c.handle_window_closed(w);
+        c.handle_window_closed(WindowId(2));
+        let urls = ["http://example.com/b", "https://example.com/c"];
+        for url in urls {
+            let fx = c.open_external_url(url);
+            assert_eq!(c.open_window_ids(), [WindowId(3)]);
+            assert_eq!(c.focused_window, Some(WindowId(3)));
+            assert!(
+                fx.contains(&PlatformEffect::ActivateWindow {
+                    window_id: WindowId(3)
+                }),
+                "activate reopened"
+            );
+        }
+        let restored = restart(path);
+        assert_eq!(layout(&restored)[0].0, work);
+        let tabs = restored.persisted.registry.workspace(work).unwrap().tabs();
+        assert_eq!(tabs.active_tab().url, urls[1]);
+        assert!(
+            tabs.tabs()
+                .iter()
+                .map(|t| t.url.as_str())
+                .collect::<Vec<_>>()
+                .ends_with(&urls),
+            "ordered batch"
+        );
+    }
+
+    #[test]
+    fn external_links_recover_from_stale_window_and_workspace_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut c = restart(path.clone());
+        let first = WindowId(1);
+        let home = layout(&c)[0].0;
+        c.open_new_window(Some(first));
+        let second = WindowId(2);
+        c.create_and_open_workspace(second, "Work", None);
+        let work = layout(&c)[1].0;
+        c.focused_window = Some(WindowId(99));
+        let url = "https://example.com/path";
+        assert!(
+            c.open_external_url(url)
+                .contains(&PlatformEffect::ActivateWindow { window_id: first }),
+            "activate first remaining window"
+        );
+        assert!(
+            crate::storage::load_state(&path).unwrap().open_windows[0].focused,
+            "persist fallback focus"
+        );
+        c.handle_window_closed(first);
+        c.handle_window_closed(second);
+        c.last_workspace = Some(Uuid::nil());
+        c.open_external_url(url);
+        assert_eq!(layout(&c)[0].0, work);
+        c.handle_window_closed(WindowId(3));
+        c.last_workspace = None;
+        c.persisted.last_workspace_id = Some(Uuid::nil());
+        c.open_external_url(url);
+        assert_eq!(layout(&c)[0].0, home);
+    }
+
+    #[test]
+    fn invalid_external_links_leave_settings_and_storage_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = restart(dir.path().join("state.json"));
+        let w = WindowId(1);
+        c.toggle_settings_pane(w);
+        let before = serde_json::to_value(&c.persisted).unwrap();
+        for url in [
+            "javascript:void(0)",
+            "file:///tmp/a",
+            "data:,x",
+            "blob:https://example.com/a",
+            "about:blank",
+            "",
+            "https://",
+            "example.com",
+        ] {
+            assert!(c.open_external_url(url).is_empty(), "{url}");
+            assert!(c.sessions[&w].settings_open, "keep settings");
+            assert_eq!(serde_json::to_value(&c.persisted).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn default_browser_request_lifecycle() {
+        use DefaultBrowserState::{Default, NotDefault, Unavailable};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = restart(dir.path().join("state.json"));
+        let w = WindowId(1);
+        c.open_new_window(Some(w));
+        for state in [Unavailable, Default] {
+            c.set_default_browser_state(state);
+            assert!(
+                c.request_set_default_browser(w).is_empty(),
+                "no request for {state:?}"
+            );
+        }
+        assert_eq!(
+            c.set_default_browser_state(NotDefault),
+            c.sync_all_windows_effects()
+        );
+        assert!(
+            c.set_default_browser_state(NotDefault).is_empty(),
+            "unchanged"
+        );
+        for (state, error) in [
+            (NotDefault, Some("失敗".to_owned())),
+            (NotDefault, None),
+            (Default, None),
+        ] {
+            let fx = c.request_set_default_browser(w);
+            assert!(
+                fx.contains(&PlatformEffect::RequestSetDefaultBrowser),
+                "request"
+            );
+            assert!(c.request_set_default_browser(w).is_empty(), "busy");
+            let model = c
+                .build_window_view_model(WindowId(2), 800., 560.)
+                .unwrap()
+                .settings;
+            assert!(
+                model.default_browser.busy && model.default_browser.error.is_empty(),
+                "pending"
+            );
+            assert_eq!(
+                c.finish_set_default_browser(state, error.clone()),
+                c.sync_all_windows_effects()
+            );
+            assert!(!c.update.default_browser.busy, "finished");
+            assert_eq!(c.update.default_browser.state, state);
+            assert_eq!(c.update.default_browser.error, error.unwrap_or_default());
+        }
+        c.finish_set_default_browser(NotDefault, Some("失敗".into()));
+        c.set_default_browser_state(Default);
+        assert!(
+            c.update.default_browser.error.is_empty(),
+            "discard stale error"
         );
     }
 
