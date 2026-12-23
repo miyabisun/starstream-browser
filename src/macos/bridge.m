@@ -3677,6 +3677,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     NSString *url = action.request.URL.absoluteString ?: @"";
     if (url.length && !ss_rust_is_navigable_url_allowed(url.UTF8String)) return nil;
     // WebKit performs the original navigation after this delegate returns.
+    configuration.upgradeKnownHostsToHTTPS = NO;
     SSWebView *child = [[SSWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:configuration];
     if (features.width || features.height) {
         SSPopupWindowController *popup = [[SSPopupWindowController alloc] init];
@@ -3724,6 +3725,8 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
     NSUUID *wsUUID = [[NSUUID alloc] initWithUUIDString:self.workspaceUuid];
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    // Preserve explicit HTTP URLs. Starstream handles scheme completion for bare domains.
+    cfg.upgradeKnownHostsToHTTPS = NO;
     cfg.applicationNameForUserAgent = @"Version/18.3 Safari/605.1.15";
     if (wsUUID) {
         cfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:wsUUID];
@@ -6074,6 +6077,17 @@ bool ss_macos_window_active_webview_is_loading(uint64_t win_id) {
         if (!ctrl || !ctrl.activeTabId) return false;
         SSTabWebViewEntry *entry = ctrl.liveWebViews[ctrl.activeTabId];
         return entry.webView ? entry.webView.isLoading : false;
+    }
+}
+
+int32_t ss_macos_webview_upgrades_known_hosts(uint64_t win_id, const char *tab_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        WKWebView *view = tab_uuid
+            ? ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]].webView
+            : ctrl.popupControllers.firstObject.webView;
+        if (!view) return -1;
+        return view.configuration.upgradeKnownHostsToHTTPS ? 1 : 0;
     }
 }
 

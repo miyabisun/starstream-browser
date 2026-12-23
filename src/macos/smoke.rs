@@ -1381,12 +1381,27 @@ fn verify_blocked_oauth_schemes(
     Ok(())
 }
 
+fn verify_http_policy(win: WindowId, tab: Option<TabId>, path: &str) -> Result<(), String> {
+    let id = tab
+        .map(|id| CString::new(id.to_string()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let target = id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr());
+    // SAFETY: The tab ID stays live for this synchronous main-thread probe. Null selects the popup.
+    match unsafe { super::ss_macos_webview_upgrades_known_hosts(win.0, target) } {
+        0 => Ok(()),
+        1 => Err(format!("WebView upgrades known hosts to HTTPS for {path}")),
+        _ => Err(format!("missing WebView for {path}")),
+    }
+}
+
 fn verify_oauth(win: WindowId, env: &mut SmokeEnv) -> Result<OAuthMetrics, String> {
     let url = format!("{}/oauth/opener", env.origin_a);
     execute_effects(with_controller_mut(|c| c.submit_address_bar(win, &url)).unwrap_or_default());
     wait_until_loaded(win, 4000);
     let opener = active_tab_of(win)?;
     wait_for_opener(win, opener, "location.pathname", "/oauth/opener")?;
+    verify_http_policy(win, Some(opener), "/oauth/opener")?;
     let baseline = context_counts(win)?;
     if baseline.1 != 0 {
         return Err("unexpected popup before OAuth".into());
@@ -1417,13 +1432,15 @@ fn verify_oauth(win: WindowId, env: &mut SmokeEnv) -> Result<OAuthMetrics, Strin
         }
         wait_for_opener(win, opener, "window.readyPath", path)?;
         let during = context_counts(win)?;
+        let active = active_tab_of(win)?;
         if during != (baseline.0 + extra_tabs, 1 - extra_tabs)
-            || (active_tab_of(win)? == opener) != (extra_tabs == 0)
+            || (active == opener) != (extra_tabs == 0)
         {
             return Err(format!(
                 "unexpected contexts for {path}: {during:?}, baseline {baseline:?}"
             ));
         }
+        verify_http_policy(win, (extra_tabs != 0).then_some(active), path)?;
         // SAFETY: The origin string lives across this synchronous main-thread label check.
         if extra_tabs == 0 && !unsafe { super::ss_macos_popup_shows_origin(win.0, origin.as_ptr()) }
         {

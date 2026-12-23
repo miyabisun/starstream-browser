@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn ss_macos_popup_is_provisional(win_id: u64) -> bool;
     fn ss_macos_stop_popup_loading(win_id: u64);
     fn ss_macos_popup_count(win_id: u64) -> usize;
+    fn ss_macos_webview_upgrades_known_hosts(win_id: u64, tab_uuid: *const c_char) -> i32;
     fn ss_macos_popup_shows_origin(win_id: u64, origin: *const c_char) -> bool;
     fn ss_macos_pending_opener(win_id: u64) -> *const c_char;
     fn ss_macos_attach_pending_tab(win_id: u64, tab_id: *const c_char);
