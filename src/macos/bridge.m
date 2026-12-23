@@ -264,6 +264,7 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconVaultLocked,
     SSIconKey,
     SSIconShield,
+    SSIconDownloads,
     SSIconHamburger,
     SSIconCheck,
     SSIconAlert,
@@ -567,6 +568,18 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path stroke];
             break;
         }
+        case SSIconDownloads:
+            [path moveToPoint:ssIconPt(rect, 12, 3)];
+            [path lineToPoint:ssIconPt(rect, 12, 15)];
+            [path moveToPoint:ssIconPt(rect, 7, 10)];
+            [path lineToPoint:ssIconPt(rect, 12, 15)];
+            [path lineToPoint:ssIconPt(rect, 17, 10)];
+            [path moveToPoint:ssIconPt(rect, 3, 15)];
+            [path lineToPoint:ssIconPt(rect, 3, 20)];
+            [path lineToPoint:ssIconPt(rect, 21, 20)];
+            [path lineToPoint:ssIconPt(rect, 21, 15)];
+            [path stroke];
+            break;
         case SSIconHamburger:
             for (int y = 6; y <= 18; y += 6) {
                 [path moveToPoint:ssIconPt(rect,3,y)];
@@ -928,21 +941,36 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 }
 @end
 
+static BOOL ssIsKeyView(NSView *view) {
+    if (view.hidden) return NO;
+    if ([view isKindOfClass:NSTextField.class]) {
+        NSTextField *field = (NSTextField *)view;
+        return field.editable && field.enabled;
+    }
+    // Keep explicit links independent of the system keyboard navigation preference.
+    if ([view isKindOfClass:NSButton.class]) return ((NSButton *)view).enabled;
+    if ([view isKindOfClass:WKWebView.class]) return YES;
+    return view.canBecomeKeyView;
+}
+
+static void ssCollectFocusableSubviews(NSView *root, NSMutableArray<NSView *> *out) {
+    if (root.hidden) return;
+    // Settings cards and their rows are added top to bottom, then left to right.
+    for (NSView *view in root.subviews) {
+        if (view.hidden) continue;
+        if ([view isKindOfClass:SSButton.class] || [view isKindOfClass:NSButton.class] ||
+            [view isKindOfClass:NSTextField.class] || !view.subviews.count) {
+            if (ssIsKeyView(view)) [out addObject:view];
+        } else {
+            ssCollectFocusableSubviews(view, out);
+        }
+    }
+}
+
 static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     NSMutableArray<NSView *> *ring = [NSMutableArray arrayWithCapacity:candidates.count];
-    for (NSView *v in candidates) {
-        if (!v || v.isHidden) {
-            continue;
-        }
-        if ([v isKindOfClass:[NSTextField class]]) {
-            NSTextField *tf = (NSTextField *)v;
-            if (!tf.isEditable || !tf.isEnabled) {
-                continue;
-            }
-        } else if (![v canBecomeKeyView]) {
-            continue;
-        }
-        [ring addObject:v];
+    for (NSView *view in candidates) {
+        if (ssIsKeyView(view)) [ring addObject:view];
     }
     NSUInteger count = ring.count;
     if (count == 0) {
@@ -1882,6 +1910,7 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *reloadStopButton;
 @property (nonatomic, strong) SSInputBoxView *addressBox;
 @property (nonatomic, strong) SSButton *vaultButton;
+@property (nonatomic, strong) SSButton *downloadsButton;
 @property (nonatomic, strong) SSButton *hamburgerButton;
 @property (nonatomic, strong) SSButton *workspaceSelectButton;
 @property (nonatomic, strong) SSButton *workspaceAddButton;
@@ -2567,10 +2596,15 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 @end
 
 static NSString *gDownloadsOverride;
+static uint64_t gSmokeDownloadsOpenCount;
+static NSString *gSmokeLastOpenedDownloadsDir;
+static NSString *const SSOpenDownloadsTitle = @"ダウンロードフォルダを開く";
 static BOOL gSmokeConfirm = YES;
 static NSString *gSmokePrompt;
 
 void ss_macos_set_downloads_dir_override(const char *path) {
+    gSmokeDownloadsOpenCount = 0;
+    gSmokeLastOpenedDownloadsDir = nil;
     gDownloadsOverride = path ? [NSString stringWithUTF8String:path] : nil;
 }
 
@@ -2585,6 +2619,18 @@ static NSString *ssDownloadsDirectory(void) {
     if (path.length) return path;
     return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory
                                                inDomains:NSUserDomainMask].firstObject.path;
+}
+
+static void ssOpenDownloadsDirectory(void) {
+    NSString *dir = ssDownloadsDirectory();
+    if (!dir.length || ![NSFileManager.defaultManager createDirectoryAtPath:dir
+                      withIntermediateDirectories:YES attributes:nil error:NULL]) return;
+    if (gBackgroundSmokeMode) {
+        gSmokeDownloadsOpenCount++;
+        gSmokeLastOpenedDownloadsDir = [dir copy];
+        return;
+    }
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
 }
 
 @interface SSDownloadRecord : NSObject
@@ -3599,6 +3645,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
         _window.starstreamWindowId = winId;
         _window.releasedWhenClosed = NO;
         _window.contentMinSize = NSMakeSize(800.0, 560.0);
+        _window.autorecalculatesKeyViewLoop = NO;
         _window.delegate = self;
 
         NSRect bounds = NSMakeRect(0.0, 0.0, contentRect.size.width, contentRect.size.height);
@@ -3779,6 +3826,17 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultPrimary);
     };
 
+    _downloadsButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _downloadsButton.clipsToBounds = NO;
+    _downloadsButton.tier = SSButtonTierQuiet;
+    _downloadsButton.leadingIcon = SSIconDownloads;
+    _downloadsButton.toolTip = SSOpenDownloadsTitle;
+    [_downloadsButton setAccessibilityElement:YES];
+    _downloadsButton.accessibilityRole = NSAccessibilityButtonRole;
+    _downloadsButton.accessibilityLabel = SSOpenDownloadsTitle;
+    _downloadsButton.accessibilityTitle = SSOpenDownloadsTitle;
+    _downloadsButton.onClick = ^{ ssOpenDownloadsDirectory(); };
+
     _hamburgerButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _hamburgerButton.tier = SSButtonTierQuiet;
     _hamburgerButton.leadingIcon = SSIconHamburger;
@@ -3793,6 +3851,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [_toolbarView addSubview:_reloadStopButton];
     [_toolbarView addSubview:_addressBox];
     [_toolbarView addSubview:_vaultButton];
+    [_toolbarView addSubview:_downloadsButton];
     [_toolbarView addSubview:_hamburgerButton];
 
     _workspaceSelectButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -3847,6 +3906,24 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionNewTab);
     };
     [_sidebarFooterView addSubview:_addTabButton];
+    self.window.initialFirstResponder = _addressBox.textField;
+    [self wireMainChromeKeyViewLoop];
+}
+
+- (void)wireMainChromeKeyViewLoop {
+    if (!self.overlayBackdrop.hidden) return;
+    NSMutableArray<NSView *> *ring = [@[
+        self.workspaceSelectButton, self.workspaceAddButton, self.addTabButton,
+        self.backButton, self.forwardButton, self.reloadStopButton,
+        self.addressBox.textField, self.vaultButton, self.downloadsButton, self.hamburgerButton
+    ] mutableCopy];
+    if (!self.settingsScroll.hidden && self.settingsPane) {
+        ssCollectFocusableSubviews(self.settingsPane, ring);
+    } else if (!self.webViewContainer.hidden && self.activeTabId) {
+        WKWebView *web = self.liveWebViews[self.activeTabId].webView;
+        if (web && !web.hidden) [ring addObject:web];
+    }
+    ssWireClosedKeyViewLoop(ring);
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -3903,6 +3980,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [wv removeFromSuperview];
     entry.webView = nil;
     [self.liveWebViews removeObjectForKey:tabUuid];
+    [self wireMainChromeKeyViewLoop];
 }
 
 - (void)attachView:(SSWebView *)wv entry:(SSTabWebViewEntry *)entry {
@@ -3917,6 +3995,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [entry attachKVOToWebView:wv];
     self.liveWebViews[entry.tabId] = entry;
     [self.webViewContainer addSubview:wv];
+    [self wireMainChromeKeyViewLoop];
 }
 
 - (WKWebView *)createChildFrom:(WKWebView *)source configuration:(WKWebViewConfiguration *)configuration
@@ -4104,6 +4183,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
             entry.webView.frame = self.webViewContainer.bounds;
         }
     }
+    [self wireMainChromeKeyViewLoop];
 }
 
 - (void)syncWithViewModel:(NSDictionary *)vm {
@@ -4247,6 +4327,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     self.vaultButton.menu = vaultMenu;
     [self.vaultButton setNeedsDisplay:YES];
 
+    self.downloadsButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"downloads_rect"]) fromView:self.rootView];
+    self.downloadsButton.palette = p;
+    [self.downloadsButton setNeedsDisplay:YES];
+
     self.hamburgerButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"hamburger_rect"]) fromView:self.rootView];
     self.hamburgerButton.palette = p;
     self.hamburgerButton.updateHighlight = [vm[@"hamburger_update_highlight"] boolValue];
@@ -4280,6 +4364,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
                       activeTabChanged:activeTabChanged];
     [self syncToastFromDict:vm[@"status_notice"] webRect:webRect];
     [self syncOverlayFromViewModel:vm];
+    [self wireMainChromeKeyViewLoop];
 }
 
 - (void)syncSidebarRowsFromViewModel:(NSDictionary *)vm
@@ -5467,12 +5552,7 @@ static void ssTeardownAllWindowsAndObservers(void) {
 
 - (void)menuOpenDownloads:(id)sender {
     (void)sender;
-    NSString *dir = ssDownloadsDirectory();
-    if (dir.length && !gBackgroundSmokeMode) {
-        if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
-                                                     attributes:nil error:NULL]) return;
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
-    }
+    ssOpenDownloadsDirectory();
 }
 
 - (void)menuNewTab:(id)sender {
@@ -5596,7 +5676,7 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     newWindowItem.target = target;
     NSMenuItem *newTab = [fileMenu addItemWithTitle:@"新規タブ" action:@selector(menuNewTab:) keyEquivalent:@"t"];
     newTab.target = target;
-    [fileMenu addItemWithTitle:@"ダウンロードフォルダを開く"
+    [fileMenu addItemWithTitle:SSOpenDownloadsTitle
                         action:@selector(menuOpenDownloads:) keyEquivalent:@""].target = target;
     NSMenuItem *wsSwitch = [fileMenu addItemWithTitle:@"Workspace を切り替え / 新規…" action:@selector(menuOpenWorkspace:) keyEquivalent:@"N"];
     wsSwitch.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
@@ -6810,6 +6890,58 @@ static bool ssInvokeMenuByTitleOrRep(NSMenu *menu, NSString *target) {
     return false;
 }
 
+char *ss_macos_open_downloads_for_smoke(uint64_t win_id, bool via_menu, uint64_t *count) {
+    @autoreleasepool {
+        if (!gBackgroundSmokeMode || !gDownloadsOverride.length || !count) return NULL;
+        gSmokeLastOpenedDownloadsDir = nil;
+        if (via_menu) {
+            NSMenu *file = [NSApp.mainMenu itemWithTitle:@"ファイル"].submenu;
+            if (!ssInvokeMenuByTitleOrRep(file, SSOpenDownloadsTitle)) return NULL;
+        } else {
+            SSButton *button = gWindows[@(win_id)].downloadsButton;
+            if (!button.enabled || !button.onClick) return NULL;
+            button.onClick();
+        }
+        *count = gSmokeDownloadsOpenCount;
+        return ssCopyUTF8StringOrNull(gSmokeLastOpenedDownloadsDir);
+    }
+}
+
+static BOOL ssCheckPageKeyViewLoop(SSBrowserWindowController *ctrl, BOOL settingsOpen) {
+    NSView *menu = ctrl.hamburgerButton;
+    SSSettingsPaneView *pane = ctrl.settingsPane;
+    if (settingsOpen) {
+        if (!pane || ![menu.nextKeyView isDescendantOf:pane] ||
+            menu.nextKeyView != pane.closeButton) return NO;
+    } else {
+        WKWebView *web = ctrl.activeTabId ? ctrl.liveWebViews[ctrl.activeTabId].webView : nil;
+        if (!web || web.hidden) return YES;
+        if (menu.nextKeyView != web || web.previousKeyView != menu ||
+            web.nextKeyView != ctrl.workspaceSelectButton) return NO;
+    }
+
+    // Bound traversal even if a broken link leads into a different cycle.
+    NSMutableSet<NSView *> *visited = [NSMutableSet set];
+    NSView *view = menu;
+    do {
+        if (!view || [visited containsObject:view] || view.nextKeyView.previousKeyView != view) return NO;
+        [visited addObject:view];
+        view = view.nextKeyView;
+    } while (view != menu);
+    if (menu.previousKeyView != ctrl.downloadsButton ||
+        ![visited containsObject:ctrl.workspaceSelectButton]) return NO;
+    if (settingsOpen && (![visited containsObject:pane.persistSession] ||
+                         ![visited containsObject:pane.nameBox.textField] ||
+                         ![visited containsObject:pane.folderBox.textField] ||
+                         ![ctrl.workspaceSelectButton.previousKeyView isDescendantOf:pane])) return NO;
+    do {
+        if (![visited containsObject:view]) return NO;
+        [visited removeObject:view];
+        view = view.previousKeyView;
+    } while (view != menu);
+    return visited.count == 0;
+}
+
 bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
@@ -6827,6 +6959,14 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
             return false;
         }
 
+        if ([vm[@"active_overlay"] isEqual:@"none"] && !ctrl.overlayBackdrop.hidden) return false;
+        if (ctrl.overlayBackdrop.hidden && !ssCheckPageKeyViewLoop(ctrl, [vm[@"settings_open"] boolValue])) {
+            return false;
+        }
+        if (ctrl.vaultButton.nextKeyView != ctrl.downloadsButton ||
+            ctrl.downloadsButton.nextKeyView != ctrl.hamburgerButton ||
+            !ctrl.downloadsButton.canBecomeKeyView) return false;
+
         if ([vm[@"active_overlay"] isEqual:@"vault_candidate_popover"]) {
             NSRect card = ctrl.overlayBackdrop.cardView.frame;
             NSRect vault = ssRectFromDict(vm[@"vault_rect"]);
@@ -6837,7 +6977,8 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
         NSDictionary<NSString *, NSView *> *controls = @{
             @"back_rect": ctrl.backButton, @"forward_rect": ctrl.forwardButton,
             @"reload_stop_rect": ctrl.reloadStopButton, @"address_rect": ctrl.addressBox,
-            @"vault_rect": ctrl.vaultButton, @"hamburger_rect": ctrl.hamburgerButton,
+            @"vault_rect": ctrl.vaultButton, @"downloads_rect": ctrl.downloadsButton,
+            @"hamburger_rect": ctrl.hamburgerButton,
             @"workspace_select_rect": ctrl.workspaceSelectButton,
             @"workspace_add_rect": ctrl.workspaceAddButton, @"new_tab_rect": ctrl.addTabButton
         };

@@ -1775,6 +1775,11 @@ unsafe extern "C" {
         failed: *mut u64,
     ) -> *mut std::ffi::c_char;
     fn ss_macos_set_downloads_dir_override(path: *const std::ffi::c_char);
+    fn ss_macos_open_downloads_for_smoke(
+        win_id: u64,
+        via_menu: bool,
+        count: *mut u64,
+    ) -> *mut std::ffi::c_char;
     fn ss_macos_set_dialog_responses(confirm: bool, prompt: *const std::ffi::c_char);
 }
 
@@ -1972,9 +1977,11 @@ fn verify_downloads_and_button_navigation(
     win: WindowId,
     env: &mut SmokeEnv,
 ) -> Result<DownloadMetrics, String> {
-    let dir = env.temp_dir.join("downloads");
-    fs::create_dir(&dir).map_err(|e| e.to_string())?;
-    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let dir = env
+        .temp_dir
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join("downloads");
     let mut smoke = DownloadSmoke {
         win,
         opener: active_tab_of(win)?,
@@ -1987,6 +1994,20 @@ fn verify_downloads_and_button_navigation(
     unsafe {
         ss_macos_set_downloads_dir_override(path.as_ptr());
         ss_macos_window_set_content_size(win.0, 1280., 800.);
+    }
+    for (via_menu, expected_count) in [(false, 1), (true, 2)] {
+        let mut count = 0;
+        // SAFETY: Main-thread action with an isolated override and an owned path result.
+        let opened = take_owned_cstring(unsafe {
+            ss_macos_open_downloads_for_smoke(win.0, via_menu, &raw mut count)
+        })
+        .map(PathBuf::from);
+        if count != expected_count || opened.as_ref() != Some(&smoke.dir) || !smoke.dir.is_dir() {
+            return Err(format!(
+                "Downloads action failed (via_menu={via_menu}, count={count}), expected {}",
+                smoke.dir.display()
+            ));
+        }
     }
     let url = format!("{}/downloads/page", env.origin_a);
     execute_effects(with_controller_mut(|c| c.submit_address_bar(win, &url)).unwrap_or_default());
@@ -2281,7 +2302,11 @@ fn verify_chrome(
         || toolbar != RectF::new(left, 0.0, right_width, 44.0).into()
         || page != RectF::new(left, 44.0, right_width, height - 44.0).into()
         || (vm.active_overlay == "vault_candidate_popover") != expect_candidates
-        || vm.address_rect.width < 360.0
+        || vm.address_rect.width < 384.0
+        || vm.address_rect.x + vm.address_rect.width >= vm.vault_rect.x
+        || vm.vault_rect.x + vm.vault_rect.width >= vm.downloads_rect.x
+        || vm.downloads_rect.x + vm.downloads_rect.width >= vm.hamburger_rect.x
+        || vm.downloads_rect != RectF::new(width - 72.0, 7.0, 30.0, 30.0).into()
     {
         return Err(format!(
             "invalid chrome at {width}x{height}: {sidebar:?} {toolbar:?} {page:?}"
@@ -2292,7 +2317,7 @@ fn verify_chrome(
     // SAFETY: Synchronous main-thread probe with a live NUL-terminated view model.
     if !unsafe { super::ss_macos_window_check_chrome(win.0, model.as_ptr()) } {
         return Err(format!(
-            "native chrome frames or hit targets failed at {width}x{height}"
+            "native chrome frames, hit targets or key loop failed at {width}x{height}"
         ));
     }
     Ok(())
@@ -5239,7 +5264,7 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
         settings_probe(w, 9)?;
         for (width, height, suffix) in [
             (1280., 800., "update-ready-1280x800"),
-            (800., 560., "min-800x560"),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "min-800x560"),
         ] {
             // SAFETY: Main-thread resizing of the existing smoke window.
             unsafe {
@@ -5253,6 +5278,20 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
             capture_png(w, env, &format!("{name}-settings-bitwarden-{suffix}.png"))?;
         }
     }
+    // The matrix ends at the minimum window size with Settings open.
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(w, ActiveOverlay::WorkspaceSheet))
+            .unwrap_or_default(),
+    );
+    if update_view(w)?.active_overlay != "workspace_sheet" {
+        return Err("workspace sheet did not open over settings".into());
+    }
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(w)).unwrap_or_default());
+    let vm = update_view(w)?;
+    if !vm.settings_open || vm.active_overlay != "none" {
+        return Err("workspace sheet did not return to settings".into());
+    }
+    verify_chrome(w, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, false)?;
     verify_search_settings(w, env)?;
     settings_probe(w, 6)?;
     if update_view(w)?.workspace_name != "Settings Probe" {
@@ -5266,6 +5305,7 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
         if vm.settings_open || (vm.active_tab_id != active) != (action == 4) {
             return Err("settings tab transition failed".into());
         }
+        verify_chrome(w, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, false)?;
         settings_probe(w, 1)?;
     }
     settings_probe(w, 11)?;

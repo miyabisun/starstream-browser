@@ -131,6 +131,7 @@ pub struct ChromeLayout {
     pub reload_stop_button: RectF,
     pub address_bar: RectF,
     pub vault_button: RectF,
+    pub downloads_button: RectF,
     pub hamburger_button: RectF,
     pub workspace_select_button: RectF,
     pub workspace_add_button: RectF,
@@ -293,8 +294,14 @@ impl ChromeLayout {
             RectF::new(forward_button.right() + nav_gap, ctrl_y, nav_size, nav_size);
 
         let hamburger_button = RectF::new(w - pad_x - nav_size, ctrl_y, nav_size, nav_size);
-        let vault_button = RectF::new(
+        let downloads_button = RectF::new(
             hamburger_button.x - nav_gap - nav_size,
+            ctrl_y,
+            nav_size,
+            nav_size,
+        );
+        let vault_button = RectF::new(
+            downloads_button.x - nav_gap - nav_size,
             ctrl_y,
             nav_size,
             nav_size,
@@ -346,6 +353,7 @@ impl ChromeLayout {
             reload_stop_button,
             address_bar,
             vault_button,
+            downloads_button,
             hamburger_button,
             workspace_select_button,
             workspace_add_button,
@@ -904,6 +912,7 @@ mod tests {
             layout.reload_stop_button,
             layout.address_bar,
             layout.vault_button,
+            layout.downloads_button,
             layout.hamburger_button,
         ] {
             assert!(control.x >= expected_sidebar_w && control.right() <= w);
@@ -924,19 +933,25 @@ mod tests {
             ),
             "WebView occupies right pane x=sidebar_w..w, y=44..h"
         );
-        assert!(
-            layout.back_button.right() <= layout.forward_button.x
-                && layout.forward_button.right() <= layout.reload_stop_button.x
-                && layout.reload_stop_button.right() < layout.address_bar.x
-                && layout.address_bar.width >= 360.0
-                && layout.address_bar.right() < layout.vault_button.x
-                && (layout.vault_button.width - 30.0).abs() < 0.01
-                && (layout.vault_button.height - 30.0).abs() < 0.01
-                && layout.address_bar.width >= layout.toolbar_rect.width - 200.0
-                && layout.hamburger_button.right() <= w - 8.0 + 0.01,
-            "toolbar controls ordered cleanly without Workspace button"
+        assert!(layout.vault_button.right() < layout.downloads_button.x);
+        assert!(layout.downloads_button.right() < layout.hamburger_button.x);
+        for (offset, left, right) in [
+            (8.0, layout.back_button, layout.hamburger_button),
+            (42.0, layout.forward_button, layout.downloads_button),
+            (76.0, layout.reload_stop_button, layout.vault_button),
+        ] {
+            assert_eq!(
+                left,
+                RectF::new(expected_sidebar_w + offset, 7.0, 30.0, 30.0)
+            );
+            assert_eq!(right, RectF::new(w - offset - 30.0, 7.0, 30.0, 30.0));
+        }
+        assert_eq!(
+            layout.address_bar.x,
+            layout.reload_stop_button.right() + 8.0
         );
-        assert!(layout.vault_button.right() < layout.hamburger_button.x);
+        assert_eq!(layout.address_bar.right(), layout.vault_button.x - 8.0);
+        assert!(layout.address_bar.width >= 384.0);
     }
 
     #[test]
@@ -949,6 +964,9 @@ mod tests {
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 8),
         ] {
             let layout = ChromeLayout::compute(w, h, tabs);
+            if (w - MIN_WINDOW_WIDTH).abs() < f64::EPSILON {
+                assert_eq!(layout.address_bar.width, 384.0);
+            }
             assert_toolbar_and_sidebar_invariants(&layout, w, h, expected_sidebar_w);
             assert!(
                 layout.workspace_select_button.x >= 6.0
