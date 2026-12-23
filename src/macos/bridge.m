@@ -5144,22 +5144,27 @@ static void ssRemoveAppearanceObserverIfNeeded(void) {
     }
 }
 
-static void ssTeardownAllWindowsAndObservers(void) {
-    SSAppDelegate *prevDelegate = gAppDelegate;
-    (void)prevDelegate;
+void ss_macos_teardown_windows(void) {
     ssCancelStateFlushTimer();
     ssCancelSmokeCaptureTimer();
-    NSArray<NSNumber *> *winKeys = [gWindows allKeys];
-    for (NSNumber *key in winKeys) {
-        SSBrowserWindowController *ctrl = gWindows[key];
-        if (!ctrl) continue;
+    NSArray<SSBrowserWindowController *> *windows = gWindows.allValues;
+    // Closing the key window can make a sibling key during teardown.
+    for (SSBrowserWindowController *ctrl in windows) {
         ctrl.suppressCloseCallback = YES;
         ctrl.window.delegate = nil;
+    }
+    for (SSBrowserWindowController *ctrl in windows) {
         [ctrl destroyAllWebViews];
         [ctrl.window orderOut:nil];
         [ctrl.window close];
     }
     [gWindows removeAllObjects];
+}
+
+static void ssTeardownAllWindowsAndObservers(void) {
+    SSAppDelegate *prevDelegate = gAppDelegate;
+    (void)prevDelegate;
+    ss_macos_teardown_windows();
     ssRemoveAppearanceObserverIfNeeded();
     if (gAppDelegate && [NSApp delegate] == gAppDelegate) {
         [NSApp setDelegate:nil];
@@ -5953,6 +5958,17 @@ int64_t ss_macos_datastore_cookie_count(const char *workspace_uuid) {
             if (cookies) count = (int64_t)cookies.count;
         }];
         return SSWaitForDataStore(SSDataStoreDeadline(), ^BOOL{ return count >= 0; }) ? count : -1;
+    }
+}
+
+bool ss_macos_window_shows_tab(uint64_t win_id, const char *tab_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!tab_uuid || ![ctrl.activeTabId isEqualToString:[NSString stringWithUTF8String:tab_uuid]]) {
+            return false;
+        }
+        WKWebView *view = ctrl.liveWebViews[ctrl.activeTabId].webView;
+        return view && !view.hidden && !ctrl.webViewContainer.hidden;
     }
 }
 

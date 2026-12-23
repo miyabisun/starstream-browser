@@ -11,7 +11,9 @@ use crate::{
         AutofillError, AutofillExecutionReport, AutofillPayload, format_autofill_status_badge,
         prepare_autofill_for_webview,
     },
-    storage::{PersistedBrowserState, load_state_or_recover, save_state_atomic},
+    storage::{
+        PersistedBrowserState, PersistedWindowState, load_state_or_recover, save_state_atomic,
+    },
     tabs::{
         BLANK_TAB_URL, RestorePlan, ScrollPosition, TabError, TabId, TabManager, TabStackId,
         TabTransition, WindowLiveState,
@@ -558,6 +560,12 @@ impl VaultSessionStore for InMemoryVaultSessionStore {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WindowStart {
+    Blank,
+    Restore(Option<TabId>),
+}
+
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
     update: SettingsPaneViewModel,
@@ -573,6 +581,7 @@ pub struct AppController {
     vault_unlock_seq: u64,
     active_vault_unlock_job: Option<ActiveUnlockJob>,
     next_window_seq: u64,
+    focused_window: Option<WindowId>,
     last_workspace: Option<Uuid>,
     sessions: BTreeMap<WindowId, WindowSession>,
 }
@@ -604,6 +613,7 @@ impl AppController {
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
             next_window_seq: 0,
+            focused_window: None,
             last_workspace: None,
             sessions,
         }
@@ -625,6 +635,7 @@ impl AppController {
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
             next_window_seq: 0,
+            focused_window: None,
             last_workspace: None,
             sessions: BTreeMap::new(),
         }
@@ -809,11 +820,47 @@ impl AppController {
         self.active_vault_unlock_job.is_some() || self.restore_job.is_some()
     }
 
+    fn sync_persisted_window_layout(&mut self) {
+        // Configuration can be saved before startup has bound any windows.
+        if self.next_window_seq == 0 {
+            return;
+        }
+        let registry = &self.persisted.registry;
+        self.last_workspace = self
+            .focused_window
+            .and_then(|w| registry.workspace_for_window(w))
+            .or(self.last_workspace);
+        let windows: Vec<_> = self
+            .open_window_ids()
+            .into_iter()
+            .filter_map(|w| {
+                Some(PersistedWindowState {
+                    workspace_id: registry.workspace_for_window(w)?,
+                    window_rect: self.sessions.get(&w)?.window_rect,
+                    active_tab_id: self.active_tab_id(w),
+                    focused: self.focused_window == Some(w),
+                })
+            })
+            .collect();
+        if self.persisted.open_windows != windows
+            || self.persisted.last_workspace_id != self.last_workspace
+        {
+            self.persisted.open_windows = windows;
+            self.persisted.last_workspace_id = self.last_workspace;
+            self.state_dirty = true;
+        }
+    }
+
     pub fn persist(&mut self) {
         let _ = self.flush_pending_save();
     }
 
     pub fn flush_pending_save(&mut self) -> Result<(), String> {
+        self.sync_persisted_window_layout();
+        self.write_state()
+    }
+
+    fn write_state(&mut self) -> Result<(), String> {
         save_state_atomic(&self.state_path, &self.persisted)
             .map_err(|_| "設定を保存できませんでした。".to_owned())?;
         self.state_dirty = false;
@@ -885,8 +932,9 @@ impl AppController {
     }
 
     pub fn flush_dirty_state(&mut self) -> bool {
+        self.sync_persisted_window_layout();
         if self.state_dirty {
-            self.persist();
+            let _ = self.write_state();
             true
         } else {
             false
@@ -926,10 +974,29 @@ impl AppController {
             .collect()
     }
 
-    /// Launches the initial Workspace window on application startup.
+    /// Present the focused window last so `AppKit` can make it key on normal launches.
     pub fn bootstrap_initial_window(&mut self) -> Vec<PlatformEffect> {
-        let ws = &self.persisted.registry.workspaces()[0];
-        self.create_window(ws.id(), ws.window_rect(), false)
+        let mut windows = self.persisted.open_windows.clone();
+        if windows.is_empty() {
+            let registry = &self.persisted.registry;
+            let ws = self
+                .persisted
+                .last_workspace_id
+                .and_then(|id| registry.workspace(id))
+                .unwrap_or(&registry.workspaces()[0]);
+            return self.create_window(ws.id(), ws.window_rect(), WindowStart::Restore(None));
+        }
+        windows.sort_by_key(|w| w.focused);
+        windows
+            .into_iter()
+            .flat_map(|w| {
+                self.create_window(
+                    w.workspace_id,
+                    w.window_rect,
+                    WindowStart::Restore(w.active_tab_id),
+                )
+            })
+            .collect()
     }
 
     pub fn open_new_window(&mut self, anchor_window: Option<WindowId>) -> Vec<PlatformEffect> {
@@ -949,7 +1016,7 @@ impl AppController {
         self.create_window(
             target,
             WorkspaceRegistry::cascaded_rect_for_new_window(anchor, &rects),
-            true,
+            WindowStart::Blank,
         )
     }
 
@@ -957,7 +1024,7 @@ impl AppController {
         &mut self,
         workspace_id: Uuid,
         rect: WindowRect,
-        blank: bool,
+        start: WindowStart,
     ) -> Vec<PlatformEffect> {
         let window_id = self.alloc_window_id();
         if self
@@ -968,15 +1035,22 @@ impl AppController {
         {
             return Vec::new();
         }
+        self.focused_window = Some(window_id);
         self.last_workspace = Some(workspace_id);
         let Some(ws) = self.persisted.registry.workspace_mut(workspace_id) else {
             return Vec::new();
         };
-        if blank {
-            ws.tabs_mut().open_blank_tab();
-            ws.tabs_mut().reset_residency();
-        }
-        let active = ws.tabs().active_tab();
+        let blank = matches!(start, WindowStart::Blank);
+        let active = match start {
+            WindowStart::Blank => {
+                ws.tabs_mut().open_blank_tab();
+                ws.tabs_mut().reset_residency();
+                ws.tabs().active_tab()
+            }
+            WindowStart::Restore(id) => id
+                .and_then(|id| ws.tabs().tab(id))
+                .unwrap_or_else(|| ws.tabs().active_tab()),
+        };
         let session = self.sessions.entry(window_id).or_default();
         session.window_rect = rect;
         session.live = Some(WindowLiveState::new(active));
@@ -1007,6 +1081,8 @@ impl AppController {
 
     pub fn handle_window_focused(&mut self, window_id: WindowId) {
         if let Some(id) = self.persisted.registry.workspace_for_window(window_id) {
+            self.state_dirty |= self.focused_window != Some(window_id);
+            self.focused_window = Some(window_id);
             self.last_workspace = Some(id);
         }
     }
@@ -1021,8 +1097,9 @@ impl AppController {
         }
         self.sessions.remove(&window_id);
         if let Some(closed) = self.persisted.registry.unbind_window(window_id)
-            && self.open_window_ids().is_empty()
+            && self.focused_window == Some(window_id)
         {
+            self.focused_window = self.open_window_ids().pop();
             self.last_workspace = Some(closed);
         }
         self.persist();
@@ -1037,6 +1114,7 @@ impl AppController {
         if let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) {
             let normalized = WindowRect::new(rect.x, rect.y, rect.width, rect.height);
             if let Some(session) = self.sessions.get_mut(&window_id) {
+                self.state_dirty |= session.window_rect != normalized;
                 session.window_rect = normalized;
             }
             let changed = self
@@ -1127,7 +1205,6 @@ impl AppController {
         };
         let tabs = ws.tabs();
         let mut effects = Vec::new();
-        self.last_workspace = Some(workspace_id);
         if let Some(session) = self.sessions.get_mut(&window_id) {
             if matches!(session.status_notice, Some(SessionNotice::NavigationError(id, _)) if id != transition.active_tab_id)
             {
@@ -1155,6 +1232,8 @@ impl AppController {
                 Self::emit_transition(&mut effects, peer, workspace_id, change, changed);
             }
         }
+        // Closing tabs can change the active selection in any sibling window.
+        self.persist();
         effects.extend(self.sync_workspace(workspace_id));
         effects
     }
@@ -1269,7 +1348,6 @@ impl AppController {
             .ok()?;
         let id = transition.active_tab_id;
         self.clear_tab_notices(window_id);
-        self.persist();
         Some((id, self.apply_tab_transition(window_id, ws_id, transition)))
     }
 
@@ -1286,7 +1364,6 @@ impl AppController {
         };
         match transition_res {
             Ok(transition) => {
-                self.persist();
                 let mut effects = self.apply_tab_transition(window_id, ws_id, transition);
                 if url.is_none() {
                     effects.push(PlatformEffect::FocusAddressBar { window_id });
@@ -1314,7 +1391,6 @@ impl AppController {
         else {
             return Vec::new();
         };
-        self.persist();
         self.apply_tab_transition(window_id, ws_id, transition)
     }
 
@@ -1328,7 +1404,6 @@ impl AppController {
         else {
             return Vec::new();
         };
-        self.persist();
         self.apply_tab_transition(window_id, ws_id, transition)
     }
 
@@ -1379,7 +1454,6 @@ impl AppController {
         let mut effects = self.apply_tab_transition(closing_window, source, transition);
         self.set_window_notice(window_id, StatusTone::Success, message);
         effects.extend(self.sync_workspace(target_workspace_id));
-        self.persist();
         effects
     }
 
@@ -1603,7 +1677,6 @@ impl AppController {
         }) else {
             return Vec::new();
         };
-        self.persist();
         let mut effects = self.apply_tab_transition(window_id, ws_id, transition);
         effects.push(PlatformEffect::FocusAddressBar { window_id });
         effects
@@ -1623,7 +1696,6 @@ impl AppController {
         else {
             return Vec::new();
         };
-        self.persist();
         self.apply_tab_transition(window_id, ws_id, transition)
     }
 
@@ -1643,10 +1715,7 @@ impl AppController {
             return Vec::new();
         };
         match transition_res {
-            Ok(transition) => {
-                self.persist();
-                self.apply_tab_transition(window_id, ws_id, transition)
-            }
+            Ok(transition) => self.apply_tab_transition(window_id, ws_id, transition),
             Err(err) => {
                 self.set_window_notice(
                     window_id,
@@ -2077,7 +2146,6 @@ impl AppController {
             return Vec::new();
         };
         if old == workspace_id {
-            self.last_workspace = Some(workspace_id);
             if let Some(s) = self.sessions.get_mut(&window_id) {
                 s.overlay = ActiveOverlay::None;
                 s.overlay_error = None;
@@ -2113,7 +2181,6 @@ impl AppController {
         *session = WindowSession::default();
         session.window_rect = rect;
         session.live = Some(WindowLiveState::new(active));
-        self.last_workspace = Some(workspace_id);
         if self
             .active_vault_unlock_job
             .as_ref()
@@ -3211,6 +3278,142 @@ impl AppController {
 mod tests {
     use super::*;
 
+    fn layout(ctrl: &AppController) -> Vec<(Uuid, WindowRect, TabId)> {
+        ctrl.open_window_ids()
+            .into_iter()
+            .map(|w| {
+                (
+                    ctrl.persisted.registry.workspace_for_window(w).unwrap(),
+                    ctrl.sessions[&w].window_rect,
+                    ctrl.active_tab_id(w).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn restart(path: PathBuf) -> AppController {
+        let mut ctrl = AppController::load_from_disk(path, SystemAppearance::Dark);
+        let effects = ctrl.bootstrap_initial_window();
+        let created = effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                PlatformEffect::CreateWindow {
+                    workspace_id,
+                    rect,
+                    initial_tab,
+                    ..
+                } => Some((workspace_id, rect, initial_tab.unwrap().tab_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(created, layout(&ctrl));
+        ctrl
+    }
+
+    #[test]
+    fn layout_restart_last_workspace_after_manual_close_and_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = restart(path.clone());
+        let first = layout(&ctrl)[0];
+        ctrl.create_and_open_workspace(WindowId(1), "Work", None);
+        let work = layout(&ctrl);
+        assert_ne!(work[0].0, first.0);
+        let mut ctrl = restart(path.clone());
+        assert_eq!(layout(&ctrl), work);
+        ctrl.handle_window_closed(WindowId(1));
+        let mut json = serde_json::to_value(crate::storage::load_state(&path).unwrap()).unwrap();
+        assert_eq!(json["open_windows"], serde_json::json!([]));
+        assert_eq!(json["last_workspace_id"], serde_json::json!(work[0].0));
+        assert_eq!(layout(&restart(path.clone())), work);
+        json.as_object_mut().unwrap().remove("open_windows");
+        json.as_object_mut().unwrap().remove("last_workspace_id");
+        std::fs::write(&path, json.to_string()).unwrap();
+        assert_eq!(layout(&restart(path)), [first]);
+    }
+
+    #[test]
+    fn layout_restart_repairs_missing_tab_on_quit_without_user_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = restart(path.clone());
+        ctrl.open_new_window(Some(WindowId(1)));
+        let fallback = ctrl.persisted.registry.workspaces()[0]
+            .tabs()
+            .active_tab_id();
+        ctrl.persisted.open_windows[0].active_tab_id = Some(TabId(Uuid::new_v4()));
+        save_state_atomic(&path, &ctrl.persisted).unwrap();
+        let mut restored = restart(path.clone());
+        assert_eq!(restored.active_tab_id(WindowId(1)), Some(fallback));
+        assert!(
+            restored.flush_dirty_state(),
+            "live layout must replace stale tab on quit"
+        );
+        assert_eq!(
+            crate::storage::load_state(&path).unwrap().open_windows[0].active_tab_id,
+            Some(fallback)
+        );
+        assert!(
+            !restored.flush_dirty_state(),
+            "unchanged layout should skip redundant writes"
+        );
+    }
+
+    #[test]
+    fn layout_restart_update_focus_and_workspace_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = restart(path.clone());
+        for (id, name) in [(2, "Work"), (3, "Personal")] {
+            ctrl.open_new_window(Some(WindowId(1)));
+            ctrl.create_and_open_workspace(WindowId(id), name, None);
+        }
+        for (w, x) in ctrl.open_window_ids().into_iter().zip([10., 20., 30.]) {
+            ctrl.handle_window_resized(w, WindowRect::new(x, 60., 960., 650.));
+        }
+        ctrl.persist();
+        ctrl.handle_window_focused(WindowId(2));
+        assert!(ctrl.has_dirty_state(), "focus alone must schedule a save");
+        let mut expected = layout(&ctrl);
+        expected.swap(1, 2);
+        ctrl.flush_pending_save().unwrap();
+        let mut ctrl = restart(ctrl.restart_cli_args().unwrap()[1].clone().into());
+        assert_eq!(layout(&ctrl), expected);
+        assert_eq!(ctrl.last_workspace, Some(expected[2].0));
+        let removed = expected[2].0;
+        ctrl.confirm_delete_workspace(WindowId(3), removed);
+        let restored = restart(path);
+        assert_eq!(layout(&restored), layout(&ctrl));
+        assert_ne!(restored.last_workspace, Some(removed));
+        assert_eq!(layout(&restored).len(), 3);
+    }
+
+    #[test]
+    fn layout_restart_shared_workspace_preserves_independent_tabs_and_rects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = restart(path.clone());
+        ctrl.open_new_window(Some(WindowId(1)));
+        let active = ctrl.persisted.registry.workspaces()[0]
+            .tabs()
+            .active_tab_id();
+        ctrl.handle_window_resized(WindowId(1), WindowRect::new(90., 80., 1000., 700.));
+        ctrl.handle_window_focused(WindowId(1));
+        let mut expected = layout(&ctrl);
+        assert_ne!(expected[0].1, expected[1].1);
+        assert_ne!(expected[0].2, expected[1].2);
+        expected.reverse();
+        assert!(ctrl.flush_dirty_state(), "quit should flush pending layout");
+        let restored = restart(path);
+        assert_eq!(layout(&restored), expected);
+        assert_eq!(
+            restored.persisted.registry.workspaces()[0]
+                .tabs()
+                .active_tab_id(),
+            active
+        );
+    }
+
     fn page_update(url: &str, is_loading: bool) -> WebViewStateUpdate<'_> {
         WebViewStateUpdate {
             url: Some(url),
@@ -3333,7 +3536,7 @@ mod tests {
             .registry
             .create_workspace("Personal", None)
             .unwrap();
-        c.create_window(target, WindowRect::default(), false);
+        c.create_window(target, WindowRect::default(), WindowStart::Restore(None));
         c.open_new_window(Some(dest));
         let other = WindowId(4);
         let before = [dest, other].map(|w| c.active_tab_id(w));
@@ -5523,6 +5726,24 @@ mod tests {
     }
 
     #[test]
+    fn closing_peer_active_tab_saves_reconciled_selection_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = restart(path.clone());
+        let first = WindowId(1);
+        let peer = WindowId(2);
+        ctrl.open_new_window(Some(first));
+        let removed = ctrl.active_tab_id(peer).unwrap();
+        ctrl.close_tab(first, removed);
+        let saved = crate::storage::load_state(&path).unwrap();
+        assert_ne!(ctrl.active_tab_id(peer), Some(removed));
+        assert_eq!(
+            saved.open_windows[1].active_tab_id,
+            ctrl.active_tab_id(peer)
+        );
+    }
+
+    #[test]
     fn closing_shared_stack_restores_both_windows() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctrl =
@@ -5547,6 +5768,15 @@ mod tests {
         let replacement = ctrl.active_tab_id(first).unwrap();
         assert_ne!(replacement, original);
         assert_ne!(replacement, blank);
+        let saved = crate::storage::load_state(&ctrl.state_path).unwrap();
+        assert_eq!(
+            saved
+                .open_windows
+                .iter()
+                .map(|w| w.active_tab_id)
+                .collect::<Vec<_>>(),
+            [Some(replacement); 2]
+        );
         for (window_id, removed) in [(first, original), (second, blank)] {
             assert_eq!(ctrl.active_tab_id(window_id), Some(replacement));
             assert!(effects.contains(&PlatformEffect::DestroyWebViews {

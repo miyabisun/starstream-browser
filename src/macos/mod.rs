@@ -130,6 +130,8 @@ unsafe extern "C" {
     fn ss_macos_datastore_identifier_exists(workspace_uuid: *const c_char) -> bool;
     fn ss_macos_datastore_identifier_absent(workspace_uuid: *const c_char) -> bool;
     fn ss_macos_datastore_cookie_count(workspace_uuid: *const c_char) -> i64;
+    fn ss_macos_teardown_windows();
+    fn ss_macos_window_shows_tab(win_id: u64, tab_uuid: *const c_char) -> bool;
     fn ss_macos_window_has_workspace(win_id: u64, workspace_uuid: *const c_char) -> bool;
     pub(crate) fn ss_macos_remove_datastore_sync(workspace_uuid: *const c_char) -> bool;
 
@@ -817,6 +819,7 @@ pub extern "C" fn ss_rust_on_flush_dirty_state() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_window_focused(win_id: u64) {
     with_controller_mut(|ctrl| ctrl.handle_window_focused(WindowId(win_id)));
+    schedule_state_flush_if_dirty();
 }
 
 #[unsafe(no_mangle)]

@@ -1578,6 +1578,89 @@ fn verify_navigation_errors(window_id: WindowId, env: &mut SmokeEnv) -> Result<(
     Ok(())
 }
 
+fn shutdown_smoke_windows() {
+    // SAFETY: Use the normal quit path on the main thread, retaining the app delegate for probes.
+    unsafe { super::ss_macos_teardown_windows() };
+    shutdown_runtime_now();
+    pump_ms(80);
+}
+
+fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
+    let path = env.temp_dir.join("window-restart.json");
+    let ctrl = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+    install_runtime(ctrl, Some(env.pb_cstr.clone()), true);
+    execute_effects(
+        with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default(),
+    );
+    let first = WindowId(1);
+    let shared = workspace_of(first)?;
+    env.created_workspaces.push(shared);
+    let second = open_second_window(first)?;
+    super::ss_rust_on_new_window(first.0);
+    let third = WindowId(3);
+    execute_effects(
+        with_controller_mut(|c| c.create_and_open_workspace(third, "Travel", None))
+            .unwrap_or_default(),
+    );
+    let other = workspace_of(third)?;
+    env.created_workspaces.push(other);
+    let tabs = [
+        active_tab_of(first)?,
+        active_tab_of(second)?,
+        active_tab_of(third)?,
+    ];
+    if shared == other || tabs[0] == tabs[1] {
+        return Err("invalid multi-window restart fixture".into());
+    }
+    for (w, width) in [(first, 880.), (second, 900.), (third, 920.)] {
+        // SAFETY: Resize each background window on the main thread.
+        unsafe { ss_macos_window_set_content_size(w.0, width, 600.) };
+    }
+    with_controller_mut(AppController::flush_pending_save).ok_or("missing runtime")??;
+    // Simulate key-window notifications without activating the application.
+    super::ss_rust_on_window_focused(second.0);
+    // SAFETY: Inspect the main-thread debounce timer.
+    if !unsafe { ss_macos_has_active_state_flush_timer() } {
+        return Err("focus did not schedule layout persistence".into());
+    }
+    pump_ms(super::STATE_FLUSH_DEBOUNCE_MS + 150);
+    let saved = load_state(&path).map_err(|e| e.to_string())?;
+    if saved.open_windows.len() != 3 || !saved.open_windows[1].focused {
+        return Err("debounced focus was not persisted".into());
+    }
+    super::ss_rust_on_window_focused(first.0);
+    shutdown_smoke_windows();
+    let ctrl = AppController::load_from_disk(path, SystemAppearance::Dark);
+    install_runtime(ctrl, Some(env.pb_cstr.clone()), true);
+    execute_effects(
+        with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default(),
+    );
+    for (w, workspace, tab, width) in [
+        (first, shared, tabs[1], 900.0_f64),
+        (second, other, tabs[2], 920.),
+        (third, shared, tabs[0], 880.),
+    ] {
+        check_binding(w, workspace, 3)?;
+        let uuid = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+        let (mut actual_width, mut height) = (0., 0.);
+        // SAFETY: The UUID and output pointers remain valid for the main-thread queries.
+        let shown = unsafe {
+            super::ss_macos_window_get_content_size(w.0, &raw mut actual_width, &raw mut height);
+            super::ss_macos_window_shows_tab(w.0, uuid.as_ptr())
+        };
+        if !shown
+            || active_tab_of(w)? != tab
+            || (actual_width - width).abs() > 0.5
+            || (height - 600.).abs() > 0.5
+        {
+            return Err(format!(
+                "restored native window {w} has the wrong tab or size"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_smoke_phases(
     env: &mut SmokeEnv,
     reinit_safety: ReinitSafetyMetrics,
@@ -1608,14 +1691,9 @@ fn execute_smoke_phases(
     let final_live = unsafe { ss_macos_window_live_webview_count(win_work.0) };
     let forbidden_update_requests = phase_update(win_work, env)?;
 
-    for wid in with_controller(AppController::open_window_ids).unwrap_or_default() {
-        // SAFETY: Close in-process smoke windows before launching packaged `.app` & bare binary.
-        unsafe {
-            ss_macos_window_close(wid.0);
-        }
-    }
-    pump_ms(80);
-
+    shutdown_smoke_windows();
+    verify_window_restart(env)?;
+    shutdown_smoke_windows();
     let app_launch = phase_verify_packaged_and_bare_launch(env)?;
 
     let metrics = SmokeMetrics {

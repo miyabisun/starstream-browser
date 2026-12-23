@@ -10,15 +10,76 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    tabs::TabId,
     theme::ThemeMode,
     url_input::{SearchEnginePreset, effective_search_template, validate_custom_search_template},
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, VaultwardenClient,
     },
-    workspace::WorkspaceRegistry,
+    workspace::{WindowRect, WorkspaceRegistry},
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedWindowState {
+    pub workspace_id: Uuid,
+    pub window_rect: WindowRect,
+    pub active_tab_id: Option<TabId>,
+    #[serde(default)]
+    pub focused: bool,
+}
+
+fn parse_uuid(value: &serde_json::Value) -> Option<Uuid> {
+    Uuid::parse_str(value.as_str()?).ok()
+}
+
+fn normalize_windows(
+    raw: &serde_json::Value,
+    registry: &WorkspaceRegistry,
+) -> Vec<PersistedWindowState> {
+    let Some(entries) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut windows: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            let workspace_id = parse_uuid(&entry["workspace_id"])?;
+            let ws = registry.workspace(workspace_id)?;
+            let fallback = ws.window_rect();
+            let rect = &entry["window_rect"];
+            let field = |key: &str, default| {
+                rect[key]
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(default)
+            };
+            Some(PersistedWindowState {
+                workspace_id,
+                window_rect: WindowRect::new(
+                    field("x", fallback.x),
+                    field("y", fallback.y),
+                    field("width", fallback.width),
+                    field("height", fallback.height),
+                ),
+                active_tab_id: parse_uuid(&entry["active_tab_id"])
+                    .map(TabId)
+                    .filter(|id| ws.tabs().tab(*id).is_some()),
+                focused: entry["focused"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    if !windows.is_empty() {
+        let focus = windows
+            .iter()
+            .rposition(|w| w.focused)
+            .unwrap_or(windows.len() - 1);
+        for (index, window) in windows.iter_mut().enumerate() {
+            window.focused = index == focus;
+        }
+    }
+    windows
+}
 
 /// Non-secret local browser state persisted across restarts.
 ///
@@ -44,6 +105,10 @@ pub struct PersistedBrowserState {
     pub vault_device_id: Uuid,
     #[serde(default = "default_persist_vault_session")]
     pub persist_vault_session: bool,
+    #[serde(default)]
+    pub open_windows: Vec<PersistedWindowState>,
+    #[serde(default)]
+    pub last_workspace_id: Option<Uuid>,
     pub registry: WorkspaceRegistry,
 }
 
@@ -64,6 +129,8 @@ impl Default for PersistedBrowserState {
             bitwarden_email: None,
             vault_device_id: Uuid::new_v4(),
             persist_vault_session: default_persist_vault_session(),
+            open_windows: Vec::new(),
+            last_workspace_id: None,
             registry: WorkspaceRegistry::new(),
         }
     }
@@ -179,6 +246,10 @@ struct RawPersistedBrowserState {
     vaultwarden_server_url: Option<String>,
     #[serde(default)]
     vaultwarden_email: Option<String>,
+    #[serde(default)]
+    open_windows: serde_json::Value,
+    #[serde(default)]
+    last_workspace_id: serde_json::Value,
     registry: WorkspaceRegistry,
 }
 
@@ -275,6 +346,9 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         bitwarden_email: clean_email,
         vault_device_id,
         persist_vault_session: raw.persist_vault_session,
+        open_windows: normalize_windows(&raw.open_windows, &registry),
+        last_workspace_id: parse_uuid(&raw.last_workspace_id)
+            .filter(|id| registry.workspace(*id).is_some()),
         registry,
     })
 }
@@ -300,6 +374,147 @@ pub fn load_state_or_recover(path: &Path) -> RecoveredState {
 mod tests {
     use super::*;
     use crate::{tabs::ScrollPosition, workspace::WindowRect};
+
+    #[test]
+    fn layout_restart_repairs_individual_windows_without_losing_tabs() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = PersistedBrowserState::default();
+        let first = state.registry.workspaces()[0].id();
+        let first_tab = state.registry.workspaces()[0].active_tab_id();
+        let second = state.registry.create_workspace("Docs", None).unwrap();
+        let fallback = WindowRect::new(200., 140., 1440., 900.);
+        state.registry.set_window_rect(second, fallback).unwrap();
+        let ws = state.registry.workspace_mut(second).unwrap();
+        let second_tab = ws.active_tab_id();
+        ws.tabs_mut().open_tab("https://docs.example.com/").unwrap();
+
+        save_state_atomic(&path, &state).unwrap();
+        let clean_registry = load_state(&path).unwrap().registry;
+
+        let sibling = PersistedWindowState {
+            workspace_id: first,
+            window_rect: WindowRect::new(-40., 50., 1200., 800.),
+            active_tab_id: Some(first_tab),
+            focused: true,
+        };
+        let mut raw = serde_json::to_value(&state).unwrap();
+        raw["last_workspace_id"] = json!(second);
+        raw["open_windows"] = json!([
+            null, {}, {"workspace_id": "invalid", "focused": true},
+            {"workspace_id": second, "active_tab_id": "oops", "focused": "yes",
+             "window_rect": {"x": -10, "y": 20, "width": null, "height": 750}},
+            sibling,
+            {"workspace_id": second, "active_tab_id": first_tab, "focused": 1,
+             "window_rect": {"width": 1, "height": "bad"}},
+            {"workspace_id": second, "active_tab_id": second_tab, "window_rect": false},
+            {"workspace_id": second, "window_rect": null},
+            {"workspace_id": second, "window_rect": {"x": 15, "y": 25, "width": 1000}},
+            {"workspace_id": second},
+            {"workspace_id": 42, "focused": true}
+        ]);
+        fs::write(&path, raw.to_string()).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert_eq!(loaded.registry, clean_registry);
+        assert_eq!(loaded.last_workspace_id, Some(second));
+        let repaired = PersistedWindowState {
+            workspace_id: second,
+            window_rect: fallback,
+            active_tab_id: None,
+            focused: false,
+        };
+        assert_eq!(
+            loaded.open_windows,
+            [
+                PersistedWindowState {
+                    window_rect: WindowRect::new(-10., 20., 1440., 750.),
+                    ..repaired
+                },
+                sibling,
+                PersistedWindowState {
+                    window_rect: WindowRect::new(200., 140., 1., 900.),
+                    ..repaired
+                },
+                PersistedWindowState {
+                    active_tab_id: Some(second_tab),
+                    ..repaired
+                },
+                repaired,
+                PersistedWindowState {
+                    window_rect: WindowRect::new(15., 25., 1000., 900.),
+                    ..repaired
+                },
+                repaired,
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_restart_ignores_malformed_top_level_layout_fields() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = PersistedBrowserState::default();
+        let id = state.registry.workspaces()[0].id();
+        let mut raw = serde_json::to_value(&state).unwrap();
+        for invalid in [json!("bad"), json!({}), json!(42), json!(null)] {
+            raw["last_workspace_id"] = invalid.clone();
+            raw["open_windows"] = json!([{"workspace_id": id}]);
+            fs::write(&path, raw.to_string()).unwrap();
+            let loaded = load_state(&path).unwrap();
+            assert_eq!(loaded.registry, state.registry);
+            assert_eq!(loaded.last_workspace_id, None);
+            assert_eq!(loaded.open_windows.len(), 1);
+            assert!(loaded.open_windows[0].focused);
+
+            raw["last_workspace_id"] = json!(id);
+            raw["open_windows"] = invalid;
+            fs::write(&path, raw.to_string()).unwrap();
+            let loaded = load_state(&path).unwrap();
+            assert_eq!(loaded.registry, state.registry);
+            assert_eq!(loaded.last_workspace_id, Some(id));
+            assert_eq!(loaded.open_windows, []);
+        }
+    }
+
+    #[test]
+    fn layout_restart_sanitizes_stale_windows_and_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = PersistedBrowserState::default();
+        let id = state.registry.workspaces()[0].id();
+        let unknown_id = Uuid::new_v4();
+        let mut json = serde_json::to_value(state).unwrap();
+        let window = serde_json::json!({
+            "workspace_id": id, "active_tab_id": unknown_id, "focused": true,
+            "window_rect": {"x": -20., "y": 30., "width": -1., "height": 2.}
+        });
+        json["last_workspace_id"] = serde_json::json!(unknown_id);
+        json["open_windows"] = serde_json::json!([window, window, window]);
+        json["open_windows"][2]["workspace_id"] = serde_json::json!(unknown_id);
+        for focused in [true, false] {
+            for i in 0..2 {
+                json["open_windows"][i]["focused"] = focused.into();
+            }
+            fs::write(&path, json.to_string()).unwrap();
+            let loaded = load_state(&path).unwrap();
+            let windows = loaded.open_windows;
+            assert_eq!(windows.len(), 2);
+            assert!(
+                !windows[0].focused && windows[1].focused,
+                "last valid window should be focused"
+            );
+            assert_eq!(windows[0].active_tab_id, None);
+            assert_eq!(
+                windows[0].window_rect,
+                WindowRect::new(-20., 30., 800., 560.)
+            );
+            assert_eq!(loaded.last_workspace_id, None);
+        }
+    }
 
     #[test]
     fn defaults_to_official_bitwarden_us_cloud_without_custom_server() {
