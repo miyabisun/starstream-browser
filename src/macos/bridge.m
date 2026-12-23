@@ -178,6 +178,14 @@ typedef struct { double width, height; } SSPopupSize;
 extern void ss_rust_on_popup_opened(uint64_t win_id, const char *opener_tab_id);
 extern void ss_rust_on_popup_closed(uint64_t win_id, const char *opener_tab_id);
 extern SSPopupSize ss_rust_popup_size(double width, double height);
+extern uint8_t ss_rust_navigation_action_policy(const char *, bool, bool, bool);
+extern uint8_t ss_rust_navigation_response_policy(const char *, bool, const char *);
+extern bool ss_rust_is_download_redirect_allowed(const char *);
+extern bool ss_rust_download_reserve_path(const char *, const char *, char *, size_t, char *, size_t);
+extern void ss_rust_download_release_path(const char *);
+extern void ss_rust_on_download_started(uint64_t, const char *);
+extern void ss_rust_on_download_finished(uint64_t, const char *);
+extern void ss_rust_on_download_failed(uint64_t, const char *, const char *);
 extern bool ss_rust_navigation_allowed(const char *url, bool main_frame, bool new_window);
 extern bool ss_rust_on_adopt_popup_tab(uint64_t win_id, const char *url, char *out, size_t cap);
 extern bool ss_rust_is_navigable_url_allowed(const char *url_utf8);
@@ -1386,9 +1394,10 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
         return;
     }
     BOOL isDanger = [self.tone isEqualToString:@"danger"];
+    BOOL isInfo = [self.tone isEqualToString:@"info"];
     BOOL isWarning = [self.tone isEqualToString:@"warning"];
-    NSColor *bg = isDanger ? p.dangerSubtle : (isWarning ? p.warningSubtle : p.successSubtle);
-    NSColor *fg = isDanger ? p.danger : (isWarning ? p.warning : p.success);
+    NSColor *bg = isInfo ? p.primarySubtle : isDanger ? p.dangerSubtle : (isWarning ? p.warningSubtle : p.successSubtle);
+    NSColor *fg = isInfo ? p.primary : isDanger ? p.danger : (isWarning ? p.warning : p.success);
     NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:box xRadius:8.0 yRadius:8.0];
     [bg setFill];
@@ -1398,7 +1407,7 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     [path stroke];
 
     NSRect iconRect = NSMakeRect(10.0, (self.bounds.size.height - 15.0) * 0.5, 15.0, 15.0);
-    ssDrawVectorIcon((isDanger || isWarning) ? SSIconAlert : SSIconCheck, iconRect, fg);
+    ssDrawVectorIcon(isInfo ? SSIconChevronDown : (isDanger || isWarning) ? SSIconAlert : SSIconCheck, iconRect, fg);
 
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1480,8 +1489,16 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 - (void)customizeContextMenu:(NSMenu *)menu;
 @end
 
-@interface SSTabWebViewEntry : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
+@interface SSWebDelegate : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
+@property (nonatomic) BOOL hasCommittedDocument;
+@property (nonatomic) BOOL retainedForDownload;
+- (BOOL)isChildContext;
+- (void)closeEmptyChild;
+@end
+
+@interface SSTabWebViewEntry : SSWebDelegate <WKScriptMessageHandler>
+@property (nonatomic) BOOL isAdoptedChildTab;
 @property (nonatomic, copy) NSString *tabId;
 @property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, copy) NSString *committedURL;
@@ -1508,8 +1525,7 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
 @end
 
-@interface SSPopupWindowController : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
-@property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
+@interface SSPopupWindowController : SSWebDelegate <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, strong) SSSurfaceBandView *originBar;
@@ -2550,18 +2566,236 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 }
 @end
 
+static NSString *gDownloadsOverride;
+static BOOL gSmokeConfirm = YES;
+static NSString *gSmokePrompt;
+
+void ss_macos_set_downloads_dir_override(const char *path) {
+    gDownloadsOverride = path ? [NSString stringWithUTF8String:path] : nil;
+}
+
+void ss_macos_set_dialog_responses(bool confirm, const char *prompt) {
+    gSmokeConfirm = confirm;
+    gSmokePrompt = prompt ? [NSString stringWithUTF8String:prompt] : nil;
+}
+
+static NSString *ssDownloadsDirectory(void) {
+    if (gDownloadsOverride || gBackgroundSmokeMode) return gDownloadsOverride;
+    NSString *path = NSProcessInfo.processInfo.environment[@"STARSTREAM_DOWNLOADS_DIR"];
+    if (path.length) return path;
+    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory
+                                               inDomains:NSUserDomainMask].firstObject.path;
+}
+
+@interface SSDownloadRecord : NSObject
+@property (nonatomic) uint64_t windowId;
+@property (nonatomic, copy) NSString *destinationPath;
+@property (nonatomic, copy) NSString *filename;
+@property (nonatomic, strong) WKWebView *retainedWebView;
+@end
+@implementation SSDownloadRecord
+@end
+
+@interface SSDownloadManager : NSObject <WKDownloadDelegate>
+@property (nonatomic, strong) NSMapTable<WKDownload *, SSDownloadRecord *> *active;
+@property (nonatomic) uint64_t completed;
+@property (nonatomic) uint64_t failed;
+@property (nonatomic, copy) NSString *lastPath;
+@end
+
+@implementation SSDownloadManager
++ (instancetype)sharedManager {
+    static SSDownloadManager *manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        manager = [SSDownloadManager new];
+        manager.active = [NSMapTable strongToStrongObjectsMapTable];
+    });
+    return manager;
+}
+
+- (void)track:(WKDownload *)download windowId:(uint64_t)windowId retainView:(WKWebView *)view {
+    SSDownloadRecord *record = [SSDownloadRecord new];
+    record.windowId = windowId;
+    record.filename = @"download";
+    record.retainedWebView = view;
+    [self.active setObject:record forKey:download];
+    download.delegate = self;
+}
+
+- (SSDownloadRecord *)remove:(WKDownload *)download {
+    SSDownloadRecord *record = [self.active objectForKey:download];
+    if (record.destinationPath) ss_rust_download_release_path(record.destinationPath.UTF8String);
+    record.retainedWebView = nil;
+    [self.active removeObjectForKey:download];
+    return record;
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
+    suggestedFilename:(NSString *)suggested completionHandler:(void (^)(NSURL *))complete {
+    SSDownloadRecord *record = [self.active objectForKey:download];
+    if (!record) { complete(nil); return; }
+    if (!suggested.length) suggested = response.suggestedFilename;
+    if (!suggested.length) suggested = response.URL.lastPathComponent;
+    if (!suggested.length) suggested = @"download";
+    char path[4096], name[256];
+    if (!ss_rust_download_reserve_path(ssDownloadsDirectory().UTF8String, suggested.UTF8String,
+                                       path, sizeof(path), name, sizeof(name))) {
+        [self remove:download];
+        self.failed++;
+        ss_rust_on_download_failed(record.windowId, "download", "保存先を確保できません");
+        complete(nil);
+        return;
+    }
+    record.destinationPath = [NSString stringWithUTF8String:path];
+    record.filename = [NSString stringWithUTF8String:name];
+    ss_rust_on_download_started(record.windowId, name);
+    complete([NSURL fileURLWithPath:record.destinationPath]);
+}
+
+- (void)download:(WKDownload *)download willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+      newRequest:(NSURLRequest *)request decisionHandler:(void (^)(WKDownloadRedirectPolicy))decide {
+    (void)response;
+    BOOL allow = ss_rust_is_download_redirect_allowed(request.URL.absoluteString.UTF8String);
+    if (!allow) {
+        SSDownloadRecord *record = [self remove:download];
+        if (record) {
+            self.failed++;
+            ss_rust_on_download_failed(record.windowId, record.filename.UTF8String, "許可されていない転送先です");
+        }
+    }
+    decide(allow ? WKDownloadRedirectPolicyAllow : WKDownloadRedirectPolicyCancel);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download {
+    SSDownloadRecord *record = [self remove:download];
+    if (!record) return;
+    self.completed++;
+    self.lastPath = record.destinationPath;
+    ss_rust_on_download_finished(record.windowId, record.filename.UTF8String);
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)data {
+    (void)data;
+    SSDownloadRecord *record = [self remove:download];
+    if (!record || ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) return;
+    self.failed++;
+    NSString *reason = [NSString stringWithFormat:@"エラー %ld", (long)error.code];
+    ss_rust_on_download_failed(record.windowId, record.filename.UTF8String, reason.UTF8String);
+}
+@end
+
+char *ss_macos_download_stats(uint64_t *active, uint64_t *completed, uint64_t *failed) {
+    SSDownloadManager *manager = SSDownloadManager.sharedManager;
+    *active = manager.active.count;
+    *completed = manager.completed;
+    *failed = manager.failed;
+    return ssCopyUTF8StringOrNull(manager.lastPath);
+}
+
+static NSAlert *ssScriptAlert(WKFrameInfo *frame, NSString *message) {
+    NSAlert *alert = [NSAlert new];
+    WKSecurityOrigin *origin = frame.securityOrigin;
+    NSString *title = origin.host.length ?
+        [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host] : @"不明なオリジン";
+    if (origin.port) title = [title stringByAppendingFormat:@":%ld", (long)origin.port];
+    alert.messageText = title;
+    alert.informativeText = message;
+    [alert addButtonWithTitle:@"OK"];
+    return alert;
+}
+
+@implementation SSWebDelegate
+- (void)webView:(WKWebView *)view runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))complete {
+    if (gBackgroundSmokeMode || !view.window) { complete(); return; }
+    [ssScriptAlert(frame, message) beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
+        (void)result;
+        complete();
+    }];
+}
+
+- (void)webView:(WKWebView *)view runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))complete {
+    if (gBackgroundSmokeMode || !view.window) { complete(gBackgroundSmokeMode && gSmokeConfirm); return; }
+    NSAlert *alert = ssScriptAlert(frame, message);
+    [alert addButtonWithTitle:@"キャンセル"];
+    [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
+        complete(result == NSAlertFirstButtonReturn);
+    }];
+}
+
+- (void)webView:(WKWebView *)view runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)text initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSString *))complete {
+    if (gBackgroundSmokeMode || !view.window) {
+        complete(gBackgroundSmokeMode && gSmokeConfirm ? (gSmokePrompt ?: text ?: @"") : nil);
+        return;
+    }
+    NSAlert *alert = ssScriptAlert(frame, prompt);
+    [alert addButtonWithTitle:@"キャンセル"];
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)];
+    input.stringValue = text ?: @"";
+    alert.accessoryView = input;
+    alert.window.initialFirstResponder = input;
+    [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
+        complete(result == NSAlertFirstButtonReturn ? input.stringValue : nil);
+    }];
+}
+
+- (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)navigation
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+    (void)view;
+    NSURLResponse *response = navigation.response;
+    NSString *disposition = nil;
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        disposition = [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Content-Disposition"];
+    }
+    uint8_t policy = ss_rust_navigation_response_policy(disposition.UTF8String, navigation.canShowMIMEType,
+                                                         response.URL.absoluteString.UTF8String);
+    decide(policy == 2 ? WKNavigationResponsePolicyDownload :
+           policy == 1 ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+}
+
+- (void)trackDownload:(WKDownload *)download view:(WKWebView *)view {
+    BOOL ghost = !self.hasCommittedDocument && [self isChildContext];
+    [SSDownloadManager.sharedManager track:download windowId:self.ownerWindow.windowId retainView:ghost ? view : nil];
+    if (ghost) {
+        self.retainedForDownload = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.hasCommittedDocument && view.navigationDelegate == self) [self closeEmptyChild];
+        });
+    }
+}
+
+- (BOOL)isChildContext { return NO; }
+- (void)closeEmptyChild {}
+
+- (void)webView:(WKWebView *)view navigationAction:(WKNavigationAction *)action didBecomeDownload:(WKDownload *)download {
+    (void)action;
+    [self trackDownload:download view:view];
+}
+
+- (void)webView:(WKWebView *)view navigationResponse:(WKNavigationResponse *)response didBecomeDownload:(WKDownload *)download {
+    (void)response;
+    [self trackDownload:download view:view];
+}
+@end
+
 static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
     NSString *url = action.request.URL.absoluteString ?: @"";
     WKFrameInfo *frame = action.targetFrame;
-    BOOL allowed = ss_rust_navigation_allowed(url.UTF8String, frame.isMainFrame, frame == nil);
-    return allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
+    uint8_t policy = ss_rust_navigation_action_policy(url.UTF8String, frame.isMainFrame, frame == nil,
+                                                       action.shouldPerformDownload);
+    return policy == 2 ? WKNavigationActionPolicyDownload :
+           policy == 1 ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
 }
 
 static WKNavigationActionPolicy ssLinkNavigationPolicy(WKNavigationAction *action,
                                                         SSBrowserWindowController *owner,
                                                         NSString *sourceTabId) {
     WKNavigationActionPolicy policy = ssNavigationPolicy(action);
-    if (policy == WKNavigationActionPolicyCancel || !owner ||
+    if (policy != WKNavigationActionPolicyAllow || !owner ||
         action.navigationType != WKNavigationTypeLinkActivated) return policy;
 
     NSString *url = action.request.URL.absoluteString;
@@ -2589,6 +2823,9 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 }
 
 @implementation SSPopupWindowController
+- (BOOL)isChildContext { return YES; }
+- (void)closeEmptyChild { [self.window close]; }
+
 - (void)presentView:(SSWebView *)view features:(WKWindowFeatures *)features {
     SSPopupSize size = ss_rust_popup_size(features.width ? features.width.doubleValue : NAN,
                                          features.height ? features.height.doubleValue : NAN);
@@ -2689,6 +2926,9 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     self.provisionalNavigation = nil;
     self.isProvisionalNavigation = NO;
     self.committedURL = webView.URL.absoluteString;
+    if (self.committedURL.length && ![self.committedURL isEqualToString:@"about:blank"]) {
+        self.hasCommittedDocument = YES;
+    }
     self.errorBanner.hidden = YES;
     [self updateOrigin];
 }
@@ -2758,7 +2998,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     for (NSString *key in @[@"URL", @"title"]) {
         [view removeObserver:self forKeyPath:key context:kSSWebViewKVOContext];
     }
-    [view stopLoading];
+    if (!self.retainedForDownload) [view stopLoading];
     [view removeFromSuperview];
     self.webView = nil;
     SSBrowserWindowController *owner = self.ownerWindow;
@@ -2858,6 +3098,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 @end
 
 @implementation SSTabWebViewEntry
+- (BOOL)isChildContext { return self.isAdoptedChildTab; }
+- (void)closeEmptyChild {
+    if (self.ownerWindow) ss_rust_on_tab_closed(self.ownerWindow.windowId, self.tabId.UTF8String);
+}
 
 - (BOOL)acceptsIcon:(NSUInteger)generation page:(NSString *)page {
     return generation == self.iconGeneration && !self.isProvisionalNavigation &&
@@ -3100,6 +3344,9 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     NSString *live = webView.URL.absoluteString;
     self.hasPageIcon = NO;
     self.committedURL = (live.length > 0) ? live : @"about:blank";
+    if (self.committedURL.length && ![self.committedURL isEqualToString:@"about:blank"]) {
+        self.hasCommittedDocument = YES;
+    }
     SSBrowserWindowController *owner = self.ownerWindow;
     if (owner) ss_rust_on_webview_navigation_committed(owner.windowId, self.tabId.UTF8String);
     [self reportStateToRustWithWebView:webView];
@@ -3638,7 +3885,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [entry detachKVOFromWebView:wv];
     wv.navigationDelegate = nil;
     wv.UIDelegate = nil;
-    [wv stopLoading];
+    if (!entry.retainedForDownload) [wv stopLoading];
     if (entry.ownsUserContentController) {
         WKUserContentController *ucc = wv.configuration.userContentController;
         BOOL shared = NO;
@@ -3675,24 +3922,31 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 - (WKWebView *)createChildFrom:(WKWebView *)source configuration:(WKWebViewConfiguration *)configuration
                         action:(WKNavigationAction *)action features:(WKWindowFeatures *)features {
     NSString *url = action.request.URL.absoluteString ?: @"";
-    if (url.length && !ss_rust_is_navigable_url_allowed(url.UTF8String)) return nil;
+    if (action.shouldPerformDownload) {
+        if (ss_rust_navigation_action_policy(url.UTF8String, true, true, true) != 2) return nil;
+    } else if (!ss_rust_navigation_allowed(url.UTF8String, true, true)) {
+        return nil;
+    }
+    NSString *opener = ((SSWebView *)source).ssEntry.tabId;
+    if ([source.UIDelegate isKindOfClass:SSPopupWindowController.class]) {
+        opener = ((SSPopupWindowController *)source.UIDelegate).openerTabId;
+    }
     // WebKit performs the original navigation after this delegate returns.
     configuration.upgradeKnownHostsToHTTPS = NO;
     SSWebView *child = [[SSWebView alloc] initWithFrame:self.webViewContainer.bounds configuration:configuration];
     if (features.width || features.height) {
         SSPopupWindowController *popup = [[SSPopupWindowController alloc] init];
         popup.ownerWindow = self;
-        popup.openerTabId = ((SSWebView *)source).ssEntry.tabId;
-        if ([source.UIDelegate isKindOfClass:SSPopupWindowController.class]) {
-            popup.openerTabId = ((SSPopupWindowController *)source.UIDelegate).openerTabId;
-        }
+        popup.openerTabId = opener;
         if (popup.openerTabId.length) ss_rust_on_popup_opened(self.windowId, popup.openerTabId.UTF8String);
         [self.popupControllers addObject:popup];
         [popup presentView:child features:features];
     } else {
         if (self.pendingTab) return nil;
         self.pendingTab = child;
-        self.pendingOpener = ((SSWebView *)source).ssEntry.tabId;
+        self.pendingOpener = opener;
+        // WebKit owns the original request. Ephemeral URLs cannot be restored from disk.
+        if (action.shouldPerformDownload) url = @"about:blank";
         char tabId[37] = {0};
         bool adopted = ss_rust_on_adopt_popup_tab(self.windowId, url.UTF8String, tabId, sizeof(tabId));
         self.pendingTab = nil;
@@ -5211,6 +5465,16 @@ static void ssTeardownAllWindowsAndObservers(void) {
     ss_rust_on_new_window(ssCurrentTargetWindowId());
 }
 
+- (void)menuOpenDownloads:(id)sender {
+    (void)sender;
+    NSString *dir = ssDownloadsDirectory();
+    if (dir.length && !gBackgroundSmokeMode) {
+        if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                                     attributes:nil error:NULL]) return;
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
+    }
+}
+
 - (void)menuNewTab:(id)sender {
     (void)sender;
     uint64_t wid = ssCurrentTargetWindowId();
@@ -5332,6 +5596,8 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     newWindowItem.target = target;
     NSMenuItem *newTab = [fileMenu addItemWithTitle:@"新規タブ" action:@selector(menuNewTab:) keyEquivalent:@"t"];
     newTab.target = target;
+    [fileMenu addItemWithTitle:@"ダウンロードフォルダを開く"
+                        action:@selector(menuOpenDownloads:) keyEquivalent:@""].target = target;
     NSMenuItem *wsSwitch = [fileMenu addItemWithTitle:@"Workspace を切り替え / 新規…" action:@selector(menuOpenWorkspace:) keyEquivalent:@"N"];
     wsSwitch.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     wsSwitch.target = target;
@@ -6140,6 +6406,7 @@ void ss_macos_attach_pending_tab(uint64_t win_id, const char *tab_id) {
     entry.ownerWindow = owner;
     entry.tabId = [NSString stringWithUTF8String:tab_id];
     entry.isProvisionalNavigation = YES;
+    entry.isAdoptedChildTab = YES;
     entry.ownsUserContentController = NO;
     [owner attachView:owner.pendingTab entry:entry];
 }

@@ -153,6 +153,7 @@ pub struct WebViewStateUpdate<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusTone {
+    Info,
     Success,
     Warning,
     Danger,
@@ -186,6 +187,7 @@ impl Drop for ActiveUnlockJob {
 #[derive(Debug)]
 enum SessionNotice {
     General(StatusNotice),
+    Download(StatusNotice),
     NavigationError(TabId, String),
 }
 
@@ -220,7 +222,7 @@ struct WindowSession {
 impl SessionNotice {
     fn to_notice(&self) -> StatusNotice {
         match self {
-            Self::General(n) => n.clone(),
+            Self::General(n) | Self::Download(n) => n.clone(),
             Self::NavigationError(_, message) => StatusNotice {
                 tone: StatusTone::Danger,
                 message: message.clone(),
@@ -1347,6 +1349,11 @@ impl AppController {
             })?
             .ok()?;
         let id = transition.active_tab_id;
+        if let Some(blob) = url.filter(|s| crate::url_input::is_blob_http_url(s)) {
+            // Protect the adopted view even before WebKit reports its first page update.
+            let live = self.sessions.get_mut(&window_id)?.live.as_mut()?;
+            blob.clone_into(&mut live.views.get_mut(&id)?.url);
+        }
         self.clear_tab_notices(window_id);
         Some((id, self.apply_tab_transition(window_id, ws_id, transition)))
     }
@@ -2773,9 +2780,61 @@ impl AppController {
         vec![PlatformEffect::SyncWindowUi { window_id }]
     }
 
+    fn download_notice(
+        &mut self,
+        source: WindowId,
+        tone: StatusTone,
+        message: String,
+    ) -> Vec<PlatformEffect> {
+        let windows = self.open_window_ids();
+        let Some(window_id) = Some(source)
+            .filter(|w| windows.contains(w))
+            .or_else(|| self.focused_window.filter(|w| windows.contains(w)))
+            .or_else(|| windows.first().copied())
+        else {
+            return Vec::new();
+        };
+        self.set_session_notice(
+            window_id,
+            SessionNotice::Download(StatusNotice { tone, message }),
+        );
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn notify_download_started(&mut self, source: WindowId, name: &str) -> Vec<PlatformEffect> {
+        self.download_notice(source, StatusTone::Info, crate::download::started(name))
+    }
+
+    pub fn notify_download_finished(
+        &mut self,
+        source: WindowId,
+        name: &str,
+    ) -> Vec<PlatformEffect> {
+        self.download_notice(source, StatusTone::Success, crate::download::finished(name))
+    }
+
+    pub fn notify_download_failed(
+        &mut self,
+        source: WindowId,
+        name: &str,
+        reason: &str,
+    ) -> Vec<PlatformEffect> {
+        self.download_notice(
+            source,
+            StatusTone::Danger,
+            crate::download::failed(name, reason),
+        )
+    }
+
     pub fn set_window_notice(&mut self, window_id: WindowId, tone: StatusTone, message: String) {
-        let session = self.sessions.entry(window_id).or_default();
-        session.status_notice = Some(SessionNotice::General(StatusNotice { tone, message }));
+        self.set_session_notice(
+            window_id,
+            SessionNotice::General(StatusNotice { tone, message }),
+        );
+    }
+
+    fn set_session_notice(&mut self, window_id: WindowId, notice: SessionNotice) {
+        self.sessions.entry(window_id).or_default().status_notice = Some(notice);
     }
 
     pub fn clear_window_notice(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
@@ -3730,6 +3789,164 @@ mod tests {
                 "keep"
             );
         }
+    }
+
+    fn destroys_tab(effects: &[PlatformEffect], id: TabId) -> bool {
+        effects.iter().any(|effect| {
+            matches!(effect,
+                PlatformEffect::DestroyWebViews { tab_ids, .. } if tab_ids.contains(&id)
+            )
+        })
+    }
+
+    #[test]
+    fn blob_receipt_survives_lru_until_explicit_close() {
+        for initial_url in [Some("blob:https://example.com/id"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+            c.bootstrap_initial_window();
+            let w = WindowId(1);
+            let opener = c.active_tab_id(w).unwrap();
+            c.submit_address_bar(w, "https://example.com/");
+            let blob = initial_url.unwrap_or("blob:http://example.com/id");
+            let (child, mut effects) = c.adopt_popup_from(w, Some(opener), initial_url).unwrap();
+            if initial_url.is_none() {
+                effects.extend(c.on_webview_state_changed(w, child, page_update(blob, false)));
+            }
+            effects.extend(c.select_tab(w, opener));
+            effects.extend(c.open_new_tab(w, Some("https://example.com/one")));
+            effects.extend(c.open_new_tab(w, Some("https://example.com/two")));
+            effects.extend(c.select_tab(w, child));
+            assert!(!destroys_tab(&effects, child));
+            assert!(!effects.iter().any(|effect| matches!(effect,
+                PlatformEffect::SpawnOrRestoreWebView { plan, .. } if plan.tab_id == child
+            )));
+            assert_eq!(c.active_tab_id(w), Some(child));
+            assert_eq!(
+                c.sessions[&w].live.as_ref().unwrap().views[&child].url,
+                blob
+            );
+            c.flush_pending_save().unwrap();
+            assert!(!std::fs::read_to_string(path).unwrap().contains("blob:"));
+            assert!(destroys_tab(&c.close_tab(w, child), child));
+            assert!(!c.sessions[&w].live.as_ref().unwrap().contains(child));
+        }
+    }
+
+    #[test]
+    fn navigating_away_from_blob_restores_lru_eligibility() {
+        for address_bar in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c =
+                AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+            c.bootstrap_initial_window();
+            let w = WindowId(1);
+            let opener = c.active_tab_id(w).unwrap();
+            c.retain_popup_opener(w, opener);
+            let (child, _) = c
+                .adopt_popup_from(w, Some(opener), Some("blob:https://example.com/id"))
+                .unwrap();
+            let effects = c.open_new_tab(w, Some("https://example.com/other"));
+            assert!(!destroys_tab(&effects, child));
+            assert_eq!(c.live_webview_count(w), Some(3));
+            let url = "https://example.com/next";
+            if address_bar {
+                c.select_tab(w, child);
+                c.submit_address_bar(w, url);
+            } else {
+                c.on_webview_state_changed(w, child, page_update(url, false));
+            }
+            assert!(destroys_tab(
+                &c.open_new_tab(w, Some("https://example.com/final")),
+                child
+            ));
+            assert_eq!(c.live_webview_count(w), Some(2));
+        }
+    }
+
+    #[test]
+    fn blob_receipt_uses_live_url_without_persisting_an_object_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        let blob = "blob:https://example.com/id";
+        let opener = c.active_tab_id(w).unwrap();
+        c.on_webview_state_changed(w, opener, page_update("https://example.com/", false));
+        let (child, _) = c.adopt_popup_from(w, Some(opener), Some(blob)).unwrap();
+        for tab in [child, opener] {
+            c.on_webview_state_changed(w, tab, page_update(blob, false));
+            assert_eq!(
+                c.build_window_view_model(w, 1280., 800.)
+                    .unwrap()
+                    .address_text,
+                blob
+            );
+            assert_ne!(
+                c.persisted.registry.workspaces()[0]
+                    .tabs()
+                    .tab(tab)
+                    .unwrap()
+                    .url,
+                blob
+            );
+            c.close_tab(w, tab);
+        }
+    }
+
+    #[test]
+    fn download_notices_follow_the_source_then_surviving_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        let notice = |c: &AppController, w| {
+            c.build_window_view_model(w, 1280., 800.)
+                .unwrap()
+                .status_notice
+                .unwrap()
+        };
+        assert_eq!(
+            c.notify_download_started(w, "a"),
+            vec![PlatformEffect::SyncWindowUi { window_id: w }]
+        );
+        assert_eq!(
+            notice(&c, w),
+            StatusNotice {
+                tone: StatusTone::Info,
+                message: "「a」のダウンロードを開始しました".into()
+            }
+        );
+        c.open_new_window(Some(w));
+        let other = c.focused_window.unwrap();
+        assert_ne!(other, w);
+        let (child, _) = c.open_adopted_popup_tab(w, None).unwrap();
+        c.notify_download_finished(w, "a");
+        c.close_tab(w, child);
+        assert_eq!(
+            notice(&c, w),
+            StatusNotice {
+                tone: StatusTone::Success,
+                message: "「a」をダウンロードしました".into()
+            }
+        );
+        c.handle_window_closed(w);
+        assert_eq!(
+            c.notify_download_failed(w, "b", ""),
+            vec![PlatformEffect::SyncWindowUi { window_id: other }]
+        );
+        assert_eq!(notice(&c, other).tone, StatusTone::Danger);
+        c.focused_window = None;
+        c.notify_download_finished(w, "b");
+        assert_eq!(notice(&c, other).tone, StatusTone::Success);
+        c.handle_window_closed(other);
+        assert!(
+            c.notify_download_started(w, "a").is_empty(),
+            "no windows remain"
+        );
     }
 
     #[test]

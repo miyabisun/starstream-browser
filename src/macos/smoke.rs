@@ -202,6 +202,7 @@ pub struct SmokeMetrics {
     final_frontmost_app_pid: i32,
     frontmost_changes: u32,
     oauth: OAuthMetrics,
+    downloads: DownloadMetrics,
     forbidden_update_requests: usize,
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -435,6 +436,117 @@ fn article_page_html(index: usize) -> String {
     )
 }
 
+const DOWNLOAD_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Downloads</title>
+<style>
+:root {color-scheme:light dark;font:16px system-ui}
+body {margin:48px auto;max-width:640px;padding:24px}
+button,a {font:inherit;margin:6px;padding:8px}
+</style>
+<h1>Downloads</h1>
+<form method="post" action="/downloads/order">
+<input type="hidden" name="id" value="1"><button id="order">Download purchase</button>
+<button id="post" formaction="/downloads/post" formtarget="_blank">Open purchase</button></form>
+<a id="redirect" href="/downloads/redirect">Redirect</a>
+<a id="binary" href="/downloads/payload.bin">Binary</a>
+<a id="client" download="client-export.txt" href="/downloads/plain">Export</a>
+<button id="blob" onclick="saveBlob()">Save text</button>
+<a id="data" download="data.txt" href="data:text/plain,data%20bytes">Save data</a>
+<a id="blank" target="_blank" href="/downloads/blank">New tab</a>
+<button id="open" onclick="window.open('/downloads/open','_blank')">Open</button>
+<button id="popup" onclick="window.open('/downloads/popup','_blank','width=500,height=640')">Popup</button>
+<iframe hidden id="frame"></iframe>
+<button id="hidden" onclick="document.querySelector('iframe').src='/downloads/hidden'">Frame</button>
+<button id="receipt" onclick="window.open(receiptURL,'_blank')">View receipt</button>
+<button id="gate" onclick="if (window.accepted=confirm('Download?')) location.href='/downloads/gate'">Confirm download</button>
+<script>
+const receiptURL=URL.createObjectURL(new Blob(['<p>Receipt</p>'],{type:'text/html'}));
+function saveBlob(){
+    const link=document.createElement('a');
+    link.download='blob.txt';
+    link.href=URL.createObjectURL(new Blob(['blob bytes'],{type:'text/plain'}));
+    document.body.append(link);
+    link.click();
+    link.remove();
+}
+</script>"#;
+
+fn serve_download(
+    mut stream: &std::net::TcpStream,
+    path: &str,
+    post_body: &[u8],
+) -> std::io::Result<()> {
+    if path == "/downloads/redirect" {
+        return stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /downloads/escaped\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    let (mime, filename, body) = match path {
+        "/downloads/page" => ("text/html", "", DOWNLOAD_PAGE.as_bytes()),
+        "/downloads/order" if post_body == b"id=1" => (
+            "application/octet-stream",
+            "purchased-pack.bin",
+            &b"pack\0\xff"[..],
+        ),
+        "/downloads/order" if post_body == b"id=2" => (
+            "application/octet-stream",
+            "purchased-pack.bin",
+            &b"second pack"[..],
+        ),
+        "/downloads/post" if post_body == b"id=2" => ("text/plain", "post.txt", &b"posted"[..]),
+        "/downloads/escaped" => ("text/plain", "../../evil/escaped.txt", &b"contained"[..]),
+        "/downloads/payload.bin" => ("application/octet-stream", "", &b"\x00\x01\xff"[..]),
+        "/downloads/plain" => ("text/plain", "", &b"client bytes"[..]),
+        "/downloads/blank" => ("text/plain", "blank.txt", &b"blank"[..]),
+        "/downloads/open" => ("text/plain", "open.txt", &b"opened"[..]),
+        "/downloads/popup" => ("text/plain", "popup.txt", &b"popup"[..]),
+        "/downloads/hidden" => ("text/plain", "hidden.txt", &b"frame"[..]),
+        "/downloads/gate" => ("text/plain", "confirmed.txt", &b"confirmed"[..]),
+        _ => {
+            return stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\n"
+    )?;
+    if !filename.is_empty() {
+        write!(
+            stream,
+            "Content-Disposition: attachment; filename=\"{filename}\"\r\n"
+        )?;
+    }
+    write!(
+        stream,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.flush()?;
+    if matches!(
+        path,
+        "/downloads/open" | "/downloads/popup" | "/downloads/post" | "/downloads/blank"
+    ) {
+        // Finish after the empty child has been detached.
+        thread::sleep(Duration::from_millis(250));
+    }
+    stream.write_all(body)
+}
+
+fn serve_oauth(mut stream: &std::net::TcpStream, path: &str, body: &[u8]) {
+    let (status, headers, page) = match path {
+        "/oauth/start" => ("302 Found", "Location: /oauth/consent\r\n", ""),
+        "/oauth/consent" => ("302 Found", "Location: /oauth/callback\r\n", ""),
+        "/oauth/post" if body != b"code=ok" => ("400 Bad Request", "", ""),
+        "/oauth/callback" | "/oauth/post" | "/oauth/tab" => ("200 OK", "", OAUTH_CHILD),
+        "/oauth/opener" => ("200 OK", "", OAUTH_OPENER),
+        _ => ("404 Not Found", "", ""),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+}
+
 const OAUTH_OPENER: &str = r#"
 <!doctype html><title>OAuth opener</title>
 <a id="blank-link" href="/oauth/tab" target="_blank">Open tab</a>
@@ -576,27 +688,22 @@ fn spawn_mock_web_server(
                     return;
                 }
 
+                let mut post = [0; 7];
+                let body = if req_line.starts_with("POST ")
+                    && let Some(len) = content_length.filter(|&n| n <= post.len())
+                    && reader.read_exact(&mut post[..len]).is_ok()
+                {
+                    &post[..len]
+                } else {
+                    &[]
+                };
+                if raw_target.starts_with("/downloads/") {
+                    let _ = serve_download(&stream, raw_target, body);
+                    return;
+                }
+
                 if raw_target.starts_with("/oauth/") {
-                    let mut body = [0; 7];
-                    let valid_post = req_line.starts_with("POST ")
-                        && content_length == Some(body.len())
-                        && reader.read_exact(&mut body).is_ok()
-                        && &body == b"code=ok";
-                    let (status, headers, page) = match raw_target {
-                        "/oauth/start" => ("302 Found", "Location: /oauth/consent\r\n", ""),
-                        "/oauth/consent" => ("302 Found", "Location: /oauth/callback\r\n", ""),
-                        "/oauth/post" if !valid_post => ("400 Bad Request", "", ""),
-                        "/oauth/callback" | "/oauth/post" | "/oauth/tab" => {
-                            ("200 OK", "", OAUTH_CHILD)
-                        }
-                        "/oauth/opener" => ("200 OK", "", OAUTH_OPENER),
-                        _ => ("404 Not Found", "", ""),
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                        page.len()
-                    );
+                    serve_oauth(&stream, raw_target, body);
                     return;
                 }
 
@@ -1222,7 +1329,7 @@ fn wait_for_opener(win: WindowId, opener: TabId, expr: &str, expected: &str) -> 
         }
     }
     Err(format!(
-        "OAuth timeout waiting for {expr} = {expected}, contexts {:?}",
+        "WebKit timeout waiting for {expr} = {expected}, contexts {:?}",
         context_counts(win)?
     ))
 }
@@ -1661,6 +1768,283 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
     Ok(())
 }
 
+unsafe extern "C" {
+    fn ss_macos_download_stats(
+        active: *mut u64,
+        completed: *mut u64,
+        failed: *mut u64,
+    ) -> *mut std::ffi::c_char;
+    fn ss_macos_set_downloads_dir_override(path: *const std::ffi::c_char);
+    fn ss_macos_set_dialog_responses(confirm: bool, prompt: *const std::ffi::c_char);
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+struct DownloadMetrics {
+    active: u64,
+    completed: u64,
+    failed: u64,
+    last_filename: Option<String>,
+    verified_files: Vec<String>,
+}
+
+fn download_stats() -> (DownloadMetrics, Option<PathBuf>) {
+    let (mut active, mut completed, mut failed) = (0, 0, 0);
+    // SAFETY: All counters are writable and the main-thread bridge returns an owned copy.
+    let path = take_owned_cstring(unsafe {
+        ss_macos_download_stats(&raw mut active, &raw mut completed, &raw mut failed)
+    })
+    .map(PathBuf::from);
+    let last_filename = path
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy().into_owned());
+    (
+        DownloadMetrics {
+            active,
+            completed,
+            failed,
+            last_filename,
+            verified_files: Vec::new(),
+        },
+        path,
+    )
+}
+
+struct DownloadSmoke {
+    win: WindowId,
+    opener: TabId,
+    baseline: (usize, usize),
+    dir: PathBuf,
+    files: Vec<String>,
+}
+
+impl Drop for DownloadSmoke {
+    fn drop(&mut self) {
+        // SAFETY: Restore defaults on the main thread even on an early return.
+        unsafe {
+            ss_macos_set_dialog_responses(true, std::ptr::null());
+            ss_macos_set_downloads_dir_override(std::ptr::null());
+        }
+    }
+}
+
+impl DownloadSmoke {
+    fn click(&self, id: &str) -> Result<(), String> {
+        let script = format!("document.getElementById('{id}').click(); 'clicked'");
+        if eval_js(self.win, self.opener, &script) != "clicked" {
+            return Err(format!("button failed: {id}"));
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, id: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.save_matching(id, bytes, |actual| actual == name)
+    }
+
+    fn save_matching(
+        &mut self,
+        id: &str,
+        bytes: &[u8],
+        matches_name: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        self.click(id)?;
+        let start = Instant::now();
+        loop {
+            pump_ms(25);
+            let (stats, path) = download_stats();
+            let counts = context_counts(self.win)?;
+            if stats.failed != 0 || start.elapsed() > Duration::from_secs(8) {
+                return Err(format!(
+                    "download {id} failed: {stats:?}, contexts {counts:?}"
+                ));
+            }
+            if stats.completed == self.files.len() as u64 + 1
+                && stats.active == 0
+                && counts == self.baseline
+            {
+                let Some(path) = path else {
+                    return Err(format!("missing destination for {id}: {stats:?}"));
+                };
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| format!("invalid filename for {id}: {}", path.display()))?;
+                if path.parent() != Some(self.dir.as_path())
+                    || !matches_name(name)
+                    || fs::read(&path).as_deref().ok() != Some(bytes)
+                    || active_tab_of(self.win)? != self.opener
+                {
+                    return Err(format!(
+                        "wrong destination, bytes or opener for {id}: {}, {stats:?}",
+                        path.display()
+                    ));
+                }
+                self.files.push(name.to_owned());
+                return Ok(());
+            }
+        }
+    }
+
+    fn verify_receipt(&self) -> Result<(), String> {
+        self.click("receipt")?;
+        let start = Instant::now();
+        while context_counts(self.win)? == self.baseline && start.elapsed() < Duration::from_secs(5)
+        {
+            pump_ms(25);
+        }
+        let child = active_tab_of(self.win)?;
+        if child == self.opener || context_counts(self.win)? != (self.baseline.0 + 1, 0) {
+            return Err("blob button did not create one tab".into());
+        }
+        let receipt =
+            "String(location.protocol === 'blob:' && document.body.innerText.trim() === 'Receipt')";
+        wait_for_opener(self.win, child, receipt, "true")?;
+        execute_effects(
+            with_controller_mut(|c| c.select_tab(self.win, self.opener)).unwrap_or_default(),
+        );
+        if active_tab_of(self.win)? != self.opener {
+            return Err("could not switch to receipt opener".into());
+        }
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(self.win, None)).unwrap_or_default(),
+        );
+        let extra = active_tab_of(self.win)?;
+        if extra == self.opener
+            || extra == child
+            || context_counts(self.win)? != (self.baseline.0 + 2, 0)
+        {
+            return Err("could not open third tab alongside receipt".into());
+        }
+        execute_effects(with_controller_mut(|c| c.select_tab(self.win, child)).unwrap_or_default());
+        if active_tab_of(self.win)? != child || eval_js(self.win, child, receipt) != "true" {
+            return Err("blob receipt lost after switching through a third tab".into());
+        }
+        execute_effects(with_controller_mut(|c| c.close_tab(self.win, extra)).unwrap_or_default());
+        eval_js(self.win, child, "window.close()");
+        let start = Instant::now();
+        while context_counts(self.win)? != self.baseline && start.elapsed() < Duration::from_secs(5)
+        {
+            pump_ms(25);
+        }
+        if context_counts(self.win)? != self.baseline || active_tab_of(self.win)? != self.opener {
+            return Err("receipt did not return to opener".into());
+        }
+        // The opener may have been restored after the receipt displaced it.
+        wait_for_opener(
+            self.win,
+            self.opener,
+            "String(!!document.getElementById('gate'))",
+            "true",
+        )
+    }
+
+    fn verify_dialogs(&mut self, env: &SmokeEnv) -> Result<(), String> {
+        let before = download_stats();
+        // SAFETY: Configure only the background AppKit process on its main thread.
+        unsafe {
+            ss_macos_set_dialog_responses(false, std::ptr::null());
+        }
+        self.click("gate")?;
+        pump_ms(300);
+        if eval_js(self.win, self.opener, "String(window.accepted)") != "false"
+            || env.has_origin_a_hit("/downloads/gate")
+            || download_stats() != before
+        {
+            return Err("Cancel did not prevent the download".into());
+        }
+        // SAFETY: The bridge copies this static C string on the main thread.
+        unsafe {
+            ss_macos_set_dialog_responses(true, c"reply".as_ptr());
+        }
+        if eval_js(
+            self.win,
+            self.opener,
+            "alert('Ready'); prompt('Name','default')",
+        ) != "reply"
+        {
+            return Err("script dialog response missing".into());
+        }
+        self.save("gate", "confirmed.txt", b"confirmed")
+    }
+}
+
+fn verify_downloads_and_button_navigation(
+    win: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<DownloadMetrics, String> {
+    let dir = env.temp_dir.join("downloads");
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let mut smoke = DownloadSmoke {
+        win,
+        opener: active_tab_of(win)?,
+        baseline: context_counts(win)?,
+        dir,
+        files: Vec::new(),
+    };
+    let path = CString::new(smoke.dir.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: Set an isolated directory before navigating. The bridge copies the string.
+    unsafe {
+        ss_macos_set_downloads_dir_override(path.as_ptr());
+        ss_macos_window_set_content_size(win.0, 1280., 800.);
+    }
+    let url = format!("{}/downloads/page", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.submit_address_bar(win, &url)).unwrap_or_default());
+    wait_for_opener(win, smoke.opener, "location.pathname", "/downloads/page")?;
+    wait_until_loaded(win, 4000);
+    smoke.save("order", "purchased-pack.bin", b"pack\0\xff")?;
+    // WebKit may replace path separators with underscores before suggesting a filename.
+    smoke.save_matching("redirect", b"contained", |name| {
+        name.ends_with("escaped.txt") && !name.contains(['/', '\\'])
+    })?;
+    for root in [&smoke.dir, &env.temp_dir] {
+        let evil = root.join("evil");
+        if evil.try_exists().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "redirect created an unexpected path: {}",
+                evil.display()
+            ));
+        }
+    }
+    smoke.save("binary", "payload.bin", b"\x00\x01\xff")?;
+    smoke.save("client", "client-export.txt", b"client bytes")?;
+    smoke.save("blob", "blob.txt", b"blob bytes")?;
+    smoke.save("data", "data.txt", b"data bytes")?;
+    eval_js(
+        win,
+        smoke.opener,
+        "document.querySelector('input').value='2'",
+    );
+    smoke.save("order", "purchased-pack (1).bin", b"second pack")?;
+    if fs::read(smoke.dir.join("purchased-pack.bin")).map_err(|e| e.to_string())? != b"pack\0\xff" {
+        return Err("original purchase was overwritten".into());
+    }
+    smoke.save("blank", "blank.txt", b"blank")?;
+    smoke.save("open", "open.txt", b"opened")?;
+    smoke.save("post", "post.txt", b"posted")?;
+    smoke.save("popup", "popup.txt", b"popup")?;
+    smoke.save("hidden", "hidden.txt", b"frame")?;
+    smoke.verify_receipt()?;
+    smoke.verify_dialogs(env)?;
+    for (mode, theme) in [(ThemeMode::Sumi, "sumi"), (ThemeMode::Yuki, "yuki")] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(mode)).unwrap_or_default());
+        let notice =
+            with_controller(|c| c.build_window_view_model(win, 1280., 800.)?.status_notice)
+                .flatten();
+        if !notice
+            .is_some_and(|n| n.tone == StatusTone::Success && n.message.contains("confirmed.txt"))
+        {
+            return Err(format!("missing {theme} completion toast"));
+        }
+        capture_png(win, env, &format!("{theme}-download-toast-1280x800.png"))?;
+    }
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(win)).unwrap_or_default());
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    let (mut metrics, _) = download_stats();
+    metrics.verified_files = std::mem::take(&mut smoke.files);
+    Ok(metrics)
+}
+
 fn execute_smoke_phases(
     env: &mut SmokeEnv,
     reinit_safety: ReinitSafetyMetrics,
@@ -1676,6 +2060,7 @@ fn execute_smoke_phases(
     let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
     verify_session_restart(win_work, env)?;
     let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
+    let downloads = verify_downloads_and_button_navigation(win_work, env)?;
     let oauth = verify_oauth(win_work, env)?;
     verify_favicon_fallback(win_work, env)?;
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
@@ -1701,6 +2086,7 @@ fn execute_smoke_phases(
         final_frontmost_app_pid: 0,
         frontmost_changes: 0,
         oauth,
+        downloads,
         forbidden_update_requests,
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,

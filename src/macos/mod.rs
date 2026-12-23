@@ -1149,6 +1149,130 @@ pub extern "C" fn ss_rust_on_candidate_selected(win_id: u64, cipher_id: *const c
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_navigation_action_policy(
+    url: *const c_char,
+    main: bool,
+    new_window: bool,
+    download: bool,
+) -> u8 {
+    crate::download::decide_navigation_action_download(
+        download,
+        cstr_to_str(url).unwrap_or_default(),
+        main,
+        new_window,
+    ) as u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_navigation_response_policy(
+    disposition: *const c_char,
+    show: bool,
+    url: *const c_char,
+) -> u8 {
+    let attachment =
+        cstr_to_str(disposition).is_some_and(crate::download::is_attachment_content_disposition);
+    crate::download::decide_navigation_response_policy(
+        attachment,
+        show,
+        cstr_to_str(url).unwrap_or_default(),
+    ) as u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_is_download_redirect_allowed(url: *const c_char) -> bool {
+    cstr_to_str(url).is_some_and(crate::download::is_download_redirect_url_allowed)
+}
+
+static DOWNLOADS: std::sync::LazyLock<crate::download::DownloadPathRegistry> =
+    std::sync::LazyLock::new(Default::default);
+
+/// # Safety
+/// Both output buffers must be disjoint and writable for their stated capacities.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_download_reserve_path(
+    dir: *const c_char,
+    suggested: *const c_char,
+    out_path: *mut c_char,
+    path_cap: usize,
+    out_name: *mut c_char,
+    name_cap: usize,
+) -> bool {
+    let Some(dir) = cstr_to_str(dir).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok((path, name)) =
+        DOWNLOADS.reserve_download_path(Path::new(dir), cstr_to_str(suggested).unwrap_or_default())
+    else {
+        return false;
+    };
+    let Some((dest, file)) = path
+        .to_str()
+        .and_then(|s| CString::new(s).ok())
+        .zip(CString::new(name).ok())
+        .filter(|(p, n)| {
+            !out_path.is_null()
+                && !out_name.is_null()
+                && p.as_bytes_with_nul().len() <= path_cap
+                && n.as_bytes_with_nul().len() <= name_cap
+        })
+    else {
+        DOWNLOADS.release_download_path(&path);
+        return false;
+    };
+    // SAFETY: Capacities include both terminators and the caller owns the writable buffers.
+    unsafe {
+        std::ptr::copy_nonoverlapping(dest.as_ptr(), out_path, dest.as_bytes_with_nul().len());
+        std::ptr::copy_nonoverlapping(file.as_ptr(), out_name, file.as_bytes_with_nul().len());
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_download_release_path(path: *const c_char) {
+    if let Some(path) = cstr_to_str(path) {
+        DOWNLOADS.release_download_path(Path::new(path));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_download_started(win_id: u64, name: *const c_char) {
+    execute_effects(
+        with_controller_mut(|ctrl| {
+            ctrl.notify_download_started(WindowId(win_id), cstr_to_str(name).unwrap_or("download"))
+        })
+        .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_download_finished(win_id: u64, name: *const c_char) {
+    execute_effects(
+        with_controller_mut(|ctrl| {
+            ctrl.notify_download_finished(WindowId(win_id), cstr_to_str(name).unwrap_or("download"))
+        })
+        .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_download_failed(
+    win_id: u64,
+    name: *const c_char,
+    reason: *const c_char,
+) {
+    execute_effects(
+        with_controller_mut(|ctrl| {
+            ctrl.notify_download_failed(
+                WindowId(win_id),
+                cstr_to_str(name).unwrap_or("download"),
+                cstr_to_str(reason).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_navigation_allowed(
     url: *const c_char,
     main: bool,

@@ -517,9 +517,20 @@ pub fn sanitize_navigable_url(raw: &str) -> Result<String, UrlInputError> {
     sanitize_external_http_url(trimmed)
 }
 
+pub(crate) fn strip_ascii_prefix_ignore_case<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = raw.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+pub fn is_blob_http_url(raw: &str) -> bool {
+    strip_ascii_prefix_ignore_case(raw, "blob:")
+        .is_some_and(|inner| inner == inner.trim() && sanitize_external_http_url(inner).is_ok())
+}
+
 pub fn is_navigation_url_allowed(raw: &str, is_main_frame: bool, is_new_window: bool) -> bool {
     (raw.is_empty() && is_new_window)
         || (!is_new_window && !is_main_frame && raw == "about:srcdoc")
+        || is_blob_http_url(raw)
         || sanitize_navigable_url(raw).is_ok()
 }
 
@@ -760,6 +771,9 @@ mod tests {
                 "about:blank",
                 "http://localhost/",
                 "https://accounts.example.com/",
+                "blob:http://example.com/id",
+                "blob:https://example.com/id",
+                "BLOB:https://example.com/id",
             ] {
                 assert!(is_navigation_url_allowed(url, main, new), "allowed {url}");
             }
@@ -769,7 +783,13 @@ mod tests {
                 "data:text/html,x",
                 "file:///etc/passwd",
                 "about:srcdoc#x",
-                "blob:https://example.com/id",
+                "blob:null/id",
+                "BLOB:null/id",
+                "DATA:text/plain,x",
+                "blob: https://example.com/id",
+                "blob:file:///id",
+                "blob:https://",
+                "ftp://example.com/",
             ] {
                 assert!(!is_navigation_url_allowed(url, main, new), "blocked {url}");
             }

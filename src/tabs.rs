@@ -7,7 +7,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use crate::url_input::{BLANK_URL, UrlInputError, sanitize_navigable_url};
+use crate::url_input::{BLANK_URL, UrlInputError, is_blob_http_url, sanitize_navigable_url};
 
 pub const MAX_LIVE_WEBVIEWS_PER_WINDOW: usize = 2;
 pub const MAX_CONFIGURABLE_LIVE_WEBVIEWS: usize = 16;
@@ -122,6 +122,8 @@ pub struct VirtualTab {
     opener: Option<TabId>,
     #[serde(skip)]
     active_popup_count: usize,
+    #[serde(skip)]
+    has_blob_document: bool,
     pub(crate) last_active_seq: u64,
 }
 
@@ -140,12 +142,14 @@ impl VirtualTab {
             history: TabHistoryState::default(),
             opener: None,
             active_popup_count: 0,
+            has_blob_document: false,
             last_active_seq: seq,
         }
     }
 
     fn suspend(&mut self) {
         self.residency = TabResidency::Suspended;
+        self.has_blob_document = false;
         self.is_loading = false;
         self.history = TabHistoryState::default();
     }
@@ -235,6 +239,19 @@ impl LiveView {
         title: Option<&str>,
         is_loading: bool,
     ) -> Result<(), TabError> {
+        if let Some(blob) = url.filter(|s| is_blob_http_url(s)) {
+            // Object URLs are meaningful only in the WebKit session that created them.
+            if self.url != blob {
+                blob.clone_into(&mut self.url);
+                self.title.clear();
+                self.favicon_key = None;
+                self.scroll = Some(ScrollPosition::default());
+            }
+            if let Some(title) = title {
+                title.clone_into(&mut self.title);
+            }
+            return Ok(());
+        }
         if let Some(url) = url {
             tabs.update_url(id, url)?;
         }
@@ -326,6 +343,7 @@ impl WindowLiveState {
                 tab.is_loading = view.is_loading;
                 tab.history = view.history;
                 tab.active_popup_count = view.popup_count;
+                tab.has_blob_document = is_blob_http_url(&view.url);
                 tab.last_active_seq = view.seq;
             } else {
                 tab.suspend();
@@ -396,7 +414,7 @@ impl VirtualTab {
     pub(crate) fn workspace_copy(&self, view: Option<&LiveView>) -> Self {
         // Only page metadata crosses the data store boundary.
         let (url, title, scroll, favicon_key) = match view {
-            Some(v) if !v.url.is_empty() => (
+            Some(v) if !v.url.is_empty() && !is_blob_http_url(&v.url) => (
                 &v.url,
                 &v.title,
                 v.scroll.unwrap_or_default(),
@@ -510,6 +528,7 @@ impl TabManager {
                     t.residency == TabResidency::Live
                         && t.id != self.active_tab_id
                         && t.active_popup_count == 0
+                        && !t.has_blob_document
                 })
                 .min_by_key(|(idx, t)| (t.last_active_seq, *idx))
                 .map(|(idx, _)| idx);
@@ -864,6 +883,7 @@ impl TabManager {
             history: TabHistoryState::default(),
             opener: None,
             active_popup_count: 0,
+            has_blob_document: false,
             last_active_seq: seq,
         };
         let new_id = tab.id;
@@ -1003,6 +1023,7 @@ impl TabManager {
             history: TabHistoryState::default(),
             opener: None,
             active_popup_count: 0,
+            has_blob_document: false,
             last_active_seq: seq,
         };
         let new_id = new_tab.id;
@@ -1031,9 +1052,9 @@ impl TabManager {
         opener: TabId,
         url: Option<&str>,
     ) -> Result<TabTransition, TabError> {
-        let clean_url =
-            sanitize_navigable_url(url.filter(|u| !u.is_empty()).unwrap_or(BLANK_TAB_URL))
-                .map_err(TabError::InvalidUrl)?;
+        let restorable = url.filter(|s| !s.is_empty() && !is_blob_http_url(s));
+        let clean_url = sanitize_navigable_url(restorable.unwrap_or(BLANK_TAB_URL))
+            .map_err(TabError::InvalidUrl)?;
         // A background page can also open a child. Keep its view resident.
         let source = self
             .tabs
@@ -1059,6 +1080,7 @@ impl TabManager {
             history: TabHistoryState::default(),
             opener,
             active_popup_count: 0,
+            has_blob_document: false,
             last_active_seq: seq,
         };
         let new_id = tab.id;
@@ -1098,6 +1120,7 @@ impl TabManager {
             history: TabHistoryState::default(),
             opener: None,
             active_popup_count: 0,
+            has_blob_document: false,
             last_active_seq: seq,
         };
         let id = tab.id;
@@ -1333,6 +1356,16 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_copy_keeps_blob_urls_out_of_saved_tabs() {
+        let tab = VirtualTab::new_blank(0);
+        let view = LiveView {
+            url: "blob:https://example.com/receipt".into(),
+            ..LiveView::default()
+        };
+        assert_eq!(tab.workspace_copy(Some(&view)).url, BLANK_TAB_URL);
+    }
 
     #[test]
     fn workspace_copy_never_fills_live_page_gaps_from_a_peer() {

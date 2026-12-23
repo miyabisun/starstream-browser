@@ -2,6 +2,7 @@
 
 pub mod autofill;
 pub mod controller;
+pub mod download;
 pub mod favicon;
 #[cfg(target_os = "macos")]
 pub mod macos;
