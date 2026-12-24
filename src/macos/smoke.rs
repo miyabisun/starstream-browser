@@ -402,6 +402,15 @@ fn links_hub_page_html() -> String {
     <p><a id="blank-link" href="/article/3" target="_blank">Spec Note #3 を開く</a></p>
     <div id="shadow-host" style="margin:0 0 10px 0;"></div>
     <p style="margin:0;"><a id="js-link" href="javascript:void(0)" style="color:#97a0aa;">JavaScript アクション</a></p>
+    <div style="display:flex;gap:12px;margin-top:16px">
+      <img id="plain-img" src="/media/sample.png" width="48" height="48">
+      <div id="overlay-wrap" style="position:relative;width:80px;height:48px">
+        <img src="/media/overlay.png" style="opacity:0;position:absolute;inset:0;width:100%;height:100%">
+        <div id="overlay-cover" style="position:relative">overlay</div>
+      </div>
+      <a id="img-link" href="/article/2"><img id="linked-img" src="/media/linked.png" width="48" height="48"></a>
+      <img id="data-img" width="48" height="48" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+    </div>
   </div>
   <script>
     const host = document.getElementById("shadow-host");
@@ -636,7 +645,10 @@ fn serve_mock_icon(
         return true;
     }
 
-    if raw_target == "/favicon.png" {
+    if matches!(
+        raw_target,
+        "/favicon.png" | "/media/sample.png" | "/media/overlay.png" | "/media/linked.png"
+    ) {
         let png = crate::favicon::sample_png([35, 112, 210]);
         let _ = write!(
             stream,
@@ -1141,12 +1153,18 @@ fn wait_until_loaded(win_id: WindowId, timeout_ms: u64) {
     }
 }
 
-fn eval_js(win_id: WindowId, tab_id: TabId, expr: &str) -> String {
-    let tab_c = CString::new(tab_id.to_string()).unwrap_or_default();
+fn eval_js(win_id: WindowId, tab_id: impl Into<Option<TabId>>, expr: &str) -> String {
+    let tab_c = tab_id
+        .into()
+        .map(|id| CString::new(id.to_string()).unwrap_or_default());
     let expr_c = CString::new(expr).unwrap_or_default();
-    // SAFETY: Main thread synchronous JS evaluation on `tab_id` inside `win_id`.
+    // SAFETY: Main thread synchronous JS evaluation. NULL selects the sized popup.
     take_owned_cstring(unsafe {
-        ss_macos_webview_eval_js_sync(win_id.0, tab_c.as_ptr(), expr_c.as_ptr())
+        ss_macos_webview_eval_js_sync(
+            win_id.0,
+            tab_c.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+            expr_c.as_ptr(),
+        )
     })
     .unwrap_or_default()
 }
@@ -2201,6 +2219,7 @@ fn execute_smoke_phases(
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
     phase_verify_modifier_clicks(win_work, env)?;
     verify_spa_clicks(win_work, env)?;
+    verify_image_context_menu(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
@@ -3731,6 +3750,14 @@ fn mark_hub(win: WindowId, hub: TabId) -> Result<(), String> {
     Ok(())
 }
 
+fn loaded_image_url(win: WindowId, tab: TabId) -> String {
+    eval_js(
+        win,
+        tab,
+        "document.images[0]?.naturalWidth > 0 ? location.href : ''",
+    )
+}
+
 fn verify_background_link(
     win: WindowId,
     hub: TabId,
@@ -3790,7 +3817,13 @@ fn verify_background_link(
         // SAFETY: Both UUID strings remain live during this main-thread query.
         let ready =
             unsafe { ss_macos_background_link_ready(win.0, parent_c.as_ptr(), child_c.as_ptr()) };
-        if ready && opened.title == title && opened.favicon_path.is_some() {
+        let loaded = if url.contains("/media/") {
+            let id = TabId(Uuid::parse_str(&opened.id).map_err(|e| e.to_string())?);
+            ready && loaded_image_url(win, id) == url
+        } else {
+            ready && opened.title == title && opened.favicon_path.is_some()
+        };
+        if loaded {
             let unchanged = eval_js(
                 win,
                 hub,
@@ -4182,15 +4215,18 @@ fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(),
 
 fn dispatch_webview_right_click_and_inspect_menu(
     win_id: WindowId,
-    tab_id: TabId,
+    tab_id: impl Into<Option<TabId>>,
     target_js_expr: &str,
     include_wk_open_link: bool,
     invoke_title: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    let tab_id = tab_id.into();
     let fire_js = format!(
         "(function(){{ const el = {target_js_expr}; \
          if (!el) return 'missing'; \
-         const ev = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, composed: true, button: 2 }}); \
+         const r = el.getBoundingClientRect(); \
+         const ev = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, composed: true, button: 2, \
+           clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }}); \
          el.dispatchEvent(ev); return 'fired'; }})()"
     );
     let fired = eval_js(win_id, tab_id, &fire_js);
@@ -4201,7 +4237,10 @@ fn dispatch_webview_right_click_and_inspect_menu(
     }
     pump_ms(60);
 
-    let tab_c = CString::new(tab_id.to_string()).map_err(|e| e.to_string())?;
+    let tab_c = tab_id
+        .map(|id| CString::new(id.to_string()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let invoke_c = match invoke_title {
         Some(t) => Some(CString::new(t).map_err(|e| e.to_string())?),
         None => None,
@@ -4210,13 +4249,267 @@ fn dispatch_webview_right_click_and_inspect_menu(
     let raw_json = take_owned_cstring(unsafe {
         ss_macos_webview_test_context_menu_json(
             win_id.0,
-            tab_c.as_ptr(),
+            tab_c.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
             include_wk_open_link,
             invoke_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         )
     })
     .ok_or("ss_macos_webview_test_context_menu_json returned NULL")?;
-    serde_json::from_str(&raw_json).map_err(|e| format!("bad webview menu json: {e}"))
+    let menu: serde_json::Value =
+        serde_json::from_str(&raw_json).map_err(|e| format!("bad webview menu json: {e}"))?;
+    let titles = menu["titles"].as_array().ok_or("missing menu titles")?;
+    let ids = menu["identifiers"]
+        .as_array()
+        .ok_or("missing menu identifiers")?;
+    if titles.first().is_some_and(|t| t == "---")
+        || titles.last().is_some_and(|t| t == "---")
+        || titles
+            .windows(2)
+            .any(|pair| pair[0] == "---" && pair[1] == "---")
+        || titles
+            .iter()
+            .any(|t| t == "被写体をコピー" || t == "Copy Subject")
+        || ids
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|id| id.contains("CopySubject") || id.ends_with("InNewWindow"))
+        || (invoke_title.is_some() && menu["invoked"] != true)
+    {
+        return Err(format!("invalid context menu for {target_js_expr}: {menu}"));
+    }
+    Ok(menu)
+}
+
+fn verify_image_context_menu(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let hub_url = format!("{}/links-hub", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win, Some(&hub_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win, 4_000);
+    let hub = active_tab_of(win)?;
+    if eval_js(
+        win,
+        hub,
+        "String(document.images.length === 4 && Array.from(document.images).every(i => i.naturalWidth > 0))",
+    ) != "true"
+    {
+        return Err("image fixtures did not load".into());
+    }
+    verify_image_actions(win, env, hub, Some(hub))?;
+    execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
+    let baseline = context_counts(win)?;
+    eval_js(
+        win,
+        hub,
+        "window.imgpop = window.open('/links-hub', 'imgpop', 'width=520,height=480'); 'opened'",
+    );
+    let result = (|| {
+        wait_for_opener(
+            win,
+            hub,
+            "String(window.imgpop?.document.images.length === 4 && Array.from(window.imgpop.document.images).every(i => i.naturalWidth > 0))",
+            "true",
+        )?;
+        if baseline.1 != 0 || context_counts(win)? != (baseline.0, 1) {
+            return Err("expected one sized image popup".into());
+        }
+        // Keep a different hub active to distinguish opener routing from active-tab fallback.
+        execute_effects(
+            with_controller_mut(|c| c.open_new_tab(win, Some(&hub_url))).unwrap_or_default(),
+        );
+        wait_until_loaded(win, 4_000);
+        verify_image_actions(win, env, hub, None)
+    })();
+    eval_js(win, hub, "window.imgpop?.close()");
+    wait_for_opener(win, hub, "String(window.imgpop?.closed)", "true")?;
+    if context_counts(win)?.1 != 0 {
+        return Err("image popup did not close".into());
+    }
+    result
+}
+
+fn verify_image_actions(
+    win: WindowId,
+    env: &mut SmokeEnv,
+    opener: TabId,
+    target: Option<TabId>,
+) -> Result<(), String> {
+    const STACK: &str = "画像をタブスタックで開く";
+    const TAB: &str = "画像を別タブで開く";
+    const COPY: &str = "画像のURLをコピー";
+    let hub = active_tab_of(win)?;
+    let hub_url = format!("{}/links-hub", env.origin_a);
+    let inspect = |id: &str, action| {
+        dispatch_webview_right_click_and_inspect_menu(
+            win,
+            target,
+            &format!("document.getElementById('{id}')"),
+            id == "linked-img",
+            action,
+        )
+    };
+    let sample = format!("{}/media/sample.png", env.origin_a);
+    let article = format!("{}/article/2", env.origin_a);
+    for (id, file) in [
+        ("plain-img", "sample"),
+        ("overlay-cover", "overlay"),
+        ("linked-img", "linked"),
+    ] {
+        let menu = inspect(id, None)?;
+        let expected = if id == "linked-img" {
+            if menu["urls"]["SSMenuItemOpenLinkInNewTab"] != article
+                || menu["urls"]["SSMenuItemOpenLinkInTabStack"] != article
+            {
+                return Err(format!("wrong linked image destination: {menu}"));
+            }
+            serde_json::json!([
+                "新しいタブで開く",
+                "タブスタックで開く",
+                "---",
+                STACK,
+                TAB,
+                COPY,
+                "---",
+                "リンクを開く",
+                "リンクをコピー"
+            ])
+        } else {
+            serde_json::json!([STACK, TAB, COPY, "---", "再読み込み"])
+        };
+        let image = format!("{}/media/{file}.png", env.origin_a);
+        if menu["titles"] != expected
+            || [
+                "SSMenuItemOpenImageInTabStack",
+                "SSMenuItemOpenImageInNewTab",
+                "SSMenuItemCopyImageURL",
+            ]
+            .iter()
+            .any(|&key| menu["urls"][key] != image)
+        {
+            return Err(format!("wrong image menu for {id}: {menu}"));
+        }
+    }
+    let data = inspect("data-img", None)?;
+    if data["titles"] != serde_json::json!(["再読み込み"]) {
+        return Err(format!("unexpected data image menu: {data}"));
+    }
+
+    let copied = inspect("plain-img", Some(COPY))?;
+    // SAFETY: NULL selects the general pasteboard on the AppKit thread.
+    let clipboard =
+        take_owned_cstring(unsafe { ss_macos_read_pasteboard_string(std::ptr::null()) });
+    if copied["pasteboardChanged"] != true
+        || clipboard.as_deref() != Some(sample.as_str())
+        || copied["toast"] != format!("画像のURLをコピーしました: {sample}")
+    {
+        return Err(format!("image clipboard or toast mismatch: {copied}"));
+    }
+    let screenshot = if target.is_some() {
+        "sumi-image-url-copied-toast.png"
+    } else {
+        "sumi-popup-image-url-copied-toast.png"
+    };
+    capture_png(win, env, screenshot)?;
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(win)).unwrap_or_default());
+
+    let before = update_view(win)?;
+    mark_hub(win, hub)?;
+    inspect("plain-img", Some(STACK))?;
+    let stacked = if target.is_some() {
+        let stacked = verify_background_link(win, hub, &before, &sample)?;
+        check_hub_stack(&stacked, false, &[&hub_url, &sample])?;
+        stacked
+    } else {
+        verify_popup_stacked_image(win, opener, hub, &hub_url, &before, &sample)?
+    };
+
+    inspect("plain-img", Some(TAB))?;
+    verify_new_image_tab(win, &stacked, &sample)
+}
+
+fn verify_popup_stacked_image(
+    win: WindowId,
+    opener: TabId,
+    hub: TabId,
+    hub_url: &str,
+    before: &WindowViewModel,
+    sample: &str,
+) -> Result<WindowViewModel, String> {
+    let after = update_view(win)?;
+    let stack = before
+        .tabs
+        .iter()
+        .find(|t| t.id == opener.to_string())
+        .and_then(|t| t.stack_id.as_ref())
+        .ok_or("missing popup opener stack")?;
+    let child = after
+        .tabs
+        .iter()
+        .find(|t| !before.tabs.iter().any(|old| old.id == t.id))
+        .ok_or("missing popup image tab")?;
+    if hub == opener
+        || active_tab_of(win)? != hub
+        || !after
+            .tabs
+            .iter()
+            .any(|t| t.is_active && t.id == hub.to_string() && t.url == hub_url)
+        || after.address_text != before.address_text
+        || after.navigation != before.navigation
+    {
+        return Err("popup image changed the active hub".into());
+    }
+    let unchanged = eval_js(
+        win,
+        hub,
+        r"(() => {
+            const [body, html, x, y, url] = window.hubSnapshot;
+            return String(body === document.body && html === body.innerHTML
+                && scrollX === x && scrollY === y && location.href === url);
+        })()",
+    );
+    if unchanged != "true" {
+        return Err("popup image changed hub DOM, scroll or URL".into());
+    }
+    checked_tab_counts(win, "popup image stack")?;
+    // The active hub and popup opener occupy both live WebView slots.
+    if after.tabs.len() != before.tabs.len() + 1
+        || child.stack_id.as_ref() != Some(stack)
+        || child.is_active
+        || child.is_pinned
+        || child.url != sample
+        || !child.is_suspended
+    {
+        return Err(format!("unexpected popup image stack tab: {child:?}"));
+    }
+    let child_id = TabId(Uuid::parse_str(&child.id).map_err(|e| e.to_string())?);
+    execute_effects(with_controller_mut(|c| c.select_tab(win, child_id)).unwrap_or_default());
+    wait_until_loaded(win, 4_000);
+    if active_tab_of(win)? != child_id || loaded_image_url(win, child_id) != sample {
+        return Err("popup stack image did not load after selection".into());
+    }
+    update_view(win)
+}
+
+fn verify_new_image_tab(
+    win: WindowId,
+    stacked: &WindowViewModel,
+    sample: &str,
+) -> Result<(), String> {
+    wait_until_loaded(win, 4_000);
+    let active = active_tab_of(win)?;
+    let after = update_view(win)?;
+    if after.tabs.len() != stacked.tabs.len() + 1
+        || stacked.tabs.iter().any(|t| t.id == active.to_string())
+        || !after
+            .tabs
+            .iter()
+            .any(|t| t.is_active && t.stack_id.is_none() && t.url == sample)
+        || loaded_image_url(win, active) != sample
+    {
+        return Err("expected a new active unstacked image tab".into());
+    }
+    Ok(())
 }
 
 fn verify_pinned_tab_guard_and_persistence(

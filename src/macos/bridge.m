@@ -193,6 +193,7 @@ extern bool ss_rust_navigation_allowed(const char *url, bool main_frame, bool ne
 extern bool ss_rust_on_adopt_popup_tab(uint64_t win_id, const char *url, char *out, size_t cap);
 extern bool ss_rust_is_navigable_url_allowed(const char *url_utf8);
 extern void ss_rust_on_open_new_tab_url(uint64_t win_id, const char *url_utf8);
+extern void ss_rust_on_image_url_copied(uint64_t win_id, const char *url_utf8);
 extern void ss_rust_on_open_link_in_tab_stack(
     uint64_t win_id,
     const char *source_tab_uuid,
@@ -1521,6 +1522,25 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
 }
 
+static NSString *ssContextMenuURL(id raw) {
+    NSString *url = [raw isKindOfClass:[NSString class]] ? raw : nil;
+    return ssIsHttpOrHttpsUrlString(url) && ss_rust_is_navigable_url_allowed(url.UTF8String)
+        ? url : nil;
+}
+
+static void ssNormalizeMenuSeparators(NSMenu *menu) {
+    BOOL previousSeparator = YES;
+    for (NSMenuItem *item in [menu.itemArray copy]) {
+        if (previousSeparator && item.isSeparatorItem) {
+            [menu removeItem:item];
+        }
+        previousSeparator = item.isSeparatorItem;
+    }
+    if (menu.itemArray.lastObject.isSeparatorItem) {
+        [menu removeItemAtIndex:menu.numberOfItems - 1];
+    }
+}
+
 // --- Per-Tab Live WKWebView Wrapper & Custom WKWebView Subclass ---
 @class SSTabWebViewEntry;
 
@@ -1528,6 +1548,18 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, weak) SSTabWebViewEntry *ssEntry;
 @property (nonatomic) uint8_t lastLeftClickModifierBits;
 @property (nonatomic) CFAbsoluteTime lastLeftClickTimestamp;
+@property (nonatomic, copy) NSString *lastContextMenuLinkURL;
+@property (nonatomic) BOOL lastContextMenuWasLink;
+@property (nonatomic, copy) NSString *lastContextMenuImageURL;
+@property (nonatomic) BOOL lastContextMenuHasImage;
+@property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
+- (void)recordContextMenuMessage:(id)message;
+- (void)clearContextMenuCapture;
+- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender;
+- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
+- (void)menuOpenCapturedImageInTabStack:(NSMenuItem *)sender;
+- (void)menuOpenCapturedImageInNewTab:(NSMenuItem *)sender;
+- (void)menuCopyCapturedImageURL:(NSMenuItem *)sender;
 - (void)clearLastLeftClick;
 - (void)customizeContextMenu:(NSMenu *)menu;
 @end
@@ -1547,9 +1579,6 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic, copy) NSString *committedURL;
 @property (nonatomic) NSUInteger iconGeneration;
 @property (nonatomic) BOOL hasPageIcon;
-@property (nonatomic, copy) NSString *lastContextMenuLinkURL;
-@property (nonatomic) BOOL lastContextMenuWasLink;
-@property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
 @property (nonatomic) BOOL isProvisionalNavigation;
 @property (nonatomic) BOOL ownsUserContentController;
 @property (nonatomic) BOOL isObservingKVO;
@@ -1557,11 +1586,8 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 @property (nonatomic) BOOL hasPendingRestoreScroll;
 @property (nonatomic) double restoreScrollX;
 @property (nonatomic) double restoreScrollY;
-- (void)clearContextMenuCapture;
 - (void)attachKVOToWebView:(WKWebView *)wv;
 - (void)detachKVOFromWebView:(WKWebView *)wv;
-- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender;
-- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
 @end
 
 @interface SSScriptMessageProxy : NSObject <WKScriptMessageHandler>
@@ -2707,6 +2733,10 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 }
 @end
 
+static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSString *opener) {
+    return opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
+}
+
 @implementation SSWebView
 
 - (void)recordLeftClick:(NSEvent *)event {
@@ -2739,6 +2769,78 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
     [self customizeContextMenu:menu];
 }
 
+- (void)clearContextMenuCapture {
+    self.lastContextMenuWasLink = NO;
+    self.lastContextMenuLinkURL = nil;
+    self.lastContextMenuImageURL = nil;
+    self.lastContextMenuHasImage = NO;
+    self.lastContextMenuTimestamp = 0;
+}
+
+- (void)recordContextMenuMessage:(id)message {
+    NSDictionary *body = [message isKindOfClass:NSDictionary.class] ? message : nil;
+    NSString *link = ssContextMenuURL(body ? body[@"url"] : message);
+    NSString *image = ssContextMenuURL(body[@"imageUrl"]);
+    [self clearContextMenuCapture];
+    if (!link && !image) return;
+    self.lastContextMenuLinkURL = link;
+    self.lastContextMenuWasLink = link != nil;
+    self.lastContextMenuImageURL = image;
+    self.lastContextMenuHasImage = image != nil;
+    self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
+}
+
+- (SSPopupWindowController *)popupController {
+    id delegate = self.UIDelegate;
+    return [delegate isKindOfClass:SSPopupWindowController.class] ? delegate : nil;
+}
+
+- (SSBrowserWindowController *)contextMenuOwner {
+    return self.ssEntry ? self.ssEntry.ownerWindow : self.popupController.ownerWindow;
+}
+
+- (NSString *)contextMenuSourceTabId {
+    if (self.ssEntry) return self.ssEntry.tabId;
+    SSPopupWindowController *popup = self.popupController;
+    return ssLiveOpenerOrActiveTab(popup.ownerWindow, popup.openerTabId);
+}
+
+- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *url = ssContextMenuURL(sender.representedObject);
+    if (owner && url) {
+        ss_rust_on_open_new_tab_url(owner.windowId, url.UTF8String);
+    }
+}
+
+- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *url = ssContextMenuURL(sender.representedObject);
+    NSString *source = self.contextMenuSourceTabId;
+    if (owner && source.length && url) {
+        ss_rust_on_open_link_in_tab_stack(owner.windowId, source.UTF8String, url.UTF8String);
+    }
+}
+
+- (void)menuOpenCapturedImageInTabStack:(NSMenuItem *)sender {
+    [self menuOpenCapturedLinkInTabStack:sender];
+}
+
+- (void)menuOpenCapturedImageInNewTab:(NSMenuItem *)sender {
+    [self menuOpenCapturedLinkInNewTab:sender];
+}
+
+- (void)menuCopyCapturedImageURL:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *url = ssContextMenuURL(sender.representedObject);
+    if (!owner || !url) return;
+    NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+    [pasteboard clearContents];
+    if ([pasteboard setString:url forType:NSPasteboardTypeString]) {
+        ss_rust_on_image_url_copied(owner.windowId, url.UTF8String);
+    }
+}
+
 - (void)customizeContextMenu:(NSMenu *)menu {
     if (!menu) {
         return;
@@ -2746,65 +2848,53 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
     if (self.window.appearance) {
         menu.appearance = self.window.appearance;
     }
-    NSMutableIndexSet *removeIndices = [NSMutableIndexSet indexSet];
-    NSArray<NSMenuItem *> *existingItems = [menu.itemArray copy];
-    for (NSUInteger idx = 0; idx < existingItems.count; idx++) {
-        NSMenuItem *item = existingItems[idx];
+    for (NSMenuItem *item in [menu.itemArray copy]) {
         NSString *ident = item.identifier ?: @"";
-        if ([ident hasSuffix:@"InNewWindow"]) {
-            [removeIndices addIndex:idx];
+        NSString *title = item.title;
+        if ([ident hasSuffix:@"InNewWindow"] || [ident containsString:@"CopySubject"] ||
+            [title isEqualToString:@"被写体をコピー"] || [title isEqualToString:@"Copy Subject"]) {
+            [menu removeItem:item];
         }
     }
-    [removeIndices enumerateIndexesWithOptions:NSEnumerationReverse usingBlock:^(NSUInteger idx, BOOL *stop) {
-        (void)stop;
-        [menu removeItemAtIndex:(NSInteger)idx];
-    }];
+    ssNormalizeMenuSeparators(menu);
 
-    SSTabWebViewEntry *entry = self.ssEntry;
-    if (!entry) {
-        return;
+    CFAbsoluteTime age = CFAbsoluteTimeGetCurrent() - self.lastContextMenuTimestamp;
+    NSString *linkUrl = self.lastContextMenuWasLink ? self.lastContextMenuLinkURL : nil;
+    NSString *imageUrl = self.lastContextMenuHasImage ? self.lastContextMenuImageURL : nil;
+    [self clearContextMenuCapture];
+    if (age < 0 || age >= 3.0 || !self.contextMenuOwner || !self.contextMenuSourceTabId.length) return;
+
+    __block NSInteger idx = 0;
+    void (^insert)(NSString *, NSString *, SEL, NSString *) =
+        ^(NSString *title, NSString *identifier, SEL action, NSString *url) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+            item.identifier = identifier;
+            item.target = self;
+            item.representedObject = url;
+            [menu insertItem:item atIndex:idx++];
+        };
+    if (ssContextMenuURL(linkUrl)) {
+        insert(@"新しいタブで開く", @"SSMenuItemOpenLinkInNewTab",
+               @selector(menuOpenCapturedLinkInNewTab:), linkUrl);
+        insert(@"タブスタックで開く", @"SSMenuItemOpenLinkInTabStack",
+               @selector(menuOpenCapturedLinkInTabStack:), linkUrl);
     }
-    BOOL wasLink = entry.lastContextMenuWasLink;
-    NSString *linkUrl = entry.lastContextMenuLinkURL;
-    CFAbsoluteTime timestamp = entry.lastContextMenuTimestamp;
-    [entry clearContextMenuCapture];
-
-    BOOL freshCapture = timestamp > 0 && (CFAbsoluteTimeGetCurrent() - timestamp) < 3.0;
-    if (!wasLink || linkUrl.length == 0 || !freshCapture) {
-        return;
+    if (ssContextMenuURL(imageUrl)) {
+        if (idx > 0) [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
+        insert(@"画像をタブスタックで開く", @"SSMenuItemOpenImageInTabStack",
+               @selector(menuOpenCapturedImageInTabStack:), imageUrl);
+        insert(@"画像を別タブで開く", @"SSMenuItemOpenImageInNewTab",
+               @selector(menuOpenCapturedImageInNewTab:), imageUrl);
+        insert(@"画像のURLをコピー", @"SSMenuItemCopyImageURL",
+               @selector(menuCopyCapturedImageURL:), imageUrl);
     }
-    BOOL validHttpLink = ssIsHttpOrHttpsUrlString(linkUrl) &&
-                         ss_rust_is_navigable_url_allowed(linkUrl.UTF8String);
-    if (!validHttpLink) {
-        return;
+    if (idx > 0 && idx < menu.numberOfItems) {
+        [menu insertItem:[NSMenuItem separatorItem] atIndex:idx];
     }
-
-    NSMenuItem *openTabItem = [[NSMenuItem alloc] initWithTitle:@"新しいタブで開く"
-                                                         action:@selector(menuOpenCapturedLinkInNewTab:)
-                                                  keyEquivalent:@""];
-    openTabItem.identifier = @"SSMenuItemOpenLinkInNewTab";
-    openTabItem.target = entry;
-    openTabItem.representedObject = linkUrl;
-
-    NSMenuItem *openStackItem = [[NSMenuItem alloc] initWithTitle:@"タブスタックで開く"
-                                                           action:@selector(menuOpenCapturedLinkInTabStack:)
-                                                    keyEquivalent:@""];
-    openStackItem.identifier = @"SSMenuItemOpenLinkInTabStack";
-    openStackItem.target = entry;
-    openStackItem.representedObject = linkUrl;
-
-    [menu insertItem:openTabItem atIndex:0];
-    [menu insertItem:openStackItem atIndex:1];
-    if (menu.numberOfItems > 2 && ![menu itemAtIndex:2].isSeparatorItem) {
-        [menu insertItem:[NSMenuItem separatorItem] atIndex:2];
-    }
+    ssNormalizeMenuSeparators(menu);
 }
 
 @end
-
-static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSString *opener) {
-    return opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
-}
 
 static void ssHandleLinkClick(SSBrowserWindowController *owner, NSString *source, SSWebView *webView, id body) {
     if (!owner || !source.length || ![body isKindOfClass:NSDictionary.class]) return;
@@ -2820,21 +2910,21 @@ static void ssHandleLinkClick(SSBrowserWindowController *owner, NSString *source
 @implementation SSScriptMessageProxy
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
     SSBrowserWindowController *owner = self.ownerWindow;
-    if (!message.webView) return;
-    for (SSTabWebViewEntry *entry in owner.liveWebViews.allValues) {
-        if (entry.webView == message.webView) {
-            [entry userContentController:ucc didReceiveScriptMessage:message];
-            return;
-        }
+    if (![message.webView isKindOfClass:SSWebView.class]) return;
+    SSWebView *view = (SSWebView *)message.webView;
+    SSTabWebViewEntry *entry = view.ssEntry;
+    if (entry) {
+        if (entry.webView != view || owner.liveWebViews[entry.tabId] != entry) return;
+    } else {
+        SSPopupWindowController *popup = view.popupController;
+        if (popup.webView != view || ![owner.popupControllers containsObject:popup]) return;
     }
-    // Sized popups inherit the opener's scripts but have no tab entry.
-    if ([message.name isEqualToString:@"ssLinkClick"]) {
-        for (SSPopupWindowController *popup in owner.popupControllers) {
-            if (popup.webView == message.webView) {
-                ssHandleLinkClick(owner, ssLiveOpenerOrActiveTab(owner, popup.openerTabId), popup.webView, message.body);
-                return;
-            }
-        }
+    if ([message.name isEqualToString:@"ssContextMenu"]) {
+        [view recordContextMenuMessage:message.body];
+    } else if ([message.name isEqualToString:@"ssLinkClick"]) {
+        ssHandleLinkClick(owner, view.contextMenuSourceTabId, view, message.body);
+    } else if (entry) {
+        [entry userContentController:ucc didReceiveScriptMessage:message];
     }
 }
 @end
@@ -3210,11 +3300,13 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     (void)webView;
+    [self.webView clearContextMenuCapture];
     self.provisionalNavigation = navigation;
     self.isProvisionalNavigation = YES;
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    [self.webView clearContextMenuCapture];
     if (self.isProvisionalNavigation && navigation != self.provisionalNavigation) return;
     self.provisionalNavigation = nil;
     self.isProvisionalNavigation = NO;
@@ -3496,12 +3588,6 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 }
 
 
-- (void)clearContextMenuCapture {
-    self.lastContextMenuWasLink = NO;
-    self.lastContextMenuLinkURL = nil;
-    self.lastContextMenuTimestamp = 0;
-}
-
 - (void)dealloc {
     [self detachKVOFromWebView:_webView];
 }
@@ -3619,7 +3705,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 }
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
-    [self clearContextMenuCapture];
+    [self.webView clearContextMenuCapture];
     (void)navigation;
     self.iconGeneration++;
     self.isProvisionalNavigation = YES;
@@ -3627,7 +3713,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    [self clearContextMenuCapture];
+    [self.webView clearContextMenuCapture];
     (void)navigation;
     self.isProvisionalNavigation = NO;
     NSString *live = webView.URL.absoluteString;
@@ -3722,49 +3808,9 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [self reportNavigationError:error webView:webView];
 }
 
-- (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender {
-    SSBrowserWindowController *owner = self.ownerWindow;
-    NSString *url = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
-    if (owner && url.length > 0 && ssIsHttpOrHttpsUrlString(url)) {
-        ss_rust_on_open_new_tab_url(owner.windowId, url.UTF8String);
-    }
-}
-
-- (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender {
-    SSBrowserWindowController *owner = self.ownerWindow;
-    NSString *url = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : nil;
-    if (owner && self.tabId.length > 0 && url.length > 0 && ssIsHttpOrHttpsUrlString(url)) {
-        ss_rust_on_open_link_in_tab_stack(owner.windowId, self.tabId.UTF8String, url.UTF8String);
-    }
-}
-
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if ([message.name isEqualToString:@"ssLinkClick"]) {
-        ssHandleLinkClick(self.ownerWindow, self.tabId, self.webView, message.body);
-        return;
-    }
-    if ([message.name isEqualToString:@"ssContextMenu"]) {
-        NSString *captured = nil;
-        if ([message.body isKindOfClass:[NSDictionary class]]) {
-            id raw = ((NSDictionary *)message.body)[@"url"];
-            if ([raw isKindOfClass:[NSString class]]) {
-                captured = (NSString *)raw;
-            }
-        } else if ([message.body isKindOfClass:[NSString class]]) {
-            captured = (NSString *)message.body;
-        }
-        if (captured.length > 0 && ssIsHttpOrHttpsUrlString(captured) &&
-            ss_rust_is_navigable_url_allowed(captured.UTF8String)) {
-            self.lastContextMenuLinkURL = captured;
-            self.lastContextMenuWasLink = YES;
-            self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
-        } else {
-            [self clearContextMenuCapture];
-        }
-        return;
-    }
     if (self.hasPendingRestoreScroll) {
         return;
     }
@@ -4507,24 +4553,53 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "    if (typeof node.getAttribute === 'function') return node.getAttribute('href') || '';"
          "    return '';"
          "  }"
+         "  function parseHttpUrl(raw){"
+         "    if (!raw) return '';"
+         "    try {"
+         "      const parsed = new URL(raw, document.baseURI);"
+         "      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;"
+         "    } catch (_) {}"
+         "    return '';"
+         "  }"
+         "  function eventPath(ev){"
+         "    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];"
+         "    return path.length ? path : [ev.target];"
+         "  }"
          "  function resolveHttpLink(ev){"
-         "    const path = (typeof ev.composedPath === 'function') ? ev.composedPath() : [];"
-         "    const nodes = path.length > 0 ? path : (ev.target ? [ev.target] : []);"
-         "    for (let i = 0; i < nodes.length; i++) {"
-         "      const node = nodes[i];"
-         "      if (!node || typeof node.tagName !== 'string') continue;"
-         "      const tag = node.tagName.toUpperCase();"
+         "    for (const node of eventPath(ev)) {"
+         "      const tag = node?.tagName?.toUpperCase();"
          "      if (tag === 'A' || tag === 'AREA') {"
-         "        const rawHref = extractHrefString(node);"
-         "        if (!rawHref) continue;"
-         "        try {"
-         "          const parsed = new URL(rawHref, document.baseURI);"
-         "          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {"
-         "            return parsed.href;"
-         "          }"
-         "        } catch (_) {}"
-         "        return '';"
+         "        const raw = extractHrefString(node);"
+         "        if (raw) return parseHttpUrl(raw);"
          "      }"
+         "    }"
+         "    return '';"
+         "  }"
+         "  function extractImageSrc(node){"
+         "    const tag = node?.tagName?.toUpperCase();"
+         "    if (tag === 'IMG') {"
+         "      return node.currentSrc || node.src ||"
+         "        (typeof node.getAttribute === 'function' ? node.getAttribute('src') : '') || '';"
+         "    }"
+         "    if (tag === 'IMAGE') {"
+         "      return (node.href && typeof node.href.baseVal === 'string' ? node.href.baseVal : '') ||"
+         "        (typeof node.getAttribute === 'function' ? node.getAttribute('href') || node.getAttribute('xlink:href') : '') || '';"
+         "    }"
+         "    return null;"
+         "  }"
+         "  function firstImage(nodes){"
+         "    for (const node of nodes) {"
+         "      const src = extractImageSrc(node);"
+         "      if (src !== null) return parseHttpUrl(src);"
+         "    }"
+         "    return null;"
+         "  }"
+         "  function resolveHttpImage(ev){"
+         "    const image = firstImage(eventPath(ev));"
+         "    if (image !== null) return image;"
+         "    if (typeof document.elementsFromPoint === 'function' &&"
+         "        Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {"
+         "      return firstImage(document.elementsFromPoint(ev.clientX, ev.clientY)) || '';"
          "    }"
          "    return '';"
          "  }"
@@ -4533,9 +4608,8 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "      && !ev.metaKey && !ev.ctrlKey && !ev.altKey;"
          "  }"
          "  function reportContextTarget(ev){"
-         "    const url = resolveHttpLink(ev);"
          "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
-         "      window.webkit.messageHandlers.ssContextMenu.postMessage({url: url});"
+         "      window.webkit.messageHandlers.ssContextMenu.postMessage({url: resolveHttpLink(ev), imageUrl: resolveHttpImage(ev)});"
          "    }"
          "  }"
          "  window.addEventListener('mousedown', function(ev){"
@@ -6999,12 +7073,16 @@ bool ss_macos_window_active_webview_is_loading(uint64_t win_id) {
     }
 }
 
+// A NULL tab UUID selects the sized popup in the smoke harness.
+static SSWebView *ssSmokeWebView(SSBrowserWindowController *ctrl, const char *tab_uuid) {
+    return tab_uuid ? ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]].webView
+                    : ctrl.popupControllers.firstObject.webView;
+}
+
 int32_t ss_macos_webview_upgrades_known_hosts(uint64_t win_id, const char *tab_uuid) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
-        WKWebView *view = tab_uuid
-            ? ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]].webView
-            : ctrl.popupControllers.firstObject.webView;
+        WKWebView *view = ssSmokeWebView(ctrl, tab_uuid);
         if (!view) return -1;
         return view.configuration.upgradeKnownHostsToHTTPS ? 1 : 0;
     }
@@ -7051,13 +7129,12 @@ void ss_macos_attach_pending_tab(uint64_t win_id, const char *tab_id) {
 char *ss_macos_webview_eval_js_sync(uint64_t win_id, const char *tab_uuid, const char *js_expr) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
-        if (!ctrl || !tab_uuid || !js_expr) return NULL;
-        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
-        if (!entry.webView) return NULL;
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view || !js_expr) return NULL;
 
         __block BOOL done = NO;
         __block NSString *strOut = nil;
-        [entry.webView evaluateJavaScript:[NSString stringWithUTF8String:js_expr]
+        [view evaluateJavaScript:[NSString stringWithUTF8String:js_expr]
                         completionHandler:^(id result, NSError *error) {
             if (!error && result) {
                 if ([result isKindOfClass:[NSString class]]) {
@@ -7868,16 +7945,19 @@ char *ss_macos_webview_test_context_menu_json(
 ) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
-        if (!ctrl || !tab_uuid) {
-            return NULL;
-        }
-        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
-        if (!entry || !entry.webView) {
-            return NULL;
-        }
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view) return NULL;
 
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"WKContextMenu"];
         menu.autoenablesItems = NO;
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *subject = [[NSMenuItem alloc] initWithTitle:@"被写体をコピー" action:nil keyEquivalent:@""];
+        subject.identifier = @"WKMenuItemIdentifierCopySubject";
+        [menu addItem:subject];
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *localized = [[NSMenuItem alloc] initWithTitle:@"Copier le sujet" action:nil keyEquivalent:@""];
+        localized.identifier = @"_WKMenuItemIdentifierCopySubject";
+        [menu addItem:localized];
         if (include_wk_open_link_item) {
             NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"リンクを開く" action:nil keyEquivalent:@""];
             openItem.identifier = @"WKMenuItemIdentifierOpenLink";
@@ -7900,20 +7980,29 @@ char *ss_macos_webview_test_context_menu_json(
             [menu addItem:frameNewWin];
         }
 
+        for (NSString *title in @[@"被写体をコピー", @"Copy Subject"]) {
+            [menu addItem:[NSMenuItem separatorItem]];
+            [menu addItemWithTitle:title action:nil keyEquivalent:@""];
+        }
+
         NSEvent *rightEv = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
                                               location:NSMakePoint(260.0, 200.0)
                                          modifierFlags:0
                                              timestamp:[NSProcessInfo processInfo].systemUptime
-                                          windowNumber:ctrl.window.windowNumber
+                                          windowNumber:view.window.windowNumber
                                                context:nil
                                            eventNumber:1
                                             clickCount:1
                                               pressure:1.0];
-        [entry.webView willOpenMenu:menu withEvent:rightEv];
+        [view willOpenMenu:menu withEvent:rightEv];
 
         NSMutableArray<NSString *> *titles = [NSMutableArray array];
         NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+        NSMutableDictionary *urls = [NSMutableDictionary dictionary];
         for (NSMenuItem *item in menu.itemArray) {
+            if (item.identifier && [item.representedObject isKindOfClass:[NSString class]]) {
+                urls[item.identifier] = item.representedObject;
+            }
             if (item.isSeparatorItem) {
                 [titles addObject:@"---"];
                 [identifiers addObject:@"---"];
@@ -7923,6 +8012,7 @@ char *ss_macos_webview_test_context_menu_json(
             }
         }
 
+        NSInteger previousChangeCount = NSPasteboard.generalPasteboard.changeCount;
         BOOL invoked = NO;
         if (invoke_title_or_null && invoke_title_or_null[0] != '\0') {
             NSString *want = [NSString stringWithUTF8String:invoke_title_or_null];
@@ -7930,6 +8020,10 @@ char *ss_macos_webview_test_context_menu_json(
         }
         return ssCopyJsonFromObject(@{
             @"titles": titles,
+            @"pasteboardChanged": (NSPasteboard.generalPasteboard.changeCount != previousChangeCount) ? @YES : @NO,
+            @"urls": urls,
+            @"toast": !ctrl.toastView.hidden && NSContainsRect(ctrl.webViewContainer.frame, ctrl.toastView.frame)
+                ? (ctrl.toastView.message ?: @"") : @"",
             @"identifiers": identifiers,
             @"invoked": invoked ? @YES : @NO,
         });

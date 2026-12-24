@@ -2058,6 +2058,33 @@ impl AppController {
         self.apply_tab_transition(window_id, ws_id, transition)
     }
 
+    pub fn notify_image_url_copied(
+        &mut self,
+        window_id: WindowId,
+        raw_url: &str,
+    ) -> Vec<PlatformEffect> {
+        if self
+            .persisted
+            .registry
+            .workspace_for_window(window_id)
+            .is_none()
+        {
+            return Vec::new();
+        }
+        let Ok(clean) = crate::url_input::sanitize_navigable_url(raw_url) else {
+            return Vec::new();
+        };
+        if clean == crate::url_input::BLANK_URL {
+            return Vec::new();
+        }
+        self.set_window_notice(
+            window_id,
+            StatusTone::Success,
+            format!("画像のURLをコピーしました: {clean}"),
+        );
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
     pub fn open_link_in_tab_stack(
         &mut self,
         window_id: WindowId,
@@ -4216,6 +4243,57 @@ mod tests {
             );
             c.close_tab(w, tab);
         }
+    }
+
+    #[test]
+    fn image_url_copied_only_notifies_the_active_workspace_for_http_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let window_id = WindowId(1);
+        for url in [
+            "http://127.0.0.1:8080/img.png",
+            "https://example.com/img.png?q=1",
+        ] {
+            assert_eq!(
+                c.notify_image_url_copied(window_id, &format!(" {url}\n")),
+                vec![PlatformEffect::SyncWindowUi { window_id }]
+            );
+            assert_eq!(
+                c.build_window_view_model(window_id, 1280., 800.)
+                    .unwrap()
+                    .status_notice,
+                Some(StatusNotice {
+                    tone: StatusTone::Success,
+                    message: format!("画像のURLをコピーしました: {url}"),
+                })
+            );
+        }
+        c.clear_window_notice(window_id);
+        for url in [
+            "data:image/png;base64,AA==",
+            "file:///tmp/a.png",
+            "javascript:alert(1)",
+            "about:blank",
+            "https://example.com/a\nb",
+        ] {
+            assert!(
+                c.notify_image_url_copied(window_id, url).is_empty(),
+                "{url}"
+            );
+        }
+        assert!(
+            c.build_window_view_model(window_id, 1280., 800.)
+                .unwrap()
+                .status_notice
+                .is_none()
+        );
+        assert_eq!(
+            c.notify_image_url_copied(WindowId(999), "https://example.com/a"),
+            Vec::new()
+        );
+        assert!(!c.sessions.contains_key(&WindowId(999)));
     }
 
     #[test]

@@ -1442,6 +1442,16 @@ pub extern "C" fn ss_rust_on_open_new_tab_url(win_id: u64, url_utf8: *const c_ch
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_image_url_copied(win_id: u64, url_utf8: *const c_char) {
+    let Some(url) = cstr_to_str(url_utf8) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.notify_image_url_copied(WindowId(win_id), url))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_open_link_in_tab_stack(
     win_id: u64,
     source_tab_uuid: *const c_char,
