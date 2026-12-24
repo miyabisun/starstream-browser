@@ -1,4 +1,4 @@
-//! Virtual vertical tabs, pinned tabs, tab stacks, and deterministic LRU `WebView` budget (`MAX_LIVE_WEBVIEWS_PER_WINDOW = 2`).
+//! Virtual vertical tabs, pinned tabs, tab stacks, and deterministic LRU `WebView` budgets.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,7 @@ use crate::url_input::{BLANK_URL, UrlInputError, is_blob_http_url, sanitize_navi
 
 pub const MAX_LIVE_WEBVIEWS_PER_WINDOW: usize = 2;
 pub const MAX_CONFIGURABLE_LIVE_WEBVIEWS: usize = 16;
+pub const MAX_ACTIVE_STACK_LIVE_WEBVIEWS: usize = MAX_CONFIGURABLE_LIVE_WEBVIEWS;
 pub const BLANK_TAB_URL: &str = BLANK_URL;
 
 /// Unique identifier for a virtual tab within a Workspace window.
@@ -325,9 +326,28 @@ impl WindowLiveState {
     }
 
     pub fn release_popup_opener(&mut self, tabs: &mut TabManager, id: TabId) -> Vec<TabId> {
+        self.apply_eviction(tabs, |tabs| tabs.release_popup_opener(id))
+    }
+
+    pub fn effective_live_webview_limit(&self, tabs: &TabManager) -> usize {
+        tabs.live_limit_for(self.active, MAX_LIVE_WEBVIEWS_PER_WINDOW)
+    }
+
+    pub fn evict_excess_live_tabs(&mut self, tabs: &mut TabManager) -> Vec<TabId> {
+        if self.views.len() <= MAX_LIVE_WEBVIEWS_PER_WINDOW {
+            return Vec::new();
+        }
+        self.apply_eviction(tabs, TabManager::evict_excess_live_tabs)
+    }
+
+    fn apply_eviction(
+        &mut self,
+        tabs: &mut TabManager,
+        evict: impl FnOnce(&mut TabManager) -> Vec<TabId>,
+    ) -> Vec<TabId> {
         let previous = tabs.active_tab_id;
         self.project(tabs);
-        let removed = tabs.release_popup_opener(id);
+        let removed = evict(tabs);
         self.capture(tabs);
         tabs.active_tab_id = previous;
         tabs.reset_residency();
@@ -376,7 +396,7 @@ impl WindowLiveState {
             .collect();
     }
 
-    pub fn reconcile(&mut self, tabs: &TabManager) -> TabTransition {
+    pub fn reconcile(&mut self, tabs: &mut TabManager) -> TabTransition {
         let mut destroy_webviews = Vec::new();
         self.views.retain(|&id, _| {
             let keep = tabs.tab(id).is_some();
@@ -397,6 +417,7 @@ impl WindowLiveState {
                 .or_insert_with(|| LiveView::restored(target))
                 .seq = tabs.seq_counter;
         }
+        destroy_webviews.extend(self.evict_excess_live_tabs(tabs));
         TabTransition {
             active_tab_id: self.active,
             destroy_webviews,
@@ -517,27 +538,84 @@ impl TabManager {
         Vec::new()
     }
 
+    fn link_stack_id(&self, tab: &VirtualTab) -> Option<TabStackId> {
+        if tab.pinned && tab.stack_id.is_none() {
+            self.tabs
+                .iter()
+                .rfind(|t| t.opener == Some(tab.id) && t.stack_id.is_some())
+                .and_then(|t| t.stack_id)
+        } else {
+            tab.stack_id
+        }
+    }
+
+    fn expanded_stack_for(&self, active: &VirtualTab) -> Option<TabStackId> {
+        self.link_stack_id(active)
+            .filter(|&sid| self.stack(sid).is_some_and(|s| !s.collapsed))
+    }
+
+    pub fn active_expanded_stack_id(&self) -> Option<TabStackId> {
+        self.expanded_stack_for(self.active_tab())
+    }
+
+    fn is_protected_by_active_stack(
+        &self,
+        tab: &VirtualTab,
+        active_stack: Option<TabStackId>,
+    ) -> bool {
+        active_stack.is_some_and(|sid| {
+            tab.stack_id == Some(sid)
+                || (tab.pinned
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|t| t.stack_id == Some(sid) && t.opener == Some(tab.id)))
+        })
+    }
+
+    fn live_limit_for(&self, active: TabId, normal: usize) -> usize {
+        if self
+            .tab(active)
+            .and_then(|tab| self.expanded_stack_for(tab))
+            .is_some()
+        {
+            normal.max(MAX_ACTIVE_STACK_LIVE_WEBVIEWS)
+        } else {
+            normal
+        }
+    }
+
+    pub fn effective_live_webview_limit(&self) -> usize {
+        self.live_limit_for(self.active_tab_id, self.max_live_webviews)
+    }
+
     fn evict_excess_live_tabs(&mut self) -> Vec<TabId> {
         let mut evicted = Vec::new();
-        while self.live_webview_count() > self.max_live_webviews {
-            let candidate_idx = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    t.residency == TabResidency::Live
-                        && t.id != self.active_tab_id
-                        && t.active_popup_count == 0
-                        && !t.has_blob_document
-                })
-                .min_by_key(|(idx, t)| (t.last_active_seq, *idx))
-                .map(|(idx, _)| idx);
+        let active_stack = self.active_expanded_stack_id();
+        let stack_cap = self.max_live_webviews.max(MAX_ACTIVE_STACK_LIVE_WEBVIEWS);
+        // Evict outsiders first, then let the safety cap reach stack members.
+        for (limit, protected) in [(self.max_live_webviews, active_stack), (stack_cap, None)] {
+            while self.live_webview_count() > limit {
+                let candidate_idx = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        t.residency == TabResidency::Live
+                            && t.id != self.active_tab_id
+                            && t.active_popup_count == 0
+                            && !t.has_blob_document
+                            && !self.is_protected_by_active_stack(t, protected)
+                    })
+                    .min_by_key(|(idx, t)| (t.last_active_seq, *idx))
+                    .map(|(idx, _)| idx);
 
-            let Some(idx) = candidate_idx else {
-                break;
-            };
-            self.tabs[idx].suspend();
-            evicted.push(self.tabs[idx].id);
+                let Some(idx) = candidate_idx else {
+                    break;
+                };
+                self.tabs[idx].suspend();
+                evicted.push(self.tabs[idx].id);
+            }
         }
         evicted
     }
@@ -707,6 +785,7 @@ impl TabManager {
         tab.stack_id = None;
         self.tabs.insert(pinned_count, tab);
         self.prune_empty_stacks();
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
@@ -725,6 +804,7 @@ impl TabManager {
         tab.stack_id = None;
         let remaining_pinned = self.tabs.iter().filter(|t| t.pinned).count();
         self.tabs.insert(remaining_pinned, tab);
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
@@ -773,6 +853,7 @@ impl TabManager {
         } else {
             self.tabs[idx].stack_id = Some(new_stack_id);
         }
+        self.evict_excess_live_tabs();
         Ok(new_stack_id)
     }
 
@@ -805,6 +886,7 @@ impl TabManager {
             .map_or(self.tabs.len(), |last_idx| last_idx + 1);
         self.tabs.insert(insert_at, tab);
         self.prune_empty_stacks();
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
@@ -827,6 +909,7 @@ impl TabManager {
             .map_or(idx.min(self.tabs.len()), |last_idx| last_idx + 1);
         self.tabs.insert(insert_at, tab);
         self.prune_empty_stacks();
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
@@ -840,6 +923,7 @@ impl TabManager {
             }
         }
         self.stacks.retain(|s| s.id != stack_id);
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
@@ -849,13 +933,14 @@ impl TabManager {
         collapsed: bool,
     ) -> Result<(), TabError> {
         self.stack_mut(stack_id)?.collapsed = collapsed;
+        self.evict_excess_live_tabs();
         Ok(())
     }
 
     pub fn toggle_stack_collapsed(&mut self, stack_id: TabStackId) -> Result<bool, TabError> {
-        let stack = self.stack_mut(stack_id)?;
-        stack.collapsed = !stack.collapsed;
-        Ok(stack.collapsed)
+        let collapsed = !self.stack_mut(stack_id)?.collapsed;
+        self.set_stack_collapsed(stack_id, collapsed)?;
+        Ok(collapsed)
     }
 
     pub fn open_tab_in_stack(
@@ -973,6 +1058,7 @@ impl TabManager {
         }
 
         if self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+            destroy_webviews.extend(self.evict_excess_live_tabs());
             return Ok(TabTransition {
                 active_tab_id: self.active_tab_id,
                 spawn_or_restore: None,
@@ -1005,14 +1091,7 @@ impl TabManager {
         let clean_url = sanitize_navigable_url(url).map_err(TabError::InvalidUrl)?;
 
         let pinned = self.tabs[source_idx].pinned;
-        let existing = if pinned {
-            self.tabs
-                .iter()
-                .rfind(|t| t.opener == Some(source_tab_id) && t.stack_id.is_some())
-                .and_then(|t| t.stack_id)
-        } else {
-            self.tabs[source_idx].stack_id
-        };
+        let existing = self.link_stack_id(&self.tabs[source_idx]);
         let stack_id = existing.unwrap_or_else(|| {
             let id = TabStackId::new();
             self.stacks.push(TabStack {
@@ -1188,6 +1267,7 @@ impl TabManager {
         }
 
         if removed.id != self.active_tab_id {
+            destroy_webviews.extend(self.evict_excess_live_tabs());
             return Ok(TabTransition {
                 active_tab_id: self.active_tab_id,
                 spawn_or_restore: None,
@@ -1823,7 +1903,7 @@ mod tests {
 
     fn assert_tab_manager_invariants(mgr: &TabManager) {
         assert!(
-            mgr.live_webview_count() <= mgr.max_live_webviews(),
+            mgr.live_webview_count() <= mgr.effective_live_webview_limit(),
             "live WebView budget must never be exceeded"
         );
         let mut seen_unpinned = false;
@@ -1935,32 +2015,133 @@ mod tests {
             .open_link_in_tab_stack(parent, "https://example.com/second")
             .unwrap();
         let child = second.spawn_or_restore.unwrap().tab_id;
-        assert_eq!(
-            second.destroy_webviews,
-            vec![first.spawn_or_restore.unwrap().tab_id]
-        );
+        let older = first.spawn_or_restore.unwrap().tab_id;
+        assert_eq!(second.destroy_webviews, vec![]);
         assert_eq!(mgr.active_tab_id(), parent);
-        assert_eq!(mgr.live_tab_ids(), vec![parent, child]);
+        assert_eq!(mgr.live_tab_ids(), vec![parent, older, child]);
 
         let foreground = mgr.open_tab("https://example.com/third").unwrap();
-        assert_eq!(foreground.destroy_webviews, vec![child]);
+        assert_eq!(foreground.destroy_webviews, vec![older, child]);
         assert_eq!(mgr.live_tab_ids(), vec![parent, foreground.active_tab_id]);
     }
 
     #[test]
+    fn expanded_stack_retains_siblings_until_exit() {
+        for pinned in [false, true] {
+            let mut mgr = TabManager::new();
+            let outside = mgr.active_tab_id();
+            let parent = mgr.open_blank_tab().active_tab_id;
+            if pinned {
+                mgr.pin_tab(parent).unwrap();
+            }
+            let mut ids = vec![parent];
+            for count in 2..=6 {
+                let tr = mgr
+                    .open_link_in_tab_stack(parent, "https://example.com/")
+                    .unwrap();
+                if count == 2 {
+                    assert_eq!(tr.destroy_webviews, vec![outside]);
+                } else {
+                    assert_eq!(tr.destroy_webviews, vec![]);
+                }
+                ids.push(tr.spawn_or_restore.unwrap().tab_id);
+                assert_eq!(mgr.live_tab_ids(), ids);
+            }
+            for &id in ids.iter().rev() {
+                let tr = mgr.select_tab(id).unwrap();
+                assert!(tr.spawn_or_restore.is_none() && tr.destroy_webviews.is_empty());
+                assert_eq!(mgr.live_tab_ids(), ids);
+            }
+            let sid = mgr.tab(ids[1]).unwrap().stack_id.unwrap();
+            let mut collapsed = mgr.clone();
+            collapsed.set_stack_collapsed(sid, true).unwrap();
+            assert_eq!(collapsed.live_webview_count(), 2);
+            if pinned {
+                let mut unpinned = mgr.clone();
+                unpinned.unpin_tab(parent).unwrap();
+                assert_eq!(unpinned.live_webview_count(), 2);
+            }
+            let tr = mgr.select_tab(outside).unwrap();
+            assert_eq!(
+                tr.destroy_webviews,
+                ids[1..].iter().rev().copied().collect::<Vec<_>>()
+            );
+            assert_eq!(mgr.live_webview_count(), 2);
+            assert!(mgr.live_tab_ids().contains(&parent));
+        }
+    }
+
+    #[test]
+    fn detaching_active_member_releases_old_stack() {
+        let mut mgr = TabManager::new();
+        let other = mgr
+            .create_stack_from_tab(mgr.active_tab_id(), None)
+            .unwrap();
+        let parent = mgr.open_blank_tab().active_tab_id;
+        for _ in 0..3 {
+            mgr.open_link_in_tab_stack(parent, "https://example.com/")
+                .unwrap();
+        }
+        assert_eq!(mgr.live_webview_count(), 4);
+        let child = mgr.live_tab_ids()[1];
+        mgr.select_tab(child).unwrap();
+        let stack = mgr.tab(child).unwrap().stack_id.unwrap();
+        for action in 0..6 {
+            let mut tabs = mgr.clone();
+            match action {
+                0 => tabs.pin_tab(child).unwrap(),
+                1 => tabs.remove_tab_from_stack(child).unwrap(),
+                2 => tabs.move_tab_to_stack(child, other).unwrap(),
+                3 => {
+                    tabs.create_stack_from_tab(child, None).unwrap();
+                }
+                4 => tabs.ungroup_stack(stack).unwrap(),
+                _ => {
+                    tabs.toggle_stack_collapsed(stack).unwrap();
+                }
+            }
+            assert_eq!(tabs.live_webview_count(), 2);
+            assert!(tabs.live_tab_ids().contains(&child));
+        }
+    }
+
+    #[test]
+    fn stack_safety_cap_skips_popup_and_blob_views() {
+        let mut mgr = TabManager::new();
+        let parent = mgr.active_tab_id();
+        for _ in 1..16 {
+            mgr.open_link_in_tab_stack(parent, "https://example.com/")
+                .unwrap();
+        }
+        let ids = mgr.live_tab_ids();
+        assert_eq!(ids.len(), 16);
+        mgr.retain_popup_opener(ids[1]);
+        mgr.tab_mut(ids[2]).unwrap().has_blob_document = true;
+        let tr = mgr
+            .open_link_in_tab_stack(parent, "https://example.com/")
+            .unwrap();
+        assert_eq!(tr.destroy_webviews, vec![ids[3]]);
+        assert_eq!(mgr.live_webview_count(), 16);
+    }
+
+    #[test]
     fn stack_child_waits_for_selection_when_no_view_can_be_evicted() {
-        for (limit, popup) in [(1, false), (2, true), (2, false)] {
+        for limit in [1, 2] {
             let mut mgr = TabManager::with_max_live_webviews(limit).unwrap();
-            if limit == 2 {
-                let protected = mgr.active_tab_id();
-                if popup {
+            let parent = mgr.active_tab_id();
+            for i in 1..16 {
+                let protected = mgr
+                    .open_link_in_tab_stack(parent, "https://example.com/")
+                    .unwrap()
+                    .spawn_or_restore
+                    .unwrap()
+                    .tab_id;
+                if i % 2 == 0 {
                     mgr.retain_popup_opener(protected);
                 } else {
                     mgr.tab_mut(protected).unwrap().has_blob_document = true;
                 }
-                mgr.open_blank_tab();
             }
-            let parent = mgr.active_tab_id();
             let live = mgr.live_tab_ids();
             let url = "https://example.com/story";
             let tr = mgr.open_link_in_tab_stack(parent, url).unwrap();
@@ -2047,8 +2228,8 @@ mod tests {
             .unwrap();
         assert_eq!(tr2.active_tab_id, t_a);
         let t_a3 = tr2.spawn_or_restore.unwrap().tab_id;
-        assert_eq!(tr2.destroy_webviews, vec![t_a2]);
-        assert_eq!(mgr.live_tab_ids(), vec![t_a, t_a3]);
+        assert_eq!(tr2.destroy_webviews, vec![]);
+        assert_eq!(mgr.live_tab_ids(), vec![t_a, t_a2, t_a3]);
         assert_eq!(
             mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![t_pin, t_a, t_a2, t_a3, t_b]
@@ -2064,6 +2245,7 @@ mod tests {
         mgr.remove_tab_from_stack(t_a2).unwrap();
         assert_tab_manager_invariants(&mgr);
         assert_eq!(mgr.tab(t_a2).unwrap().stack_id, None);
+        assert_eq!(mgr.live_tab_ids(), vec![t_a, t_a3]);
         assert_eq!(mgr.stack_member_count(stack_docs), 2);
 
         mgr.ungroup_stack(stack_docs).unwrap();
@@ -2107,7 +2289,7 @@ mod tests {
         assert_eq!(next.active_tab_id, t_pin);
         assert_eq!(mgr.tab(child).unwrap().stack_id, Some(stack_news));
         assert!(!mgr.stack(stack_news).unwrap().collapsed);
-        assert_eq!(mgr.live_tab_ids(), vec![t_pin, child]);
+        assert_eq!(mgr.live_tab_ids(), vec![t_pin, t_news, child]);
         mgr.select_tab(child).unwrap();
         assert_eq!(mgr.close_tab(child).unwrap().active_tab_id, t_pin);
 

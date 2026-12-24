@@ -1016,6 +1016,18 @@ impl AppController {
         self.persisted.registry.open_window_ids()
     }
 
+    pub fn effective_live_webview_limit(&self, w: WindowId) -> Option<usize> {
+        let ws_id = self.persisted.registry.workspace_for_window(w)?;
+        let tabs = self.persisted.registry.workspace(ws_id)?.tabs();
+        Some(
+            self.sessions
+                .get(&w)?
+                .live
+                .as_ref()?
+                .effective_live_webview_limit(tabs),
+        )
+    }
+
     pub fn live_webview_count(&self, w: WindowId) -> Option<usize> {
         Some(self.sessions.get(&w)?.live.as_ref()?.views.len())
     }
@@ -1304,10 +1316,11 @@ impl AppController {
         workspace_id: Uuid,
         transition: TabTransition,
     ) -> Vec<PlatformEffect> {
-        let Some(ws) = self.persisted.registry.workspace(workspace_id) else {
+        let windows = self.persisted.registry.windows_for_workspace(workspace_id);
+        let Some(ws) = self.persisted.registry.workspace_mut(workspace_id) else {
             return Vec::new();
         };
-        let tabs = ws.tabs();
+        let tabs = ws.tabs_mut();
         let mut effects = Vec::new();
         if let Some(session) = self.sessions.get_mut(&window_id) {
             if matches!(session.status_notice, Some(SessionNotice::NavigationError(id, _)) if id != transition.active_tab_id)
@@ -1317,7 +1330,7 @@ impl AppController {
             session.settings_open = false;
         }
         Self::emit_transition(&mut effects, window_id, workspace_id, transition, true);
-        for peer in self.persisted.registry.windows_for_workspace(workspace_id) {
+        for peer in windows {
             if peer == window_id {
                 continue;
             }
@@ -1614,6 +1627,34 @@ impl AppController {
         }
     }
 
+    fn evict_excess_in_workspace(&mut self, ws_id: Uuid) -> Vec<PlatformEffect> {
+        let windows = self.persisted.registry.windows_for_workspace(ws_id);
+        let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        for window_id in windows {
+            if let Some(live) = self
+                .sessions
+                .get_mut(&window_id)
+                .and_then(|s| s.live.as_mut())
+            {
+                let tab_ids = live.evict_excess_live_tabs(ws.tabs_mut());
+                if !tab_ids.is_empty() {
+                    effects.push(PlatformEffect::DestroyWebViews { window_id, tab_ids });
+                }
+            }
+        }
+        effects
+    }
+
+    fn finish_tab_topology_change(&mut self, ws_id: Uuid) -> Vec<PlatformEffect> {
+        self.persist();
+        let mut effects = self.evict_excess_in_workspace(ws_id);
+        effects.extend(self.sync_workspace(ws_id));
+        effects
+    }
+
     pub fn pin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
@@ -1629,8 +1670,7 @@ impl AppController {
         if let Some(session) = self.sessions.get_mut(&window_id) {
             session.clear_general_notice();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn unpin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
@@ -1648,8 +1688,7 @@ impl AppController {
         if let Some(session) = self.sessions.get_mut(&window_id) {
             session.clear_general_notice();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn toggle_pin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
@@ -1667,8 +1706,7 @@ impl AppController {
         if let Some(session) = self.sessions.get_mut(&window_id) {
             session.clear_general_notice();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn create_stack_from_tab(
@@ -1687,8 +1725,7 @@ impl AppController {
         if !ok {
             return Vec::new();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn move_tab_to_stack(
@@ -1708,8 +1745,7 @@ impl AppController {
         if !ok {
             return Vec::new();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn remove_tab_from_stack(
@@ -1728,8 +1764,7 @@ impl AppController {
         if !ok {
             return Vec::new();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn ungroup_stack(
@@ -1748,8 +1783,7 @@ impl AppController {
         if !ok {
             return Vec::new();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn toggle_stack_collapsed(
@@ -1768,8 +1802,7 @@ impl AppController {
         if !ok {
             return Vec::new();
         }
-        self.persist();
-        self.sync_workspace(ws_id)
+        self.finish_tab_topology_change(ws_id)
     }
 
     pub fn open_new_tab_in_stack(
@@ -6292,6 +6325,56 @@ mod tests {
             saved.open_windows[1].active_tab_id,
             ctrl.active_tab_id(peer)
         );
+    }
+
+    #[test]
+    fn stack_cleanup_is_window_local_even_when_triggered_by_a_peer() {
+        for action in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c =
+                AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+            c.bootstrap_initial_window();
+            let (first, peer) = (WindowId(1), WindowId(2));
+            let parent = c.active_tab_id(first).unwrap();
+            c.open_new_window(Some(first));
+            let outside = c.active_tab_id(peer).unwrap();
+            for _ in 0..3 {
+                c.open_link_in_tab_stack(first, parent, "https://example.com/");
+            }
+            let tabs = c.persisted.registry.workspaces()[0].tabs();
+            let stack = tabs.stacks()[0].id;
+            let child = tabs.tabs()[1].id;
+            let siblings = [tabs.tabs()[2].id, tabs.tabs()[3].id];
+            c.select_tab(first, child);
+            assert_eq!(c.effective_live_webview_limit(first), Some(16));
+            assert_eq!(c.effective_live_webview_limit(peer), Some(2));
+            assert_eq!(c.live_webview_count(first), Some(4));
+            let before = c.live_webview_count(peer).unwrap();
+            assert!(before <= 2);
+            let effects = match action {
+                0 => c.toggle_stack_collapsed(first, stack),
+                1 => c.ungroup_stack(first, stack),
+                2 => c.remove_tab_from_stack(peer, child),
+                3 => c.pin_tab(peer, child),
+                _ => c.close_tab(peer, child),
+            };
+            assert_eq!(c.live_webview_count(first), Some(2));
+            assert_eq!(c.live_webview_count(peer), Some(before));
+            assert_eq!(c.active_tab_id(peer), Some(outside));
+            assert_eq!(c.effective_live_webview_limit(first), Some(2));
+            let mut expected = siblings.to_vec();
+            if action == 4 {
+                expected.insert(0, child);
+                assert_eq!(c.active_tab_id(first), Some(outside));
+            }
+            assert!(effects.contains(&PlatformEffect::DestroyWebViews {
+                window_id: first,
+                tab_ids: expected,
+            }));
+            assert!(!effects.iter().any(|effect| matches!(
+                effect, PlatformEffect::DestroyWebViews { window_id, .. } if *window_id == peer
+            )));
+        }
     }
 
     #[test]

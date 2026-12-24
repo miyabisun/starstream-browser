@@ -53,7 +53,7 @@ use crate::{
         with_controller, with_controller_mut,
     },
     storage::{PersistedBrowserState, load_state, save_state_atomic},
-    tabs::TabId,
+    tabs::{TabId, TabStackId},
     theme::{
         DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
         MIN_WINDOW_WIDTH, SystemAppearance, ThemeMode,
@@ -3263,18 +3263,22 @@ fn verify_min_window_crowded_workspace_sheet(
 }
 
 fn checked_tab_counts(win_id: WindowId, label: &str) -> Result<(usize, usize, u32), String> {
-    let (v_count, r_live) = with_controller(|c| {
+    let (v_count, r_live, limit) = with_controller(|c| {
         let ws_id = c.persisted().registry.workspace_for_window(win_id)?;
         let ws = c.persisted().registry.workspace(ws_id)?;
-        Some((ws.virtual_tabs().len(), c.live_webview_count(win_id)?))
+        Some((
+            ws.virtual_tabs().len(),
+            c.live_webview_count(win_id)?,
+            c.effective_live_webview_limit(win_id)?,
+        ))
     })
     .flatten()
     .ok_or("missing workspace for tab counts")?;
     // SAFETY: Reads live Objective-C `liveWebViews.count` on main thread.
     let n_live = unsafe { ss_macos_window_live_webview_count(win_id.0) };
-    if r_live > 2 || n_live > 2 || usize::try_from(n_live) != Ok(r_live) {
+    if r_live > limit || usize::try_from(n_live) != Ok(r_live) {
         return Err(format!(
-            "unexpected live WebView count at {label}: rust={r_live}, native={n_live}"
+            "unexpected live WebView count at {label}: rust={r_live}, native={n_live}, limit={limit}"
         ));
     }
     Ok((v_count, r_live, n_live))
@@ -3581,6 +3585,9 @@ fn phase_verify_tab_lru_and_scroll(
         env,
     )?;
 
+    if max_live != 2 {
+        return Err(format!("unexpected unstacked WebView peak: {max_live}"));
+    }
     for extra_id in extra_tabs {
         execute_effects(
             with_controller_mut(|c| c.close_tab(win_work, extra_id)).unwrap_or_default(),
@@ -3864,6 +3871,82 @@ fn click_hub_link(
     Ok(after)
 }
 
+fn verify_stack_residency(
+    win: WindowId,
+    hub: TabId,
+    vm: &WindowViewModel,
+    stack: &str,
+    pinned: bool,
+) -> Result<(), String> {
+    let hub_id = hub.to_string();
+    let children = vm
+        .tabs
+        .iter()
+        .filter(|t| t.stack_id.as_deref() == Some(stack) && t.id != hub_id)
+        .map(|t| Uuid::parse_str(&t.id).map(TabId).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [normal, blank] = children[..] else {
+        return Err("expected two stack children".into());
+    };
+    let ids = [hub, normal, blank];
+    let check = |active| -> Result<(), String> {
+        let current = update_view(win)?;
+        let (_, rust, native) = checked_tab_counts(win, "expanded stack")?;
+        if active_tab_of(win)? != active
+            || rust != 3
+            || native != 3
+            || ids.iter().any(|id| {
+                !current
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == id.to_string() && !t.is_suspended)
+            })
+        {
+            return Err(format!(
+                "stack lost a live tab with {active} selected: rust={rust}, native={native}"
+            ));
+        }
+        Ok(())
+    };
+    check(hub)?;
+    for id in ids {
+        if eval_js(win, id, "window.stackBody = document.body; 'marked'") != "marked" {
+            return Err(format!("could not mark stack tab {id}"));
+        }
+    }
+    let route = if pinned {
+        vec![normal, hub]
+    } else {
+        vec![normal, blank, hub]
+    };
+    for active in route {
+        execute_effects(with_controller_mut(|c| c.select_tab(win, active)).unwrap_or_default());
+        check(active)?;
+        for id in ids {
+            if eval_js(win, id, "String(window.stackBody === document.body)") != "true" {
+                return Err(format!("stack tab {id} reloaded while selecting {active}"));
+            }
+        }
+    }
+    let sid = TabStackId(Uuid::parse_str(stack).map_err(|e| e.to_string())?);
+    execute_effects(
+        with_controller_mut(|c| c.toggle_stack_collapsed(win, sid)).unwrap_or_default(),
+    );
+    let (_, live, _) = checked_tab_counts(win, "collapsed stack")?;
+    if live > 2
+        || !update_view(win)?
+            .stacks
+            .iter()
+            .any(|s| s.id == stack && s.collapsed)
+    {
+        return Err(format!("failed to release collapsed stack {stack}"));
+    }
+    execute_effects(
+        with_controller_mut(|c| c.toggle_stack_collapsed(win, sid)).unwrap_or_default(),
+    );
+    Ok(())
+}
+
 fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let url = format!("{}/links-hub", env.origin_a);
     let normal = format!("{}/article/2", env.origin_a);
@@ -3888,6 +3971,7 @@ fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(),
     }
 
     capture_png(win, env, "shift-click-background-stack.png")?;
+    verify_stack_residency(win, hub, &second, &stack, false)?;
     click_hub_link(win, hub, "normal-link", false, Some(&normal))?;
     click_hub_link(win, hub, "blank-link", false, Some(&blank))?;
     for shift in [true, false] {
@@ -3904,6 +3988,7 @@ fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(),
         return Err("pinned hub did not reuse its child stack".into());
     }
     capture_png(win, env, "shift-click-pinned-background-stack.png")?;
+    verify_stack_residency(win, hub, &extended, &children, true)?;
     // The next phase closes all temporary tabs before capturing the sidebar.
     invoke_tab_menu_item(win, hub, "タブの固定を解除")
 }
@@ -4083,6 +4168,9 @@ fn verify_webview_link_context_menu_and_build_stack(
         return Err(format!("Shadow DOM link stack menu failed: {shadow_menu}"));
     }
 
+    if checked_tab_counts(win_work, "context menu stack")?.1 != 3 {
+        return Err("context menu stack did not retain all three tabs".into());
+    }
     Ok((hub_tab, stack_uuid, normal_ok, shadow_ok, true))
 }
 
