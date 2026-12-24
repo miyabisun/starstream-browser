@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::{
     controller::{
         AppController, PlatformEffect, StatusTone, VaultConnectionMode, VaultSessionStore,
+        WindowViewModel,
     },
     macos::{
         execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
@@ -3662,19 +3663,145 @@ fn invoke_stack_menu_item(win_id: WindowId, stack_uuid: &str, title: &str) -> Re
     Ok(())
 }
 
+unsafe extern "C" {
+    fn ss_macos_background_link_ready(
+        win: u64,
+        parent: *const std::ffi::c_char,
+        child: *const std::ffi::c_char,
+    ) -> bool;
+}
+
+fn mark_hub(win: WindowId, hub: TabId) -> Result<(), String> {
+    let result = eval_js(
+        win,
+        hub,
+        r"(() => {
+        window.hubSnapshot = [document.body, document.body.innerHTML, scrollX, scrollY, location.href];
+        return 'marked';
+    })()",
+    );
+    if result != "marked" {
+        return Err("could not snapshot hub".into());
+    }
+    Ok(())
+}
+
+fn verify_background_link(
+    win: WindowId,
+    hub: TabId,
+    before: &WindowViewModel,
+    url: &str,
+) -> Result<WindowViewModel, String> {
+    let after = update_view(win)?;
+    let child = after
+        .tabs
+        .iter()
+        .find(|t| !before.tabs.iter().any(|old| old.id == t.id))
+        .ok_or("no new background tab")?;
+    let parent_c = CString::new(hub.to_string()).map_err(|e| e.to_string())?;
+    let child_c = CString::new(child.id.as_str()).map_err(|e| e.to_string())?;
+    let article = url.rsplit('/').next().ok_or("missing article number")?;
+    let title = format!("Spec Note #{article}");
+    let start = Instant::now();
+    loop {
+        let vm = update_view(win)?;
+        let parent = vm
+            .tabs
+            .iter()
+            .find(|t| t.is_active)
+            .ok_or("missing parent")?;
+        let opened = vm
+            .tabs
+            .iter()
+            .find(|t| t.id == child.id)
+            .ok_or("lost child")?;
+        if active_tab_of(win)? != hub
+            || parent.id != hub.to_string()
+            || parent.url != before.address_text
+            || parent.title != "Starstream Links Hub"
+            || vm.address_text != before.address_text
+            || vm.navigation != before.navigation
+            || vm.tabs.len() != before.tabs.len() + 1
+            || opened.is_active
+            || opened.is_pinned
+            || opened.is_suspended
+            || opened.stack_id.is_none()
+            || opened.url != url
+        {
+            return Err(format!(
+                "unexpected background link state: {parent:?}, {opened:?}"
+            ));
+        }
+        checked_tab_counts(win, "background link")?;
+        // SAFETY: Both UUID strings remain live during this main-thread query.
+        let ready =
+            unsafe { ss_macos_background_link_ready(win.0, parent_c.as_ptr(), child_c.as_ptr()) };
+        if ready && opened.title == title && opened.favicon_path.is_some() {
+            let unchanged = eval_js(
+                win,
+                hub,
+                r"(() => {
+                const [body, html, x, y, url] = window.hubSnapshot;
+                return String(body === document.body && html === body.innerHTML
+                    && scrollX === x && scrollY === y && location.href === url);
+            })()",
+            );
+            if unchanged != "true" {
+                return Err("background link changed hub DOM, scroll or URL".into());
+            }
+            return Ok(vm);
+        }
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err(format!(
+                "background child not ready: native={ready}, {opened:?}"
+            ));
+        }
+    }
+}
+
+fn check_hub_stack(vm: &WindowViewModel, pinned: bool, urls: &[&str]) -> Result<String, String> {
+    let hub = vm
+        .tabs
+        .iter()
+        .find(|t| t.is_active)
+        .ok_or("missing active hub")?;
+    let stack = vm
+        .stacks
+        .iter()
+        .find(|s| {
+            s.tab_count == urls.len()
+                && s.contains_active_tab != pinned
+                && !s.collapsed
+                && vm
+                    .tabs
+                    .iter()
+                    .filter(|t| t.stack_id.as_ref() == Some(&s.id))
+                    .map(|t| t.url.as_str())
+                    .eq(urls.iter().copied())
+        })
+        .ok_or_else(|| format!("missing ordered stack {urls:?}"))?;
+    if hub.is_pinned != pinned || hub.stack_id.is_none() != pinned {
+        return Err("unexpected hub pin or stack membership".into());
+    }
+    Ok(stack.id.clone())
+}
+
 fn click_hub_link(
     win: WindowId,
     hub: TabId,
     link: &str,
     shift: bool,
     destination: Option<&str>,
-) -> Result<crate::controller::WindowViewModel, String> {
-    execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
+) -> Result<WindowViewModel, String> {
+    if active_tab_of(win)? != hub {
+        execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
+    }
     wait_until_loaded(win, 4_000);
     let before = update_view(win)?;
     let script = format!(
         r"(() => {{
         const el = document.getElementById('{link}');
+        document.body.style.padding = '100vh 28px';
         el.scrollIntoView({{block:'center'}});
         window.linkClick = '';
         el.addEventListener('click', e => {{
@@ -3686,6 +3813,7 @@ fn click_hub_link(
     );
     let [x, y]: [f64; 2] = serde_json::from_str(&eval_js(win, hub, &script))
         .map_err(|e| format!("missing link coordinates for {link}: {e}"))?;
+    mark_hub(win, hub)?;
     // SAFETY: Dispatch directly to the active WebView on the main thread.
     if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, shift) } {
         return Err(format!("could not dispatch click on {link}"));
@@ -3700,6 +3828,10 @@ fn click_hub_link(
     }
     // Let WebKit finish navigation and any pending new-window request before counting.
     wait_until_loaded(win, 4_000);
+    if let (true, Some(url)) = (shift, destination) {
+        return verify_background_link(win, hub, &before, url);
+    }
+    checked_tab_counts(win, "modifier click")?;
     let after = update_view(win)?;
     let expected = before.tabs.len() + usize::from(destination.is_some());
     if after.tabs.len() != expected {
@@ -3716,20 +3848,23 @@ fn click_hub_link(
             .ok_or("no active tab")?;
         if before.tabs.iter().any(|t| t.id == opened.id)
             || opened.url != url
-            || opened.stack_id.is_some() != shift
+            || opened.stack_id.is_some()
             || opened.is_pinned
         {
             return Err(format!(
                 "unexpected {key} click result for {link}: {opened:?}"
             ));
         }
-    } else if active_tab_of(win)? != hub {
+    } else if active_tab_of(win)? != hub
+        || after.address_text != before.address_text
+        || after.stacks != before.stacks
+    {
         return Err(format!("{key} click on {link} changed tabs"));
     }
     Ok(after)
 }
 
-fn phase_verify_modifier_clicks(win: WindowId, env: &SmokeEnv) -> Result<(), String> {
+fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let url = format!("{}/links-hub", env.origin_a);
     let normal = format!("{}/article/2", env.origin_a);
     let blank = format!("{}/article/3", env.origin_a);
@@ -3746,46 +3881,29 @@ fn phase_verify_modifier_clicks(win: WindowId, env: &SmokeEnv) -> Result<(), Str
     }
 
     let first = click_hub_link(win, hub, "normal-link", true, Some(&normal))?;
-    let stack = first
-        .stacks
-        .iter()
-        .find(|s| s.contains_active_tab && s.tab_count == 2)
-        .ok_or("expected a two-tab stack after Shift click")?;
-    if !first
-        .tabs
-        .iter()
-        .any(|t| t.id == hub_id && t.stack_id.as_ref() == Some(&stack.id))
-    {
-        return Err("Shift click omitted source from stack".into());
-    }
+    let stack = check_hub_stack(&first, false, &[&url, &normal])?;
     let second = click_hub_link(win, hub, "blank-link", true, Some(&blank))?;
-    if !second
-        .stacks
-        .iter()
-        .any(|s| s.id == stack.id && s.contains_active_tab && s.tab_count == 3)
-    {
-        return Err("Shift click on target=_blank did not extend the original stack".into());
+    if check_hub_stack(&second, false, &[&url, &normal, &blank])? != stack {
+        return Err("Shift click replaced the original stack".into());
     }
 
+    capture_png(win, env, "shift-click-background-stack.png")?;
     click_hub_link(win, hub, "normal-link", false, Some(&normal))?;
     click_hub_link(win, hub, "blank-link", false, Some(&blank))?;
     for shift in [true, false] {
         click_hub_link(win, hub, "js-link", shift, None)?;
     }
 
+    // Remove prior stack membership so the pinned hub starts without a child stack.
+    invoke_stack_menu_item(win, &stack, "タブスタックを解除")?;
     invoke_tab_menu_item(win, hub, "タブを固定")?;
     let pinned = click_hub_link(win, hub, "normal-link", true, Some(&normal))?;
-    if !pinned
-        .tabs
-        .iter()
-        .any(|t| t.id == hub_id && t.is_pinned && t.stack_id.is_none())
-        || !pinned
-            .stacks
-            .iter()
-            .any(|s| s.id != stack.id && s.contains_active_tab && s.tab_count == 1)
-    {
-        return Err("Shift click failed to preserve pin and create a separate stack".into());
+    let children = check_hub_stack(&pinned, true, &[&normal])?;
+    let extended = click_hub_link(win, hub, "blank-link", true, Some(&blank))?;
+    if check_hub_stack(&extended, true, &[&normal, &blank])? != children {
+        return Err("pinned hub did not reuse its child stack".into());
     }
+    capture_png(win, env, "shift-click-pinned-background-stack.png")?;
     // The next phase closes all temporary tabs before capturing the sidebar.
     invoke_tab_menu_item(win, hub, "タブの固定を解除")
 }
@@ -3928,6 +4046,8 @@ fn verify_webview_link_context_menu_and_build_stack(
     }
 
     // 3. Normal `<a href="/article/2">` right-click -> "タブスタックで開く".
+    let before = update_view(win_work)?;
+    mark_hub(win_work, hub_tab)?;
     let normal_menu = dispatch_webview_right_click_and_inspect_menu(
         win_work,
         hub_tab,
@@ -3935,8 +4055,9 @@ fn verify_webview_link_context_menu_and_build_stack(
         true,
         Some("タブスタックで開く"),
     )?;
-    wait_until_loaded(win_work, 4_000);
-    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
+    let normal = format!("{}/article/2", env.origin_a);
+    let first = verify_background_link(win_work, hub_tab, &before, &normal)?;
+    let stack_uuid = check_hub_stack(&first, false, &[&hub_url, &normal])?;
     let normal_ok = normal_menu["invoked"].as_bool() == Some(true)
         && normal_menu["titles"].as_array().is_some_and(|a| {
             a.first().and_then(|v| v.as_str()) == Some("新しいタブで開く")
@@ -3947,9 +4068,7 @@ fn verify_webview_link_context_menu_and_build_stack(
     }
 
     // 4. Shadow DOM `<a href="/article/3"><span id="shadow-inner">` right-click -> "タブスタックで開く".
-    execute_effects(with_controller_mut(|c| c.select_tab(win_work, hub_tab)).unwrap_or_default());
-    wait_until_loaded(win_work, 4_000);
-    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
+    mark_hub(win_work, hub_tab)?;
     let shadow_menu = dispatch_webview_right_click_and_inspect_menu(
         win_work,
         hub_tab,
@@ -3957,24 +4076,12 @@ fn verify_webview_link_context_menu_and_build_stack(
         true,
         Some("タブスタックで開く"),
     )?;
-    wait_until_loaded(win_work, 4_000);
-    wait_for_favicon(win_work, active_tab_of(win_work)?, false)?;
+    let shadow = format!("{}/article/3", env.origin_a);
+    let second = verify_background_link(win_work, hub_tab, &first, &shadow)?;
     let shadow_ok = shadow_menu["invoked"].as_bool() == Some(true);
-    // SAFETY: Verify native live WebView count never exceeds 2 after stack openings.
-    let live_wv = unsafe { ss_macos_window_live_webview_count(win_work.0) };
-    if !shadow_ok || live_wv > 2 {
-        return Err(format!(
-            "Shadow DOM link stack menu or LRU failed: shadow_ok={shadow_ok}, live_wv={live_wv}"
-        ));
+    if !shadow_ok || check_hub_stack(&second, false, &[&hub_url, &normal, &shadow])? != stack_uuid {
+        return Err(format!("Shadow DOM link stack menu failed: {shadow_menu}"));
     }
-
-    let stack_uuid = with_controller(|c| {
-        let vm = c.build_window_view_model(win_work, 1280.0, 800.0)?;
-        let st = vm.stacks.first()?;
-        (st.tab_count == 3).then(|| st.id.clone())
-    })
-    .flatten()
-    .ok_or("expected 3-tab stack after normal + Shadow DOM link opens")?;
 
     Ok((hub_tab, stack_uuid, normal_ok, shadow_ok, true))
 }
@@ -5278,7 +5385,7 @@ fn settings_probe_value(w: WindowId, action: u32, value: &std::ffi::CStr) -> Res
         Err(format!("settings action {action} failed"))
     }
 }
-fn update_view(w: WindowId) -> Result<crate::controller::WindowViewModel, String> {
+fn update_view(w: WindowId) -> Result<WindowViewModel, String> {
     for _ in 0..400 {
         pump_ms(50);
         let vm = with_controller(|c| c.build_window_view_model(w, 800., 560.))

@@ -5783,6 +5783,63 @@ mod tests {
     }
 
     #[test]
+    fn background_stack_navigation_keeps_parent_page_and_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let parent = ctrl.active_tab_id(win).unwrap();
+        let url = "https://example.com/hub";
+        ctrl.on_webview_state_changed(
+            win,
+            parent,
+            WebViewStateUpdate {
+                title: Some("Hub"),
+                ..page_update(url, false)
+            },
+        );
+        let scroll = ScrollPosition::new(0., 450.);
+        ctrl.on_webview_scroll_updated(win, parent, scroll);
+        let before = ctrl.build_window_view_model(win, 1280., 800.).unwrap();
+        let effects = ctrl.open_link_in_tab_stack(win, parent, "https://example.com/link");
+        let child = effects
+            .iter()
+            .find_map(|effect| match effect {
+                PlatformEffect::SpawnOrRestoreWebView { plan, .. } => Some(plan.tab_id),
+                _ => None,
+            })
+            .unwrap();
+        for loading in [true, false] {
+            ctrl.on_webview_state_changed(
+                win,
+                child,
+                WebViewStateUpdate {
+                    title: Some("Article"),
+                    can_go_back: true,
+                    ..page_update("https://example.com/article", loading)
+                },
+            );
+            ctrl.on_webview_scroll_updated(win, child, ScrollPosition::new(0., 10.));
+            let vm = ctrl.build_window_view_model(win, 1280., 800.).unwrap();
+            assert_eq!(vm.tabs[1].title, "Article");
+            assert_eq!(vm.tabs[1].url, "https://example.com/article");
+            assert_eq!(vm.tabs[0].title, "Hub");
+            assert_eq!(vm.tabs[0].url, url);
+            assert_eq!(vm.address_text, before.address_text);
+            assert_eq!(vm.navigation, before.navigation);
+            assert_eq!(
+                ctrl.persisted().registry.workspaces()[0]
+                    .tabs()
+                    .tab(parent)
+                    .unwrap()
+                    .scroll,
+                scroll
+            );
+        }
+    }
+
+    #[test]
     fn protects_pinned_tab_from_cmd_w_allows_explicit_close_and_projects_stack_sidebar_rows() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctrl =
@@ -5828,9 +5885,16 @@ mod tests {
             .workspace(ws_id)
             .unwrap()
             .active_tab_id();
-        ctrl.open_link_in_tab_stack(win, t_doc1, "https://docs.example.com/next");
+        let effects = ctrl.open_link_in_tab_stack(win, t_doc1, "https://docs.example.com/next");
 
         let vm_expanded = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(vm_expanded.active_tab_id, t_doc1.to_string());
+        assert_eq!(vm_expanded.address_text, "https://docs.example.com/start");
+        assert!(effects.iter().any(|effect| matches!(effect,
+            PlatformEffect::ShowActiveWebView { tab_id, .. } if *tab_id == t_doc1)));
+        assert!(effects.iter().any(|effect| matches!(effect,
+            PlatformEffect::SpawnOrRestoreWebView { plan, .. }
+                if plan.tab_id.to_string() == vm_expanded.tabs[2].id && !vm_expanded.tabs[2].is_active)));
         assert!(vm_expanded.pinned_divider_rect.is_some());
         assert_eq!(vm_expanded.stacks.len(), 1);
         assert_eq!(

@@ -4033,6 +4033,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     entry.webView = wv;
     [entry attachKVOToWebView:wv];
     self.liveWebViews[entry.tabId] = entry;
+    wv.hidden = (self.activeTabId.length > 0 && ![entry.tabId isEqualToString:self.activeTabId]);
     [self.webViewContainer addSubview:wv];
     [self wireMainChromeKeyViewLoop];
 }
@@ -7299,6 +7300,20 @@ bool ss_macos_window_invoke_stack_context_menu_title(
             return false;
         }
         return ssInvokeMenuByTitleOrRep([hdr buildContextMenu], title);
+    }
+}
+
+bool ss_macos_background_link_ready(uint64_t win_id, const char *parent_id, const char *child_id) {
+    if (!parent_id || !child_id) return false;
+    @autoreleasepool {
+        SSBrowserWindowController *owner = gWindows[@(win_id)];
+        NSString *parentId = [NSString stringWithUTF8String:parent_id];
+        NSString *childId = [NSString stringWithUTF8String:child_id];
+        WKWebView *parent = owner.liveWebViews[parentId].webView;
+        WKWebView *child = owner.liveWebViews[childId].webView;
+        return [owner.activeTabId isEqualToString:parentId]
+            && parent.window && !parent.hidden && !parent.isLoading
+            && child.window && child.hidden && !child.isLoading;
     }
 }
 

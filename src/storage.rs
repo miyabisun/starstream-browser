@@ -804,7 +804,7 @@ mod tests {
         let mut state = PersistedBrowserState::default();
         let ws_id = state.registry.workspaces()[0].id();
 
-        let (pinned_id, stack_id, stacked_b) = {
+        let (pinned_id, stack_id, parent, stacked_b) = {
             let ws = state.registry.workspace_mut(ws_id).unwrap();
             let t0 = ws.active_tab_id();
             ws.tabs_mut()
@@ -823,12 +823,13 @@ mod tests {
                 .unwrap();
             let sid = ws.tabs().tab(t1).unwrap().stack_id.unwrap();
             ws.tabs_mut().set_stack_collapsed(sid, true).unwrap();
-            (t0, sid, tr.active_tab_id)
+            (t0, sid, t1, tr.spawn_or_restore.unwrap().tab_id)
         };
 
         save_state_atomic(&path, &state).unwrap();
         let restored = load_state(&path).unwrap();
         let ws = restored.registry.workspace(ws_id).unwrap();
+        assert_eq!(ws.active_tab_id(), parent);
         assert!(ws.tabs().tab(pinned_id).unwrap().pinned, "pinned restored");
         assert_eq!(
             ws.tabs().tab(stacked_b).unwrap().stack_id,
