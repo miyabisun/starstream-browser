@@ -413,6 +413,32 @@ fn links_hub_page_html() -> String {
         .to_owned()
 }
 
+const SPA_HUB: &str = r#"<!doctype html>
+<head><meta charset="utf-8"><title>Starstream Links Hub</title></head>
+<article id="spa-article">
+  <a id="spa-link" href="/article/2"><span>SPA link</span></a>
+  <a id="spa-blank-link" href="/article/3" target="_blank">External link</a>
+</article>
+<button id="win-open-btn" onclick="window.open('/article/4', '_blank')">Open</button>
+<form id="spa-post-form" method="post" action="/spa-post-echo" target="_blank">
+  <input type="hidden" name="token" value="kept">
+  <button id="spa-post-btn" type="submit">Submit</button>
+</form>
+<script>
+  window.spaHijacked = '';
+  document.getElementById('spa-article').addEventListener('click', () => {
+    window.spaHijacked = 'article';
+    history.pushState({}, '', '/hijacked-article');
+  });
+  document.getElementById('spa-link').addEventListener('click', e => {
+    e.preventDefault();
+    // Keep the article router from overwriting the link router's result.
+    e.stopPropagation();
+    window.spaHijacked = 'link';
+    history.pushState({}, '', '/hijacked-link');
+  });
+</script>"#;
+
 fn article_page_html(index: usize) -> String {
     let mut sections = String::new();
     for sec in 1..=14 {
@@ -689,7 +715,7 @@ fn spawn_mock_web_server(
                     return;
                 }
 
-                let mut post = [0; 7];
+                let mut post = [0; 1024];
                 let body = if req_line.starts_with("POST ")
                     && let Some(len) = content_length.filter(|&n| n <= post.len())
                     && reader.read_exact(&mut post[..len]).is_ok()
@@ -712,8 +738,16 @@ fn spawn_mock_web_server(
                     thread::sleep(Duration::from_millis(750));
                 }
 
-                let (extra_headers, body) =
-                    build_mock_web_response(raw_target, &cookie_hdr, server_title);
+                let (extra_headers, body) = if raw_target == "/spa-post-echo" {
+                    let method = req_line.split_whitespace().next().unwrap_or_default();
+                    let echo = format!("{method} {}", String::from_utf8_lossy(body))
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    (String::new(), format!("<!doctype html><pre>{echo}</pre>"))
+                } else {
+                    build_mock_web_response(raw_target, &cookie_hdr, server_title)
+                };
                 let body = with_mock_icon(raw_target, &body);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -757,6 +791,8 @@ fn build_mock_web_response(
              <code id=\"http-cookie\" style=\"color:#7aa5d8;\">{cookie_hdr}</code></div></body></html>"
         );
         (String::new(), body)
+    } else if raw_target == "/spa-hub" {
+        (String::new(), SPA_HUB.to_owned())
     } else if raw_target.starts_with("/links-hub") {
         (String::new(), links_hub_page_html())
     } else if let Some(num_str) = raw_target.strip_prefix("/article/") {
@@ -2164,6 +2200,7 @@ fn execute_smoke_phases(
     verify_favicon_fallback(win_work, env)?;
     let lru_outcome = phase_verify_tab_lru_and_scroll(win_work, env)?;
     phase_verify_modifier_clicks(win_work, env)?;
+    verify_spa_clicks(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
@@ -3699,7 +3736,16 @@ fn verify_background_link(
     before: &WindowViewModel,
     url: &str,
 ) -> Result<WindowViewModel, String> {
-    let after = update_view(win)?;
+    let start = Instant::now();
+    let after = loop {
+        let vm = update_view(win)?;
+        if vm.tabs.len() > before.tabs.len() {
+            break vm;
+        }
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err(format!("no background tab for {url}"));
+        }
+    };
     let child = after
         .tabs
         .iter()
@@ -3793,6 +3839,25 @@ fn check_hub_stack(vm: &WindowViewModel, pinned: bool, urls: &[&str]) -> Result<
     Ok(stack.id.clone())
 }
 
+fn hub_click_point(win: WindowId, hub: TabId, link: &str) -> Result<[f64; 2], String> {
+    let script = format!(
+        r"(() => {{
+        const el = document.getElementById('{link}');
+        document.body.style.padding = '100vh 28px';
+        el.scrollIntoView({{block:'center'}});
+        window.captureLink = el.matches('a[href]');
+        window.linkClick = '';
+        el.addEventListener('click', e => {{
+            if (e.isTrusted) window.linkClick = e.shiftKey ? 'shift' : e.metaKey ? 'cmd' : 'plain';
+        }}, {{once:true, capture:true}});
+        const r = el.getBoundingClientRect();
+        return JSON.stringify([r.left + r.width/2, r.top + r.height/2]);
+    }})()"
+    );
+    serde_json::from_str(&eval_js(win, hub, &script))
+        .map_err(|e| format!("missing link coordinates for {link}: {e}"))
+}
+
 fn click_hub_link(
     win: WindowId,
     hub: TabId,
@@ -3805,25 +3870,23 @@ fn click_hub_link(
     }
     wait_until_loaded(win, 4_000);
     let before = update_view(win)?;
-    let script = format!(
-        r"(() => {{
-        const el = document.getElementById('{link}');
-        document.body.style.padding = '100vh 28px';
-        el.scrollIntoView({{block:'center'}});
-        window.linkClick = '';
-        el.addEventListener('click', e => {{
-            if (e.isTrusted) window.linkClick = e.shiftKey ? 'shift' : e.metaKey ? 'cmd' : '';
-        }}, {{once:true}});
-        const r = el.getBoundingClientRect();
-        return JSON.stringify([r.left + r.width/2, r.top + r.height/2]);
-    }})()"
-    );
-    let [x, y]: [f64; 2] = serde_json::from_str(&eval_js(win, hub, &script))
-        .map_err(|e| format!("missing link coordinates for {link}: {e}"))?;
+    let [x, y] = hub_click_point(win, hub, link)?;
     mark_hub(win, hub)?;
     // SAFETY: Dispatch directly to the active WebView on the main thread.
-    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, shift) } {
+    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, shift, !shift) } {
         return Err(format!("could not dispatch click on {link}"));
+    }
+    if let (true, Some(url)) = (shift, destination) {
+        let after = verify_background_link(win, hub, &before, url)?;
+        if eval_js(
+            win,
+            hub,
+            "String(window.linkClick === (window.captureLink ? '' : 'shift'))",
+        ) != "true"
+        {
+            return Err(format!("unexpected page click dispatch for {link}"));
+        }
+        return Ok(after);
     }
     let key = if shift { "shift" } else { "cmd" };
     let start = Instant::now();
@@ -3835,9 +3898,6 @@ fn click_hub_link(
     }
     // Let WebKit finish navigation and any pending new-window request before counting.
     wait_until_loaded(win, 4_000);
-    if let (true, Some(url)) = (shift, destination) {
-        return verify_background_link(win, hub, &before, url);
-    }
     checked_tab_counts(win, "modifier click")?;
     let after = update_view(win)?;
     let expected = before.tabs.len() + usize::from(destination.is_some());
@@ -3848,20 +3908,7 @@ fn click_hub_link(
         ));
     }
     if let Some(url) = destination {
-        let opened = after
-            .tabs
-            .iter()
-            .find(|t| t.is_active)
-            .ok_or("no active tab")?;
-        if before.tabs.iter().any(|t| t.id == opened.id)
-            || opened.url != url
-            || opened.stack_id.is_some()
-            || opened.is_pinned
-        {
-            return Err(format!(
-                "unexpected {key} click result for {link}: {opened:?}"
-            ));
-        }
+        check_foreground_tab(&before, &after, url)?;
     } else if active_tab_of(win)? != hub
         || after.address_text != before.address_text
         || after.stacks != before.stacks
@@ -3945,6 +3992,145 @@ fn verify_stack_residency(
         with_controller_mut(|c| c.toggle_stack_collapsed(win, sid)).unwrap_or_default(),
     );
     Ok(())
+}
+
+fn check_foreground_tab(
+    before: &WindowViewModel,
+    after: &WindowViewModel,
+    url: &str,
+) -> Result<(), String> {
+    let opened = after
+        .tabs
+        .iter()
+        .find(|t| t.is_active)
+        .ok_or("no active tab")?;
+    if after.tabs.len() != before.tabs.len() + 1
+        || before.tabs.iter().any(|t| t.id == opened.id)
+        || opened.url != url
+        || opened.stack_id.is_some()
+        || opened.is_pinned
+    {
+        return Err(format!("unexpected foreground tab for {url}: {opened:?}"));
+    }
+    Ok(())
+}
+
+fn verify_spa_children(win: WindowId, hub: TabId, origin: &str) -> Result<(), String> {
+    let before = update_view(win)?;
+    let [x, y] = hub_click_point(win, hub, "win-open-btn")?;
+    let start = Instant::now();
+    // SAFETY: Dispatch a Shift click to the active WebView on the main thread.
+    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, true, false) } {
+        return Err("could not Shift-click window.open".into());
+    }
+    // Do not wait for loading or send another mouse event that would replace the click.
+    let shifted = loop {
+        let vm = update_view(win)?;
+        if vm.tabs.len() > before.tabs.len() {
+            break vm;
+        }
+        if start.elapsed() >= Duration::from_secs(1) {
+            return Err("Shift-click did not open a tab within the modifier timeout".into());
+        }
+    };
+    if active_tab_of(win)? != hub
+        || !shifted.tabs.iter().any(|tab| {
+            !before.tabs.iter().any(|old| old.id == tab.id)
+                && tab.url == format!("{origin}/article/4")
+                && tab.stack_id.is_some()
+        })
+    {
+        return Err("Shift-click did not open a background stack tab".into());
+    }
+    eval_js(win, hub, "window.open('/article/5', '_blank'); 'done'");
+    if start.elapsed() >= Duration::from_secs(1) {
+        return Err("plain window.open missed the modifier timeout".into());
+    }
+    wait_until_loaded(win, 4_000);
+    check_foreground_tab(&shifted, &update_view(win)?, &format!("{origin}/article/5"))?;
+
+    execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
+    wait_until_loaded(win, 4_000);
+    let before = update_view(win)?;
+    let [x, y] = hub_click_point(win, hub, "spa-post-btn")?;
+    // SAFETY: Dispatch a Shift click to the active WebView on the main thread.
+    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, true, false) } {
+        return Err("could not Shift-click POST submit".into());
+    }
+    wait_until_loaded(win, 4_000);
+    check_foreground_tab(
+        &before,
+        &update_view(win)?,
+        &format!("{origin}/spa-post-echo"),
+    )?;
+    let echo = eval_js(
+        win,
+        active_tab_of(win)?,
+        "document.querySelector('pre')?.textContent",
+    );
+    if echo != "POST token=kept" {
+        return Err(format!("unexpected Shift-click POST echo: {echo:?}"));
+    }
+    Ok(())
+}
+
+fn verify_spa_clicks(win: WindowId, env: &SmokeEnv) -> Result<(), String> {
+    let url = format!("{}/spa-hub", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.open_new_tab(win, Some(&url))).unwrap_or_default());
+    let hub = active_tab_of(win)?;
+    let mut urls = vec![url];
+    let mut stack = None;
+    for (link, article) in [("spa-link", 2), ("spa-blank-link", 3), ("win-open-btn", 4)] {
+        let target = format!("{}/article/{article}", env.origin_a);
+        let after = click_hub_link(win, hub, link, true, Some(&target))?;
+        if eval_js(
+            win,
+            hub,
+            "String(window.spaHijacked === '' && location.pathname === '/spa-hub')",
+        ) != "true"
+        {
+            return Err(format!("SPA router ran on Shift click of {link}"));
+        }
+        urls.push(target);
+        let expected = urls.iter().map(String::as_str).collect::<Vec<_>>();
+        let id = check_hub_stack(&after, false, &expected)?;
+        if stack.replace(id.clone()).is_some_and(|old| old != id) {
+            return Err(format!("Shift click of {link} replaced the SPA stack"));
+        }
+    }
+
+    let before = update_view(win)?;
+    let [x, y] = hub_click_point(win, hub, "spa-link")?;
+    // SAFETY: Send an unmodified left click to the active WebView on the main thread.
+    if !unsafe { super::ss_macos_webview_modifier_click(win.0, x, y, false, false) } {
+        return Err("could not click SPA link".into());
+    }
+    wait_until_loaded(win, 4_000);
+    let routed = "String(window.spaHijacked === 'link' && location.pathname === '/hijacked-link')";
+    if eval_js(win, hub, routed) != "true" || eval_js(win, hub, "window.linkClick") != "plain" {
+        return Err("plain click did not reach the SPA router".into());
+    }
+    let isolated = eval_js(
+        win,
+        hub,
+        r"(() => {
+        window.spaHijacked = '';
+        document.getElementById('spa-link').dispatchEvent(new MouseEvent('click',
+            {shiftKey: true, bubbles: true, cancelable: true}));
+        return String(window.webkit?.messageHandlers?.ssLinkClick === undefined);
+    })()",
+    );
+    wait_until_loaded(win, 4_000);
+    let after = update_view(win)?;
+    if isolated != "true"
+        || eval_js(win, hub, routed) != "true"
+        || active_tab_of(win)? != hub
+        || after.tabs.len() != before.tabs.len()
+        || after.stacks != before.stacks
+    {
+        return Err("SPA script could access the bridge or synthetic click changed tabs".into());
+    }
+    verify_spa_children(win, hub, &env.origin_a)
 }
 
 fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
@@ -5774,25 +5960,35 @@ mod tests {
         }
     }
 
+    fn request(server: &LoopbackServerHandle, method: &str, path: &str, body: &str) -> String {
+        let mut socket =
+            std::net::TcpStream::connect(server.base_url.trim_start_matches("http://")).unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn spa_echo_reports_the_received_method_and_body() {
+        let server = spawn_mock_web_server("test", None).unwrap();
+        for (method, body) in [("GET", ""), ("POST", "token=kept"), ("POST", "other=123")] {
+            let response = request(&server, method, "/spa-post-echo", body);
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains(&format!("<pre>{method} {body}</pre>")));
+        }
+    }
+
     #[test]
     fn oauth_loopback_requires_redirects_and_exact_post_body() {
         let server = spawn_mock_web_server("test", None).unwrap();
-        let request = |method: &str, path: &str, body: &str| {
-            let mut socket =
-                std::net::TcpStream::connect(server.base_url.trim_start_matches("http://"))
-                    .unwrap();
-            write!(
-                socket,
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).unwrap();
-            response
-        };
         for (start, end) in [("start", "consent"), ("consent", "callback")] {
-            let response = request("GET", &format!("/oauth/{start}"), "");
+            let response = request(&server, "GET", &format!("/oauth/{start}"), "");
             assert!(
                 response.starts_with("HTTP/1.1 302")
                     && response.contains(&format!("Location: /oauth/{end}\r\n")),
@@ -5805,7 +6001,8 @@ mod tests {
             ("POST", "code=ok", "200"),
         ] {
             assert!(
-                request(method, "/oauth/post", body).starts_with(&format!("HTTP/1.1 {status} ")),
+                request(&server, method, "/oauth/post", body)
+                    .starts_with(&format!("HTTP/1.1 {status} ")),
                 "incorrect {method} response for {body}"
             );
         }

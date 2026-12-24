@@ -202,8 +202,13 @@ unsafe extern "C" {
         stack_uuid: *const c_char,
         item_title_utf8: *const c_char,
     ) -> bool;
-    pub(crate) fn ss_macos_webview_modifier_click(win_id: u64, x: f64, y: f64, shift: bool)
-    -> bool;
+    pub(crate) fn ss_macos_webview_modifier_click(
+        win_id: u64,
+        x: f64,
+        y: f64,
+        shift: bool,
+        command: bool,
+    ) -> bool;
     pub(crate) fn ss_macos_webview_test_context_menu_json(
         win_id: u64,
         tab_uuid: *const c_char,

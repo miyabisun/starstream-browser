@@ -1518,6 +1518,9 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
 
 @interface SSWebView : WKWebView
 @property (nonatomic, weak) SSTabWebViewEntry *ssEntry;
+@property (nonatomic) uint8_t lastLeftClickModifierBits;
+@property (nonatomic) CFAbsoluteTime lastLeftClickTimestamp;
+- (void)clearLastLeftClick;
 - (void)customizeContextMenu:(NSMenu *)menu;
 @end
 
@@ -2554,6 +2557,31 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 
 @implementation SSWebView
 
+- (void)recordLeftClick:(NSEvent *)event {
+    self.lastLeftClickModifierBits = ssModifierBitsFromNSEventFlags(event.modifierFlags);
+    self.lastLeftClickTimestamp = CFAbsoluteTimeGetCurrent();
+}
+
+- (void)clearLastLeftClick {
+    self.lastLeftClickTimestamp = 0;
+    self.lastLeftClickModifierBits = 0;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [self recordLeftClick:event];
+    [super mouseDown:event];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    [self recordLeftClick:event];
+    [super mouseUp:event];
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    [self clearLastLeftClick];
+    [super rightMouseDown:event];
+}
+
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
     [super willOpenMenu:menu withEvent:event];
     [self customizeContextMenu:menu];
@@ -2622,13 +2650,38 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 
 @end
 
+static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSString *opener) {
+    return opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
+}
+
+static void ssHandleLinkClick(SSBrowserWindowController *owner, NSString *source, SSWebView *webView, id body) {
+    if (!owner || !source.length || ![body isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *payload = body;
+    NSString *action = payload[@"action"];
+    NSString *url = payload[@"url"];
+    if (![action isKindOfClass:NSString.class] || ![action isEqualToString:@"stack"] ||
+        !ssIsHttpOrHttpsUrlString(url) || !ss_rust_is_navigable_url_allowed(url.UTF8String)) return;
+    [webView clearLastLeftClick];
+    ss_rust_on_open_link_in_tab_stack(owner.windowId, source.UTF8String, url.UTF8String);
+}
+
 @implementation SSScriptMessageProxy
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
     SSBrowserWindowController *owner = self.ownerWindow;
+    if (!message.webView) return;
     for (SSTabWebViewEntry *entry in owner.liveWebViews.allValues) {
         if (entry.webView == message.webView) {
             [entry userContentController:ucc didReceiveScriptMessage:message];
             return;
+        }
+    }
+    // Sized popups inherit the opener's scripts but have no tab entry.
+    if ([message.name isEqualToString:@"ssLinkClick"]) {
+        for (SSPopupWindowController *popup in owner.popupControllers) {
+            if (popup.webView == message.webView) {
+                ssHandleLinkClick(owner, ssLiveOpenerOrActiveTab(owner, popup.openerTabId), popup.webView, message.body);
+                return;
+            }
         }
     }
 }
@@ -2876,7 +2929,7 @@ static WKNavigationActionPolicy ssNavigationPolicy(WKNavigationAction *action) {
            policy == 1 ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
 }
 
-static WKNavigationActionPolicy ssLinkNavigationPolicy(WKNavigationAction *action,
+static WKNavigationActionPolicy ssLinkNavigationPolicy(WKWebView *webView, WKNavigationAction *action,
                                                         SSBrowserWindowController *owner,
                                                         NSString *sourceTabId) {
     WKNavigationActionPolicy policy = ssNavigationPolicy(action);
@@ -2888,6 +2941,9 @@ static WKNavigationActionPolicy ssLinkNavigationPolicy(WKNavigationAction *actio
 
     // Cancel handled links here, before WebKit can request a second view for target="_blank".
     uint8_t act = ss_rust_link_click_action(ssModifierBitsFromNSEventFlags(action.modifierFlags));
+    if ((act == 1 || act == 2) && [webView isKindOfClass:SSWebView.class]) {
+        [(SSWebView *)webView clearLastLeftClick];
+    }
     if (act == 2) {
         ss_rust_on_open_link_in_tab_stack(owner.windowId, sourceTabId.UTF8String, url.UTF8String);
         return WKNavigationActionPolicyCancel;
@@ -3051,12 +3107,9 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-    (void)webView;
     SSBrowserWindowController *owner = self.ownerWindow;
-    NSString *opener = self.openerTabId;
-    // Popup openers stay live until closed.
-    NSString *source = opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
-    decisionHandler(ssLinkNavigationPolicy(action, owner, source));
+    NSString *source = ssLiveOpenerOrActiveTab(owner, self.openerTabId);
+    decisionHandler(ssLinkNavigationPolicy(webView, action, owner, source));
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -3395,8 +3448,7 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-    (void)webView;
-    decisionHandler(ssLinkNavigationPolicy(action, self.ownerWindow, self.tabId));
+    decisionHandler(ssLinkNavigationPolicy(webView, action, self.ownerWindow, self.tabId));
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -3537,6 +3589,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
+    if ([message.name isEqualToString:@"ssLinkClick"]) {
+        ssHandleLinkClick(self.ownerWindow, self.tabId, self.webView, message.body);
+        return;
+    }
     if ([message.name isEqualToString:@"ssContextMenu"]) {
         NSString *captured = nil;
         if ([message.body isKindOfClass:[NSDictionary class]]) {
@@ -4040,15 +4096,39 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
 - (WKWebView *)createChildFrom:(WKWebView *)source configuration:(WKWebViewConfiguration *)configuration
                         action:(WKNavigationAction *)action features:(WKWindowFeatures *)features {
+    SSWebView *ssSource = [source isKindOfClass:SSWebView.class] ? (SSWebView *)source : nil;
+    // WebKit can omit modifiers for window.open() called by a click handler.
+    uint8_t modBits = ssModifierBitsFromNSEventFlags(action.modifierFlags);
+    if (ssSource.lastLeftClickTimestamp > 0) {
+        if (modBits == 0 && CFAbsoluteTimeGetCurrent() - ssSource.lastLeftClickTimestamp < 1.0) {
+            modBits = ssSource.lastLeftClickModifierBits;
+        }
+        [ssSource clearLastLeftClick];
+    }
     NSString *url = action.request.URL.absoluteString ?: @"";
     if (action.shouldPerformDownload) {
         if (ss_rust_navigation_action_policy(url.UTF8String, true, true, true) != 2) return nil;
     } else if (!ss_rust_navigation_allowed(url.UTF8String, true, true)) {
         return nil;
     }
-    NSString *opener = ((SSWebView *)source).ssEntry.tabId;
+    NSString *opener = ssSource.ssEntry.tabId;
     if ([source.UIDelegate isKindOfClass:SSPopupWindowController.class]) {
         opener = ((SSPopupWindowController *)source.UIDelegate).openerTabId;
+    }
+    // A URL-only stack tab cannot preserve a form submission or request body.
+    NSString *method = action.request.HTTPMethod;
+    if (!action.shouldPerformDownload && !features.width && !features.height &&
+        action.navigationType != WKNavigationTypeFormSubmitted &&
+        action.navigationType != WKNavigationTypeFormResubmitted &&
+        (!method.length || [method caseInsensitiveCompare:@"GET"] == NSOrderedSame)) {
+        uint8_t act = ss_rust_link_click_action(modBits);
+        if (act == 2 && ssIsHttpOrHttpsUrlString(url) && ss_rust_is_navigable_url_allowed(url.UTF8String)) {
+            NSString *sourceTabId = ssLiveOpenerOrActiveTab(self, opener);
+            if (sourceTabId.length) {
+                ss_rust_on_open_link_in_tab_stack(self.windowId, sourceTabId.UTF8String, url.UTF8String);
+                return nil;
+            }
+        }
     }
     // WebKit performs the original navigation after this delegate returns.
     configuration.upgradeKnownHostsToHTTPS = NO;
@@ -4123,6 +4203,9 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     [cfg.userContentController addScriptMessageHandler:proxy
                                           contentWorld:WKContentWorld.defaultClientWorld
                                                   name:@"ssContextMenu"];
+    [cfg.userContentController addScriptMessageHandler:proxy
+                                          contentWorld:WKContentWorld.defaultClientWorld
+                                                  name:@"ssLinkClick"];
 
     NSString *contextMenuHookJS =
         @"(function(){"
@@ -4154,6 +4237,10 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
          "    }"
          "    return '';"
          "  }"
+         "  function isShiftLinkClick(ev){"
+         "    return ev.isTrusted === true && ev.button === 0 && ev.shiftKey"
+         "      && !ev.metaKey && !ev.ctrlKey && !ev.altKey;"
+         "  }"
          "  function reportContextTarget(ev){"
          "    const url = resolveHttpLink(ev);"
          "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
@@ -4161,9 +4248,18 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
          "    }"
          "  }"
          "  window.addEventListener('mousedown', function(ev){"
+         "    if (isShiftLinkClick(ev) && resolveHttpLink(ev)) ev.preventDefault();"
          "    if (ev.button === 2 || (ev.button === 0 && ev.ctrlKey)) {"
          "      reportContextTarget(ev);"
          "    }"
+         "  }, true);"
+         "  window.addEventListener('click', function(ev){"
+         "    if (!isShiftLinkClick(ev)) return;"
+         "    const url = resolveHttpLink(ev);"
+         "    if (!url) return;"
+         "    ev.preventDefault();"
+         "    ev.stopImmediatePropagation();"
+         "    window.webkit.messageHandlers.ssLinkClick.postMessage({url: url, action: 'stack'});"
          "  }, true);"
          "  window.addEventListener('contextmenu', function(ev){"
          "    reportContextTarget(ev);"
@@ -7317,7 +7413,7 @@ bool ss_macos_background_link_ready(uint64_t win_id, const char *parent_id, cons
     }
 }
 
-bool ss_macos_webview_modifier_click(uint64_t win_id, double x, double y, bool shift) {
+bool ss_macos_webview_modifier_click(uint64_t win_id, double x, double y, bool shift, bool command) {
     @autoreleasepool {
         SSBrowserWindowController *owner = gWindows[@(win_id)];
         if (!owner.activeTabId) return false;
@@ -7326,7 +7422,8 @@ bool ss_macos_webview_modifier_click(uint64_t win_id, double x, double y, bool s
         NSPoint point = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
         if (!NSPointInRect(point, view.visibleRect)) return false;
         NSPoint location = [view convertPoint:point toView:nil];
-        NSEventModifierFlags flags = shift ? NSEventModifierFlagShift : NSEventModifierFlagCommand;
+        NSEventModifierFlags flags = (shift ? NSEventModifierFlagShift : 0) |
+                                     (command ? NSEventModifierFlagCommand : 0);
         for (NSInteger i = 0; i < 2; i++) {
             NSEvent *event = [NSEvent mouseEventWithType:i == 0 ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp
                                                 location:location
