@@ -613,6 +613,133 @@ pub struct AppController {
     sessions: BTreeMap<WindowId, WindowSession>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SidebarDropPreview {
+    pub target_index: usize,
+    pub target_stack_id: Option<TabStackId>,
+    pub indicator_rect: SerializedRect,
+}
+
+#[derive(Clone, Copy)]
+enum SidebarDrag {
+    Tab(TabId),
+    Stack(TabStackId),
+}
+
+enum RowProto<'a> {
+    Tab(usize, &'a crate::tabs::VirtualTab),
+    StackHeader(TabStackId, usize, usize),
+}
+
+fn sidebar_layout(mgr: &TabManager, w: f64, h: f64) -> (ChromeLayout, Vec<RowProto<'_>>) {
+    let mut entries = Vec::new();
+    let mut rows = Vec::new();
+    let mut i = 0;
+    for group in mgr
+        .tabs()
+        .chunk_by(|a, b| a.stack_id.is_some() && a.stack_id == b.stack_id)
+    {
+        let tab = &group[0];
+        if let Some(id) = tab.stack_id {
+            let collapsed = mgr.stack(id).is_some_and(|s| s.collapsed);
+            entries.push(SidebarEntrySpec::StackHeader { collapsed });
+            rows.push(RowProto::StackHeader(id, i, i + group.len()));
+            if !collapsed {
+                for (offset, child) in group.iter().enumerate() {
+                    entries.push(SidebarEntrySpec::StackedTab);
+                    rows.push(RowProto::Tab(i + offset, child));
+                }
+            }
+        } else {
+            entries.push(if tab.pinned {
+                SidebarEntrySpec::PinnedTab
+            } else {
+                SidebarEntrySpec::UnpinnedTab
+            });
+            rows.push(RowProto::Tab(i, tab));
+        }
+        i += group.len();
+    }
+    (ChromeLayout::compute_with_sidebar(w, h, &entries), rows)
+}
+
+fn resolve_sidebar_drop(
+    mgr: &TabManager,
+    item: SidebarDrag,
+    w: f64,
+    h: f64,
+    y: f64,
+) -> Option<SidebarDropPreview> {
+    let pinned = match item {
+        SidebarDrag::Tab(id) => mgr.tab(id)?.pinned,
+        SidebarDrag::Stack(id) => {
+            mgr.stack(id)?;
+            false
+        }
+    };
+    let (layout, rows) = sidebar_layout(mgr, w, h);
+    let rects = &layout.entry_rects;
+    let full = *rects.first()?;
+    let slot = |target_index, target_stack_id: Option<TabStackId>, rect: RectF, line| {
+        let width_source = if target_stack_id.is_some() {
+            rect
+        } else {
+            full
+        };
+        SidebarDropPreview {
+            target_index,
+            target_stack_id,
+            indicator_rect: SerializedRect {
+                x: width_source.x,
+                width: width_source.width,
+                y: line,
+                height: 2.,
+            },
+        }
+    };
+    let mut after = None;
+    for (r, row) in rows.iter().enumerate() {
+        let rect = rects[r];
+        let mid = rect.y + rect.height * 0.5;
+        match *row {
+            RowProto::Tab(i, tab) => {
+                if tab.pinned != pinned
+                    || (tab.stack_id.is_some() && matches!(item, SidebarDrag::Stack(_)))
+                {
+                    continue;
+                }
+                if y < mid {
+                    return Some(slot(i, tab.stack_id, rect, rect.y - 3.));
+                }
+                let margin = if r + 1 == rows.len() { 12. } else { 2. };
+                if tab.stack_id.is_some() && y < rect.bottom() + margin {
+                    return Some(slot(i + 1, tab.stack_id, rect, rect.bottom() + 1.));
+                }
+                after = Some(slot(i + 1, None, rect, rect.bottom() + 1.));
+            }
+            RowProto::StackHeader(_, start, end) if !pinned => {
+                let expanded = matches!(rows.get(r + 1), Some(RowProto::Tab(_, tab)) if tab.stack_id.is_some());
+                let last = if expanded {
+                    rects[r + end - start]
+                } else {
+                    rect
+                };
+                let threshold = if matches!(item, SidebarDrag::Stack(_)) {
+                    f64::midpoint(rect.y, last.bottom())
+                } else {
+                    mid
+                };
+                if y < threshold {
+                    return Some(slot(start, None, rect, rect.y - 3.));
+                }
+                after = Some(slot(end, None, rect, last.bottom() + 1.));
+            }
+            RowProto::StackHeader(..) => {}
+        }
+    }
+    after
+}
+
 impl AppController {
     pub fn load_from_disk(state_path: PathBuf, system_appearance: SystemAppearance) -> Self {
         let state_path = std::path::absolute(&state_path).unwrap_or(state_path);
@@ -1653,6 +1780,96 @@ impl AppController {
         let mut effects = self.evict_excess_in_workspace(ws_id);
         effects.extend(self.sync_workspace(ws_id));
         effects
+    }
+
+    fn preview_drop(
+        &self,
+        window_id: WindowId,
+        item: SidebarDrag,
+        w: f64,
+        h: f64,
+        y: f64,
+    ) -> Option<SidebarDropPreview> {
+        let id = self.persisted.registry.workspace_for_window(window_id)?;
+        resolve_sidebar_drop(self.persisted.registry.workspace(id)?.tabs(), item, w, h, y)
+    }
+
+    pub fn preview_tab_drop(
+        &self,
+        window_id: WindowId,
+        id: TabId,
+        w: f64,
+        h: f64,
+        y: f64,
+    ) -> Option<SidebarDropPreview> {
+        self.preview_drop(window_id, SidebarDrag::Tab(id), w, h, y)
+    }
+
+    pub fn preview_stack_drop(
+        &self,
+        window_id: WindowId,
+        id: TabStackId,
+        w: f64,
+        h: f64,
+        y: f64,
+    ) -> Option<SidebarDropPreview> {
+        self.preview_drop(window_id, SidebarDrag::Stack(id), w, h, y)
+    }
+
+    fn reorder(
+        &mut self,
+        window_id: WindowId,
+        action: impl FnOnce(&mut TabManager) -> Result<bool, TabError>,
+    ) -> Vec<PlatformEffect> {
+        let Some(id) = self.persisted.registry.workspace_for_window(window_id) else {
+            return vec![];
+        };
+        if self
+            .persisted
+            .registry
+            .workspace_mut(id)
+            .is_some_and(|ws| action(ws.tabs_mut()) == Ok(true))
+        {
+            return self.finish_tab_topology_change(id);
+        }
+        vec![]
+    }
+
+    pub fn reorder_tab(
+        &mut self,
+        window_id: WindowId,
+        id: TabId,
+        index: usize,
+        stack: Option<TabStackId>,
+    ) -> Vec<PlatformEffect> {
+        self.reorder(window_id, |m| m.reorder_tab(id, index, stack))
+    }
+
+    pub fn reorder_stack(
+        &mut self,
+        window_id: WindowId,
+        id: TabStackId,
+        index: usize,
+    ) -> Vec<PlatformEffect> {
+        self.reorder(window_id, |m| m.reorder_stack(id, index))
+    }
+
+    pub fn move_tab_by_step(
+        &mut self,
+        window_id: WindowId,
+        id: TabId,
+        delta: isize,
+    ) -> Vec<PlatformEffect> {
+        self.reorder(window_id, |m| m.move_tab_by_step(id, delta))
+    }
+
+    pub fn move_stack_by_step(
+        &mut self,
+        window_id: WindowId,
+        id: TabStackId,
+        delta: isize,
+    ) -> Vec<PlatformEffect> {
+        self.reorder(window_id, |m| m.move_stack_by_step(id, delta))
     }
 
     pub fn pin_tab(&mut self, window_id: WindowId, tab_id: TabId) -> Vec<PlatformEffect> {
@@ -3345,49 +3562,18 @@ impl AppController {
         Vec<SidebarRowViewModel>,
         Vec<TabViewModel>,
     ) {
-        enum RowProto<'a> {
-            Tab(&'a crate::tabs::VirtualTab),
-            StackHeader(TabStackId),
-        }
-
         let mgr = ws.tabs();
         let active_id = live.active;
         let active_stack = mgr.tab(active_id).and_then(|t| t.stack_id);
         let stacks = Self::build_stack_view_models(live, mgr, active_stack);
 
-        let mut entry_specs = Vec::new();
-        let mut protos = Vec::new();
-        let mut emitted_stacks = std::collections::BTreeSet::new();
-
-        for tab in mgr.tabs() {
-            if tab.pinned {
-                entry_specs.push(SidebarEntrySpec::PinnedTab);
-                protos.push(RowProto::Tab(tab));
-            } else if let Some(sid) = tab.stack_id {
-                let collapsed = mgr.stack(sid).is_some_and(|s| s.collapsed);
-                if emitted_stacks.insert(sid) {
-                    entry_specs.push(SidebarEntrySpec::StackHeader { collapsed });
-                    protos.push(RowProto::StackHeader(sid));
-                }
-                if !collapsed {
-                    entry_specs.push(SidebarEntrySpec::StackedTab);
-                    protos.push(RowProto::Tab(tab));
-                }
-            } else {
-                entry_specs.push(SidebarEntrySpec::UnpinnedTab);
-                protos.push(RowProto::Tab(tab));
-            }
-        }
-
-        let layout =
-            ChromeLayout::compute_with_sidebar(content_width, content_height, &entry_specs);
-
+        let (layout, protos) = sidebar_layout(mgr, content_width, content_height);
         let mut visible_tab_rects = BTreeMap::new();
         let mut sidebar_rows = Vec::with_capacity(protos.len());
         for (proto, rect) in protos.iter().zip(layout.entry_rects.iter().copied()) {
             let srect = SerializedRect::from(rect);
             match *proto {
-                RowProto::Tab(tab) => {
+                RowProto::Tab(_, tab) => {
                     visible_tab_rects.insert(tab.id, srect);
                     sidebar_rows.push(SidebarRowViewModel::Tab {
                         favicon_path: self.favicon_path(live, tab),
@@ -3400,7 +3586,7 @@ impl AppController {
                         rect: srect,
                     });
                 }
-                RowProto::StackHeader(sid) => {
+                RowProto::StackHeader(sid, ..) => {
                     sidebar_rows.push(SidebarRowViewModel::StackHeader {
                         stack_id: sid.to_string(),
                         title: mgr
@@ -3422,7 +3608,7 @@ impl AppController {
                 rect: rail_rect.into(),
                 contains_active_tab: matches!(
                     protos.get(header_idx),
-                    Some(RowProto::StackHeader(sid)) if active_stack==Some(*sid)
+                    Some(RowProto::StackHeader(sid,..)) if active_stack==Some(*sid)
                 ),
             })
             .collect();
@@ -6328,8 +6514,94 @@ mod tests {
     }
 
     #[test]
+    fn reorder_drop_slots_follow_visible_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let window = WindowId(1);
+        let id = ctrl
+            .persisted
+            .registry
+            .workspace_for_window(window)
+            .unwrap();
+        let manager = ctrl
+            .persisted
+            .registry
+            .workspace_mut(id)
+            .unwrap()
+            .tabs_mut();
+        let pin1 = manager.active_tab_id();
+        manager.pin_tab(pin1).unwrap();
+        let [tab_a, tab_b, tab_d] = std::array::from_fn(|_| manager.open_blank_tab().active_tab_id);
+        let stack = manager.create_stack_from_tab(tab_b, None).unwrap();
+        manager.move_tab_to_stack(tab_d, stack).unwrap();
+        let check = |ctrl: &AppController, tab, y, index, stack, x, line| {
+            let drop = ctrl.preview_tab_drop(window, tab, 1100., 700., y).unwrap();
+            assert_eq!(
+                (drop.target_index, drop.target_stack_id, drop.indicator_rect),
+                (
+                    index,
+                    stack,
+                    SerializedRect {
+                        x,
+                        y: line,
+                        width: 217. - x,
+                        height: 2.
+                    }
+                ),
+                "cursor {y}"
+            );
+        };
+        check(&ctrl, pin1, -1., 0, None, 6., 5.);
+        check(&ctrl, pin1, 200., 1, None, 6., 41.);
+        check(&ctrl, tab_a, 20., 1, None, 6., 50.);
+        check(&ctrl, tab_a, 103., 2, None, 6., 86.);
+        check(&ctrl, tab_a, 104., 2, Some(stack), 18., 120.);
+        check(&ctrl, tab_a, 139., 3, Some(stack), 18., 156.);
+        check(&ctrl, tab_a, 190., 4, Some(stack), 18., 192.);
+        check(&ctrl, tab_b, 204., 4, None, 6., 192.);
+        let drop = ctrl
+            .preview_stack_drop(window, stack, 1100., 700., 10.)
+            .unwrap();
+        assert_eq!(
+            (drop.target_index, drop.indicator_rect),
+            (
+                1,
+                SerializedRect {
+                    x: 6.,
+                    y: 50.,
+                    width: 211.,
+                    height: 2.
+                }
+            )
+        );
+        assert_eq!(ctrl.reorder_tab(window, tab_b, 3, Some(stack)), vec![]);
+        ctrl.toggle_stack_collapsed(window, stack);
+        check(&ctrl, tab_a, 103., 2, None, 6., 86.);
+        check(&ctrl, tab_a, 104., 4, None, 6., 120.);
+        ctrl.toggle_stack_collapsed(window, stack);
+        ctrl.move_stack_by_step(window, stack, -1);
+        check(&ctrl, tab_a, 156., 3, Some(stack), 18., 156.);
+        check(&ctrl, tab_a, 158., 3, None, 6., 156.);
+        ctrl.reorder_stack(window, stack, 4);
+        ctrl.move_tab_by_step(window, tab_a, 1);
+        assert_eq!(
+            ctrl.persisted
+                .registry
+                .workspace(id)
+                .unwrap()
+                .tabs()
+                .tab(tab_a)
+                .unwrap()
+                .stack_id,
+            Some(stack)
+        );
+    }
+
+    #[test]
     fn stack_cleanup_is_window_local_even_when_triggered_by_a_peer() {
-        for action in 0..5 {
+        for action in 0..6 {
             let dir = tempfile::tempdir().unwrap();
             let mut c =
                 AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
@@ -6356,8 +6628,15 @@ mod tests {
                 1 => c.ungroup_stack(first, stack),
                 2 => c.remove_tab_from_stack(peer, child),
                 3 => c.pin_tab(peer, child),
-                _ => c.close_tab(peer, child),
+                4 => c.close_tab(peer, child),
+                _ => c.reorder_tab(peer, child, 4, None),
             };
+            for window_id in [first, peer] {
+                assert!(
+                    effects.contains(&PlatformEffect::SyncWindowUi { window_id }),
+                    "sync both windows"
+                );
+            }
             assert_eq!(c.live_webview_count(first), Some(2));
             assert_eq!(c.live_webview_count(peer), Some(before));
             assert_eq!(c.active_tab_id(peer), Some(outside));

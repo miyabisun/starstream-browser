@@ -376,6 +376,41 @@ mod tests {
     use crate::{tabs::ScrollPosition, workspace::WindowRect};
 
     #[test]
+    fn reordered_tabs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("order.json");
+        let mut state = PersistedBrowserState::default();
+        let id = state.registry.workspaces()[0].id();
+        let manager = state.registry.workspace_mut(id).unwrap().tabs_mut();
+        let tab_a = manager.active_tab_id();
+        let [tab_b, tab_c, tab_d, tab_e, tab_f] =
+            std::array::from_fn(|_| manager.open_blank_tab().active_tab_id);
+        manager.pin_tab(tab_a).unwrap();
+        manager.pin_tab(tab_b).unwrap();
+        let stack = manager.create_stack_from_tab(tab_c, None).unwrap();
+        manager.reorder_tab(tab_d, 2, Some(stack)).unwrap();
+        manager.reorder_tab(tab_b, 0, None).unwrap();
+        manager.reorder_stack(stack, 6).unwrap();
+        manager.reorder_tab(tab_f, 2, None).unwrap();
+        save_state_atomic(&path, &state).unwrap();
+        let state = load_state(&path).unwrap();
+        let tabs = state.registry.workspace(id).unwrap().tabs().tabs();
+        assert_eq!(
+            tabs.iter()
+                .map(|other| (other.id, other.pinned, other.stack_id))
+                .collect::<Vec<_>>(),
+            [
+                (tab_b, true, None),
+                (tab_a, true, None),
+                (tab_f, false, None),
+                (tab_e, false, None),
+                (tab_d, false, Some(stack)),
+                (tab_c, false, Some(stack))
+            ]
+        );
+    }
+
+    #[test]
     fn layout_restart_repairs_individual_windows_without_losing_tabs() {
         use serde_json::json;
 

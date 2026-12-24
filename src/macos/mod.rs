@@ -37,6 +37,24 @@ const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
 // `ss_macos_dispatch_vault_unlock_ready` is thread-safe (`dispatch_async(dispatch_get_main_queue(), ...)`).
 unsafe extern "C" {
+    pub(crate) fn ss_macos_sidebar_drag_row(
+        win_id: u64,
+        id: *const c_char,
+        header: bool,
+        doc_y: f64,
+        cancel: bool,
+        close: bool,
+        scroll: bool,
+        close_previous: Option<extern "C" fn(u64, usize)>,
+        sync: extern "C" fn(u64),
+        png: *const c_char,
+    ) -> bool;
+    pub(crate) fn ss_macos_sidebar_step_row(
+        win_id: u64,
+        id: *const c_char,
+        header: bool,
+        down: bool,
+    ) -> bool;
     fn ss_macos_query_default_browser() -> u32;
     fn ss_macos_request_set_default_browser();
     fn ss_macos_activate_window(id: u64);
@@ -1483,6 +1501,118 @@ pub extern "C" fn ss_rust_on_tab_reload(win_id: u64, tab_uuid: *const c_char) {
     let effects = with_controller_mut(|ctrl| ctrl.reload_tab(WindowId(win_id), TabId(tid)))
         .unwrap_or_default();
     execute_effects(effects);
+}
+
+fn preview_json(preview: Option<crate::controller::SidebarDropPreview>) -> *mut c_char {
+    preview
+        .and_then(|p| serde_json::to_string(&p).ok())
+        .and_then(|s| CString::new(s).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// Pass only a null pointer or an outstanding preview returned by this bridge.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_free_drop_preview(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: AppKit returns each allocation from preview_json exactly once.
+        unsafe { drop(CString::from_raw(ptr)) }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_preview_tab_drop_json(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    w: f64,
+    h: f64,
+    y: f64,
+) -> *mut c_char {
+    preview_json(
+        with_controller(|c| {
+            c.preview_tab_drop(WindowId(win_id), TabId(parse_uuid_cstr(tab_uuid)?), w, h, y)
+        })
+        .flatten(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_preview_stack_drop_json(
+    win_id: u64,
+    stack_uuid: *const c_char,
+    w: f64,
+    h: f64,
+    y: f64,
+) -> *mut c_char {
+    preview_json(
+        with_controller(|c| {
+            c.preview_stack_drop(
+                WindowId(win_id),
+                TabStackId(parse_uuid_cstr(stack_uuid)?),
+                w,
+                h,
+                y,
+            )
+        })
+        .flatten(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_reorder_tab(
+    win_id: u64,
+    tab_uuid: *const c_char,
+    index: usize,
+    stack_uuid: *const c_char,
+) {
+    let Some(id) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    let stack = parse_uuid_cstr(stack_uuid).map(TabStackId);
+    if !stack_uuid.is_null() && stack.is_none() {
+        return;
+    }
+    execute_effects(
+        with_controller_mut(|c| c.reorder_tab(WindowId(win_id), TabId(id), index, stack))
+            .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_reorder_stack(win_id: u64, stack_uuid: *const c_char, index: usize) {
+    let Some(id) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    execute_effects(
+        with_controller_mut(|c| c.reorder_stack(WindowId(win_id), TabStackId(id), index))
+            .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_move_tab_by_step(win_id: u64, tab_uuid: *const c_char, delta: isize) {
+    let Some(id) = parse_uuid_cstr(tab_uuid) else {
+        return;
+    };
+    execute_effects(
+        with_controller_mut(|c| c.move_tab_by_step(WindowId(win_id), TabId(id), delta))
+            .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_move_stack_by_step(
+    win_id: u64,
+    stack_uuid: *const c_char,
+    delta: isize,
+) {
+    let Some(id) = parse_uuid_cstr(stack_uuid) else {
+        return;
+    };
+    execute_effects(
+        with_controller_mut(|c| c.move_stack_by_step(WindowId(win_id), TabStackId(id), delta))
+            .unwrap_or_default(),
+    );
 }
 
 #[unsafe(no_mangle)]

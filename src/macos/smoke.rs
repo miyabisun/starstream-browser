@@ -3625,6 +3625,7 @@ fn phase_verify_tab_lru_and_scroll(
     if max_live != 2 {
         return Err(format!("unexpected unstacked WebView peak: {max_live}"));
     }
+    verify_drag_during_scroll_and_close(win_work, env, &mut extra_tabs)?;
     for extra_id in extra_tabs {
         execute_effects(
             with_controller_mut(|c| c.close_tab(win_work, extra_id)).unwrap_or_default(),
@@ -4440,6 +4441,228 @@ fn capture_expanded_and_collapsed_matrix(
     Ok(())
 }
 
+fn check_sidebar_order(
+    win: WindowId,
+    env: &SmokeEnv,
+    expected: &[TabId],
+) -> Result<WindowViewModel, String> {
+    let vm = update_view(win)?;
+    let state = load_state(&env.state_path).map_err(|e| e.to_string())?;
+    let saved = state
+        .registry
+        .workspace(workspace_of(win)?)
+        .ok_or("missing saved workspace")?;
+    if vm
+        .tabs
+        .iter()
+        .map(|tab| tab.id.as_str())
+        .ne(expected.iter().map(ToString::to_string))
+        || saved
+            .virtual_tabs()
+            .iter()
+            .map(|t| t.id)
+            .ne(expected.iter().copied())
+    {
+        return Err(format!(
+            "unexpected sidebar or saved order, expected {expected:?}"
+        ));
+    }
+    Ok(vm)
+}
+
+#[derive(Clone, Copy)]
+enum SidebarGesture<'a> {
+    Drop,
+    Escape,
+    ClickClose,
+    Scroll,
+    ClosePrevious,
+    Capture(&'a Path),
+    Step(bool),
+}
+
+fn sidebar_gesture(
+    win: WindowId,
+    id: &str,
+    header: bool,
+    y: f64,
+    gesture: SidebarGesture<'_>,
+) -> Result<(), String> {
+    extern "C" fn close_previous(window: u64, index: usize) {
+        let win = WindowId(window);
+        let effects = with_controller_mut(|c| {
+            let registry = &c.persisted().registry;
+            let ws = registry.workspace(registry.workspace_for_window(win)?)?;
+            let tab = ws.virtual_tabs().get(index)?.id;
+            Some(c.close_tab(win, tab))
+        });
+        execute_effects(effects.flatten().unwrap_or_default());
+    }
+    extern "C" fn refresh_while_dragging(window: u64) {
+        sync_window_ui_now(WindowId(window));
+    }
+    let uuid = CString::new(id).map_err(|e| e.to_string())?;
+    let path = if let SidebarGesture::Capture(path) = gesture {
+        Some(CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    // SAFETY: The synchronous main-thread gesture keeps both C strings alive.
+    let ok = unsafe {
+        if let SidebarGesture::Step(down) = gesture {
+            super::ss_macos_sidebar_step_row(win.0, uuid.as_ptr(), header, down)
+        } else {
+            super::ss_macos_sidebar_drag_row(
+                win.0,
+                uuid.as_ptr(),
+                header,
+                y,
+                matches!(gesture, SidebarGesture::Escape),
+                matches!(gesture, SidebarGesture::ClickClose),
+                matches!(gesture, SidebarGesture::Scroll),
+                if matches!(gesture, SidebarGesture::ClosePrevious) {
+                    Some(close_previous)
+                } else {
+                    None
+                },
+                refresh_while_dragging,
+                path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            )
+        }
+    };
+    if !ok {
+        return Err(format!("sidebar gesture failed for {id} at {y}"));
+    }
+    Ok(())
+}
+
+fn verify_drag_during_scroll_and_close(
+    win: WindowId,
+    env: &SmokeEnv,
+    extra_tabs: &mut Vec<TabId>,
+) -> Result<(), String> {
+    let mut order: Vec<_> = with_controller(|c| {
+        let registry = &c.persisted().registry;
+        let ws = registry.workspace(registry.workspace_for_window(win)?)?;
+        Some(ws.virtual_tabs().iter().map(|tab| tab.id).collect())
+    })
+    .flatten()
+    .ok_or("missing scroll workspace")?;
+    if order.get(5..) != Some(extra_tabs.as_slice()) || order.len() != 22 {
+        return Err("unexpected scroll fixture order".into());
+    }
+    // With the clip at the top, y=180 targets slot 5. One row of scroll targets slot 6.
+    let source = order[8].to_string();
+    sidebar_gesture(win, &source, false, 180., SidebarGesture::Scroll)?;
+    order[6..=8].rotate_right(1);
+    check_sidebar_order(win, env, &order)?;
+
+    sidebar_gesture(win, &source, false, 110., SidebarGesture::ClosePrevious)?;
+    order.remove(5);
+    extra_tabs.remove(0);
+    check_sidebar_order(win, env, &order)?;
+    Ok(())
+}
+
+fn verify_sidebar_reorder(
+    win: WindowId,
+    env: &mut SmokeEnv,
+    first: TabId,
+    second: TabId,
+) -> Result<(), String> {
+    use SidebarGesture::{Capture, ClickClose, Drop, Escape, Step};
+    let drag = |tab: TabId, y, action| sidebar_gesture(win, &tab.to_string(), false, y, action);
+    let url = format!("{}/article/4", env.origin_a);
+    execute_effects(with_controller_mut(|c| c.open_new_tab(win, Some(&url))).unwrap_or_default());
+    let extra = active_tab_of(win)?;
+    wait_until_loaded(win, 4000);
+    check_sidebar_order(win, env, &[first, second, extra])?;
+    drag(second, 10., Escape)?;
+    check_sidebar_order(win, env, &[first, second, extra])?;
+    drag(second, 10., Drop)?;
+    check_sidebar_order(win, env, &[second, first, extra])?;
+    drag(second, 70., Drop)?;
+    check_sidebar_order(win, env, &[first, second, extra])?;
+    drag(first, 0., Step(true))?;
+    check_sidebar_order(win, env, &[second, first, extra])?;
+    drag(first, 0., Step(false))?;
+    for tab in [first, second] {
+        invoke_tab_menu_item(win, tab, "タブを固定")?;
+    }
+    drag(second, 10., Drop)?;
+    check_sidebar_order(win, env, &[second, first, extra])?;
+    drag(second, 115., Drop)?;
+    let vm = check_sidebar_order(win, env, &[first, second, extra])?;
+    if !vm.tabs[0].is_pinned || !vm.tabs[1].is_pinned || vm.tabs[2].is_pinned {
+        return Err("drag crossed pinned divider".into());
+    }
+    for tab in [second, first] {
+        invoke_tab_menu_item(win, tab, "タブの固定を解除")?;
+    }
+    check_sidebar_order(win, env, &[first, second, extra])?;
+    drag(second, 62., Drop)?;
+    if active_tab_of(win)? != second {
+        return Err("short drag failed to select".into());
+    }
+    let child_url = format!("{}/article/3", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_link_in_tab_stack(win, second, &child_url))
+            .unwrap_or_default(),
+    );
+    let vm = update_view(win)?;
+    let stack = vm.tabs[1].stack_id.as_deref().ok_or("missing drag stack")?;
+    let child = TabId(Uuid::parse_str(&vm.tabs[2].id).map_err(|e| e.to_string())?);
+    let header = |y, action| sidebar_gesture(win, stack, true, y, action);
+    header(61., Drop)?;
+    if update_view(win)?.tabs[1].rect.is_some() {
+        return Err("short header drag failed to collapse".into());
+    }
+    header(61., Drop)?;
+    header(10., Drop)?;
+    check_sidebar_order(win, env, &[second, child, first, extra])?;
+    header(144., Drop)?;
+    check_sidebar_order(win, env, &[first, second, child, extra])?;
+    header(0., Step(false))?;
+    check_sidebar_order(win, env, &[second, child, first, extra])?;
+    header(0., Step(true))?;
+    drag(child, 80., Drop)?;
+    check_sidebar_order(win, env, &[first, child, second, extra])?;
+    for (theme, name) in [
+        (ThemeMode::Sumi, "sumi-tab-drag-reorder.png"),
+        (ThemeMode::Yuki, "yuki-tab-drag-reorder.png"),
+    ] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(theme)).unwrap_or_default());
+        pump_ms(80);
+        let path = env.out_dir.join(name);
+        sidebar_gesture(win, &extra.to_string(), false, 94., Capture(&path))?;
+        if read_validated_window_png(&path).is_none() {
+            return Err(format!("invalid drag capture {name}"));
+        }
+        env.screenshots.push(name.into());
+        let vm = check_sidebar_order(win, env, &[first, child, extra, second])?;
+        if vm.tabs[2].stack_id.as_deref() != Some(stack) {
+            return Err("drag failed to join stack".into());
+        }
+        for tab in [child, extra, second] {
+            execute_effects(with_controller_mut(|c| c.select_tab(win, tab)).unwrap_or_default());
+        }
+        if checked_tab_counts(win, "drag into stack")?.1 < 3 {
+            return Err("stack protection missing".into());
+        }
+        drag(extra, 210., Drop)?;
+        let vm = check_sidebar_order(win, env, &[first, child, second, extra])?;
+        if vm.tabs[3].stack_id.is_some() || checked_tab_counts(win, "drag out")?.1 != 2 {
+            return Err("drag out failed to evict".into());
+        }
+    }
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    invoke_stack_menu_item(win, stack, "タブスタックを解除")?;
+    drag(extra, 134., ClickClose)?;
+    drag(child, 62., ClickClose)?;
+    check_sidebar_order(win, env, &[first, second])?;
+    Ok(())
+}
+
 fn phase_verify_pin_stacks_and_capture_matrix(
     win_work: WindowId,
     ws_outcome: &WorkspaceIsolationPhaseOutcome,
@@ -4466,6 +4689,7 @@ fn phase_verify_pin_stacks_and_capture_matrix(
         execute_effects(with_controller_mut(|c| c.close_tab(win_work, id)).unwrap_or_default());
     }
 
+    verify_sidebar_reorder(win_work, env, tab1_id, tab5_id)?;
     let (pinned_guard_ok, pinned_persisted_ok) =
         verify_pinned_tab_guard_and_persistence(win_work, tab1_id, env)?;
     let (hub_tab, stack_uuid, normal_link_ok, shadow_link_ok, non_link_ok) =

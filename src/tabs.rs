@@ -768,12 +768,149 @@ impl TabManager {
             .collect()
     }
 
-    pub fn pin_tab(&mut self, id: TabId) -> Result<(), TabError> {
-        let idx = self
-            .tabs
+    fn tab_index(&self, id: TabId) -> Result<usize, TabError> {
+        self.tabs
             .iter()
             .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+            .ok_or(TabError::NotFound(id))
+    }
+
+    fn stack_range(&self, id: TabStackId) -> Result<std::ops::Range<usize>, TabError> {
+        self.stack(id).ok_or(TabError::StackNotFound(id))?;
+        let start = self
+            .tabs
+            .iter()
+            .position(|t| t.stack_id == Some(id))
+            .ok_or(TabError::StackNotFound(id))?;
+        Ok(self.block_at(start))
+    }
+
+    fn block_at(&self, i: usize) -> std::ops::Range<usize> {
+        let Some(sid) = self.tabs[i].stack_id else {
+            return i..i + 1;
+        };
+        let member = |t: &&VirtualTab| t.stack_id == Some(sid);
+        let before = self.tabs[..i].iter().rev().take_while(member).count();
+        let after = self.tabs[i..].iter().take_while(member).count();
+        i - before..i + after
+    }
+
+    fn top_level_slot(&self, index: usize) -> usize {
+        let slot = index.clamp(self.tabs.partition_point(|t| t.pinned), self.tabs.len());
+        if slot == self.tabs.len() {
+            return slot;
+        }
+        let block = self.block_at(slot);
+        if slot - block.start <= block.end - slot {
+            block.start
+        } else {
+            block.end
+        }
+    }
+
+    /// Slots refer to the order before removal. Ties inside a block snap upward.
+    pub fn reorder_tab(
+        &mut self,
+        tab_id: TabId,
+        target_index: usize,
+        target_stack_id: Option<TabStackId>,
+    ) -> Result<bool, TabError> {
+        let from = self.tab_index(tab_id)?;
+        let tab = &self.tabs[from];
+        let slot = if tab.pinned {
+            if target_stack_id.is_some() {
+                return Err(TabError::CannotStackPinnedTab(tab_id));
+            }
+            target_index.min(self.tabs.partition_point(|t| t.pinned))
+        } else if let Some(id) = target_stack_id {
+            let block = self.stack_range(id)?;
+            target_index.clamp(block.start, block.end)
+        } else {
+            self.top_level_slot(target_index)
+        };
+        let to = slot - usize::from(slot > from);
+        if from == to && tab.stack_id == target_stack_id {
+            return Ok(false);
+        }
+        let mut tab = self.tabs.remove(from);
+        tab.stack_id = target_stack_id;
+        self.tabs.insert(to, tab);
+        self.prune_empty_stacks();
+        self.evict_excess_live_tabs();
+        Ok(true)
+    }
+
+    pub fn reorder_stack(
+        &mut self,
+        stack_id: TabStackId,
+        target_index: usize,
+    ) -> Result<bool, TabError> {
+        let block = self.stack_range(stack_id)?;
+        let slot = self.top_level_slot(target_index);
+        if slot < block.start {
+            self.tabs[slot..block.end].rotate_right(block.len());
+        } else if slot > block.end {
+            self.tabs[block.start..slot].rotate_left(block.len());
+        } else {
+            return Ok(false);
+        }
+        // A pinned opener follows its last stacked child in tab order.
+        self.evict_excess_live_tabs();
+        Ok(true)
+    }
+
+    /// At a stack edge, one step exits to the adjacent top-level slot.
+    /// The reverse step enters an expanded stack. Collapsed stacks are atomic.
+    pub fn move_tab_by_step(&mut self, tab_id: TabId, delta: isize) -> Result<bool, TabError> {
+        let i = self.tab_index(tab_id)?;
+        if delta == 0 {
+            return Ok(false);
+        }
+        let down = delta > 0;
+        let edge = i + usize::from(down);
+        let adjacent = i
+            .checked_add_signed(delta.signum())
+            .filter(|&j| j < self.tabs.len());
+        if let Some(id) = self.tabs[i].stack_id
+            && adjacent.is_none_or(|j| self.tabs[j].stack_id != Some(id))
+        {
+            return self.reorder_tab(tab_id, edge, None);
+        }
+        let Some(j) = adjacent else { return Ok(false) };
+        if self.tabs[i].pinned != self.tabs[j].pinned {
+            return Ok(false);
+        }
+        let stack = self.tabs[j].stack_id;
+        if let Some(id) = stack
+            && self.tabs[i].stack_id.is_none()
+        {
+            if self.stack(id).is_some_and(|s| s.collapsed) {
+                let block = self.block_at(j);
+                return self.reorder_tab(tab_id, if down { block.end } else { block.start }, None);
+            }
+            return self.reorder_tab(tab_id, edge, stack);
+        }
+        self.reorder_tab(tab_id, j + usize::from(down), stack)
+    }
+
+    pub fn move_stack_by_step(
+        &mut self,
+        stack_id: TabStackId,
+        delta: isize,
+    ) -> Result<bool, TabError> {
+        let block = self.stack_range(stack_id)?;
+        let slot = if delta < 0 && block.start > 0 {
+            self.block_at(block.start - 1).start
+        } else if delta > 0 && block.end < self.tabs.len() {
+            self.block_at(block.end).end
+        } else {
+            return Ok(false);
+        };
+        self.reorder_stack(stack_id, slot)
+    }
+
+    pub fn pin_tab(&mut self, id: TabId) -> Result<(), TabError> {
+        let idx = self.tab_index(id)?;
         if self.tabs[idx].pinned {
             self.tabs[idx].stack_id = None;
             return Ok(());
@@ -790,11 +927,7 @@ impl TabManager {
     }
 
     pub fn unpin_tab(&mut self, id: TabId) -> Result<(), TabError> {
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
         if !self.tabs[idx].pinned {
             return Ok(());
         }
@@ -824,11 +957,7 @@ impl TabManager {
         id: TabId,
         title: Option<String>,
     ) -> Result<TabStackId, TabError> {
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
         if self.tabs[idx].pinned {
             return Err(TabError::CannotStackPinnedTab(id));
         }
@@ -865,11 +994,7 @@ impl TabManager {
         if self.stack(target_stack_id).is_none() {
             return Err(TabError::StackNotFound(target_stack_id));
         }
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
         if self.tabs[idx].pinned {
             return Err(TabError::CannotStackPinnedTab(id));
         }
@@ -891,11 +1016,7 @@ impl TabManager {
     }
 
     pub fn remove_tab_from_stack(&mut self, id: TabId) -> Result<(), TabError> {
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
         let Some(old_sid) = self.tabs[idx].stack_id else {
             return Ok(());
         };
@@ -1194,11 +1315,7 @@ impl TabManager {
     }
 
     pub fn select_tab(&mut self, id: TabId) -> Result<TabTransition, TabError> {
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
 
         let seq = self.next_seq();
         let was_suspended = self.tabs[idx].residency == TabResidency::Suspended;
@@ -1235,11 +1352,7 @@ impl TabManager {
     }
 
     pub fn close_tab(&mut self, id: TabId) -> Result<TabTransition, TabError> {
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or(TabError::NotFound(id))?;
+        let idx = self.tab_index(id)?;
 
         let removed = self.tabs.remove(idx);
         self.prune_empty_stacks();
@@ -1422,6 +1535,185 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn order(m: &TabManager) -> Vec<TabId> {
+        m.tabs().iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn reorder_sections_membership_and_blocks() {
+        let mut manager = TabManager::new();
+        let [pin1, pin2, tab_a, tab_b, tab_c, tab_d, tab_e, tab_f] =
+            std::array::from_fn(|_| manager.open_blank_tab().active_tab_id);
+        let first = manager.tabs()[0].id;
+        manager.pin_tab(pin1).unwrap();
+        manager.pin_tab(pin2).unwrap();
+        let stack = manager.create_stack_from_tab(tab_a, None).unwrap();
+        manager.move_tab_to_stack(tab_b, stack).unwrap();
+        let other = manager.create_stack_from_tab(tab_d, None).unwrap();
+        manager.move_tab_to_stack(tab_e, other).unwrap();
+        assert_eq!(
+            manager.reorder_tab(pin1, 99, Some(stack)),
+            Err(TabError::CannotStackPinnedTab(pin1))
+        );
+        let missing = TabStackId::new();
+        let absent = TabId::new();
+        assert_eq!(
+            manager.reorder_tab(absent, 0, None),
+            Err(TabError::NotFound(absent))
+        );
+        assert_eq!(
+            manager.reorder_tab(tab_c, 0, Some(missing)),
+            Err(TabError::StackNotFound(missing))
+        );
+        assert_eq!(
+            manager.reorder_stack(missing, 0),
+            Err(TabError::StackNotFound(missing))
+        );
+        manager.reorder_tab(pin1, 99, None).unwrap();
+        manager.reorder_tab(tab_f, 0, None).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, first, tab_a, tab_b, tab_c, tab_d, tab_e]
+        );
+        assert_eq!(manager.reorder_tab(tab_f, 3, None), Ok(false));
+        manager.reorder_tab(tab_b, 0, Some(stack)).unwrap();
+        manager.reorder_tab(tab_c, 99, Some(stack)).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, first, tab_b, tab_a, tab_c, tab_d, tab_e]
+        );
+        assert_eq!(manager.tab(tab_c).unwrap().stack_id, Some(stack));
+        assert_eq!(manager.reorder_tab(tab_b, 4, None), Ok(true));
+        assert_eq!(manager.tab(tab_b).unwrap().stack_id, None);
+        manager.reorder_tab(tab_a, 8, None).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, first, tab_b, tab_c, tab_a, tab_d, tab_e]
+        );
+        manager.reorder_tab(tab_c, 9, Some(other)).unwrap();
+        assert_eq!(manager.stack(stack), None);
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, first, tab_b, tab_a, tab_d, tab_e, tab_c]
+        );
+        let third = manager.create_stack_from_tab(first, None).unwrap();
+        manager.move_tab_to_stack(tab_b, third).unwrap();
+        assert_eq!(manager.reorder_stack(other, 7), Ok(false));
+        manager.reorder_stack(other, 0).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_d, tab_e, tab_c, tab_f, first, tab_b, tab_a]
+        );
+        manager.reorder_stack(other, 99).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, first, tab_b, tab_a, tab_d, tab_e, tab_c]
+        );
+        manager.reorder_tab(tab_a, 4, None).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_f, tab_a, first, tab_b, tab_d, tab_e, tab_c]
+        );
+    }
+
+    #[test]
+    fn reorder_stack_rechecks_protection_for_a_pinned_opener() {
+        let mut manager = TabManager::new();
+        let pin = manager.active_tab_id();
+        manager.pin_tab(pin).unwrap();
+        for _ in 0..3 {
+            manager
+                .open_link_in_tab_stack(pin, "https://example.com/")
+                .unwrap();
+        }
+        let children: [TabId; 3] = std::array::from_fn(|i| manager.tabs()[i + 1].id);
+        let separate = manager.create_stack_from_tab(children[2], None).unwrap();
+        manager.reorder_stack(separate, 1).unwrap();
+        manager.set_stack_collapsed(separate, true).unwrap();
+        for tab in [children[0], children[1], pin] {
+            manager.select_tab(tab).unwrap();
+        }
+        assert_eq!(manager.live_webview_count(), 3);
+        manager.reorder_stack(separate, 4).unwrap();
+        assert_eq!(manager.effective_live_webview_limit(), 2);
+        assert_eq!(manager.live_webview_count(), 2);
+    }
+
+    #[test]
+    fn reorder_steps_cross_expanded_edges_and_skip_collapsed_blocks() {
+        let mut manager = TabManager::new();
+        let pin1 = manager.active_tab_id();
+        let [pin2, tab_a, tab_b, tab_c, tab_d, tab_e] =
+            std::array::from_fn(|_| manager.open_blank_tab().active_tab_id);
+        manager.pin_tab(pin1).unwrap();
+        manager.pin_tab(pin2).unwrap();
+        let stack = manager.create_stack_from_tab(tab_b, None).unwrap();
+        manager.move_tab_to_stack(tab_c, stack).unwrap();
+        let other = manager.create_stack_from_tab(tab_d, None).unwrap();
+        manager.move_tab_to_stack(tab_e, other).unwrap();
+        manager.set_stack_collapsed(other, true).unwrap();
+        assert_eq!(manager.move_tab_by_step(pin2, 1), Ok(false));
+        manager.move_tab_by_step(pin2, -1).unwrap();
+        assert_eq!(manager.move_tab_by_step(tab_a, -1), Ok(false));
+        manager.move_tab_by_step(tab_a, 1).unwrap();
+        assert_eq!(manager.tab(tab_a).unwrap().stack_id, Some(stack));
+        manager.move_tab_by_step(tab_a, 1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_a, tab_c, tab_d, tab_e]
+        );
+        manager.move_tab_by_step(tab_c, 1).unwrap();
+        assert_eq!(manager.tab(tab_c).unwrap().stack_id, None);
+        manager.move_tab_by_step(tab_c, 1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_a, tab_d, tab_e, tab_c]
+        );
+        assert_eq!(manager.move_tab_by_step(tab_c, 1), Ok(false));
+        manager.move_tab_by_step(tab_c, -1).unwrap();
+        manager.move_tab_by_step(tab_c, -1).unwrap();
+        assert_eq!(manager.tab(tab_c).unwrap().stack_id, Some(stack));
+        manager.move_tab_by_step(tab_b, -1).unwrap();
+        assert_eq!(manager.tab(tab_b).unwrap().stack_id, None);
+        manager.move_stack_by_step(other, -1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_d, tab_e, tab_a, tab_c]
+        );
+        manager.move_stack_by_step(other, -1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_d, tab_e, tab_b, tab_a, tab_c]
+        );
+        assert_eq!(manager.move_stack_by_step(other, -1), Ok(false));
+        manager.move_stack_by_step(other, 1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_d, tab_e, tab_a, tab_c]
+        );
+        assert_eq!(manager.move_stack_by_step(stack, 1), Ok(false));
+        manager.move_tab_by_step(tab_a, -1).unwrap();
+        assert_eq!(manager.tab(tab_a).unwrap().stack_id, None);
+        manager.move_tab_by_step(tab_a, -1).unwrap();
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_a, tab_d, tab_e, tab_c]
+        );
+        assert_eq!(manager.move_tab_by_step(tab_a, -1), Ok(true));
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_a, tab_b, tab_d, tab_e, tab_c]
+        );
+        assert_eq!(manager.move_tab_by_step(tab_a, 1), Ok(true));
+        assert_eq!(
+            order(&manager),
+            [pin2, pin1, tab_b, tab_a, tab_d, tab_e, tab_c]
+        );
+        let only = manager.create_stack_from_tab(tab_b, None).unwrap();
+        manager.move_tab_by_step(tab_b, 1).unwrap();
+        assert_eq!(manager.stack(only), None);
+    }
 
     #[test]
     fn workspace_copy_keeps_blob_urls_out_of_saved_tabs() {

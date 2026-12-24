@@ -209,6 +209,13 @@ extern void ss_rust_on_tab_move_to_stack(
     const char *stack_uuid
 );
 extern void ss_rust_on_tab_remove_from_stack(uint64_t win_id, const char *tab_uuid);
+extern char *ss_rust_preview_tab_drop_json(uint64_t, const char *, double, double, double);
+extern char *ss_rust_preview_stack_drop_json(uint64_t, const char *, double, double, double);
+extern void ss_rust_free_drop_preview(char *);
+extern void ss_rust_on_reorder_tab(uint64_t, const char *, size_t, const char *);
+extern void ss_rust_on_reorder_stack(uint64_t, const char *, size_t);
+extern void ss_rust_on_move_tab_by_step(uint64_t, const char *, intptr_t);
+extern void ss_rust_on_move_stack_by_step(uint64_t, const char *, intptr_t);
 extern void ss_rust_on_stack_toggle_collapsed(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_stack_open_new_tab(uint64_t win_id, const char *stack_uuid);
 extern void ss_rust_on_stack_ungroup(uint64_t win_id, const char *stack_uuid);
@@ -1226,35 +1233,36 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 @end
 
 @interface SSSidebarRowView : NSView
+@property (nonatomic, weak) SSBrowserWindowController *ownerController;
+@property (nonatomic, copy) NSString *titleText;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic) NSPoint pressPoint;
+@property (nonatomic) BOOL canDrag;
+- (void)handleClick:(NSEvent *)event;
 - (void)drawFocusRingWithPalette:(SSPalette *)p;
 @end
 
 // --- Single Vertical Tab Row in the Left Sidebar ---
 @interface SSTabRowView : SSSidebarRowView
-@property (nonatomic, weak) SSBrowserWindowController *ownerController;
 @property (nonatomic, copy) NSString *tabId;
 @property (nonatomic, copy) NSString *stackId;
-@property (nonatomic, copy) NSString *titleText;
 @property (nonatomic) BOOL isActiveTab;
 @property (nonatomic, strong) NSImage *favicon;
 @property (nonatomic) BOOL isPinnedTab;
-@property (nonatomic, strong) SSPalette *palette;
 @property (nonatomic, copy) void (^onSelect)(NSString *tabId);
 @property (nonatomic, copy) void (^onClose)(NSString *tabId);
 @property (nonatomic) BOOL hovered;
 @property (nonatomic) BOOL closeHovered;
+- (NSRect)closeHitRect;
 - (NSMenu *)buildContextMenu;
 @end
 
 // --- Collapsible Tab Stack Header Row (30px) in the Left Sidebar ---
 @interface SSStackHeaderView : SSSidebarRowView
-@property (nonatomic, weak) SSBrowserWindowController *ownerController;
 @property (nonatomic, copy) NSString *stackId;
-@property (nonatomic, copy) NSString *titleText;
 @property (nonatomic) NSInteger tabCount;
 @property (nonatomic) BOOL isCollapsed;
 @property (nonatomic) BOOL containsActiveTab;
-@property (nonatomic, strong) SSPalette *palette;
 @property (nonatomic) BOOL hovered;
 - (NSMenu *)buildContextMenu;
 @end
@@ -1592,8 +1600,22 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
     return bits;
 }
 
+static BOOL ssCancelSidebarDrag(uint64_t windowId);
+
 @implementation SSBrowserWindow
+// Plain Escape can otherwise be consumed by a focused page or field editor.
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == 53 && ssCancelSidebarDrag(self.starstreamWindowId)) return;
+    [super sendEvent:event];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 53 && ssCancelSidebarDrag(self.starstreamWindowId)) return;
+    [super keyDown:event];
+}
+
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.keyCode == 53 && ssCancelSidebarDrag(self.starstreamWindowId)) return YES;
     NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     BOOL cmd = (flags & NSEventModifierFlagCommand) != 0;
     BOOL shift = (flags & NSEventModifierFlagShift) != 0;
@@ -1930,6 +1952,7 @@ static void ssPresentWindow(NSWindow *window) {
 }
 
 // --- Per-Workspace Browser Window Controller ---
+@class SSSidebarDragGhostView, SSSidebarDropIndicatorView;
 @interface SSBrowserWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic) uint64_t windowId;
 @property (nonatomic, copy) NSString *workspaceUuid;
@@ -1940,6 +1963,20 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSSurfaceBandView *sidebarHeaderView;
 @property (nonatomic, strong) SSSurfaceBandView *sidebarFooterView;
 @property (nonatomic, strong) SSTabScrollView *tabScrollView;
+@property (nonatomic) BOOL isDraggingSidebarItem;
+@property (nonatomic) BOOL updatingSidebarPreview;
+@property (nonatomic, strong) SSSidebarRowView *dragSource;
+@property (nonatomic, strong) SSSidebarDragGhostView *dragGhost;
+@property (nonatomic, strong) SSSidebarDropIndicatorView *tabDropIndicatorView;
+@property (nonatomic, strong) NSTimer *dragTimer;
+@property (nonatomic) NSPoint dragPoint;
+@property (nonatomic) CGFloat dragOffset;
+@property (nonatomic, strong) NSDictionary *dragPreview;
+@property (nonatomic, strong) NSDictionary *pendingSidebarViewModel;
+@property (nonatomic, copy) NSArray<NSDictionary *> *sidebarLayoutSignature;
+@property (nonatomic) BOOL pendingActiveTabChange;
+- (void)dragRow:(SSSidebarRowView *)row toPoint:(NSPoint)point;
+- (void)finishSidebarDrag:(BOOL)commit;
 @property (nonatomic, strong) SSFlippedView *tabDocumentView;
 @property (nonatomic, strong) NSScrollView *settingsScroll;
 @property (nonatomic, strong) SSSettingsPaneView *settingsPane;
@@ -1998,7 +2035,63 @@ static void ssPresentWindow(NSWindow *window) {
 // Global map of live `WindowId -> SSBrowserWindowController`.
 static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 
+static BOOL ssCancelSidebarDrag(uint64_t windowId) {
+    SSBrowserWindowController *ctrl = gWindows[@(windowId)];
+    if (!ctrl.isDraggingSidebarItem) return NO;
+    [ctrl finishSidebarDrag:NO];
+    return YES;
+}
+
+static NSInteger ssSidebarStep(NSEvent *event) {
+    if (ssModifierBitsFromNSEventFlags(event.modifierFlags) != 0x04) return 0;
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length != 1) return 0;
+    unichar key = [chars characterAtIndex:0];
+    return key == NSUpArrowFunctionKey ? -1 : key == NSDownArrowFunctionKey ? 1 : 0;
+}
+
+static SSTabRowView *ssFindTabRowView(SSBrowserWindowController *ctrl, NSString *tabId);
+static SSStackHeaderView *ssFindStackHeaderView(SSBrowserWindowController *ctrl, NSString *stackId);
+
 @implementation SSSidebarRowView
+- (void)mouseDown:(NSEvent *)event {
+    if (event.modifierFlags & NSEventModifierFlagControl) {
+        [super mouseDown:event];
+        return;
+    }
+    // Keep the pressed view alive across title updates even before the drag threshold.
+    self.ownerController.dragSource = self;
+    self.pressPoint = event.locationInWindow;
+    self.canDrag = YES;
+    if ([self isKindOfClass:SSTabRowView.class]) {
+        SSTabRowView *tab = (SSTabRowView *)self;
+        NSPoint local = [self convertPoint:self.pressPoint fromView:nil];
+        self.canDrag = tab.isPinnedTab || !NSPointInRect(local, tab.closeHitRect);
+    }
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (self.ownerController.dragSource != self || !self.canDrag || !self.window) return;
+    NSPoint point = event.locationInWindow;
+    SSBrowserWindowController *owner = self.ownerController;
+    if (!owner.isDraggingSidebarItem && hypot(point.x - self.pressPoint.x, point.y - self.pressPoint.y) < 4.0) return;
+    [owner dragRow:self toPoint:point];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    SSBrowserWindowController *owner = self.ownerController;
+    if (owner.dragSource != self) return;
+    if (owner.isDraggingSidebarItem) {
+        [owner dragRow:self toPoint:event.locationInWindow];
+        [owner finishSidebarDrag:YES];
+    } else {
+        owner.dragSource = nil;
+        [self handleClick:event];
+        if (owner.pendingSidebarViewModel) [owner syncWithViewModel:owner.pendingSidebarViewModel];
+    }
+}
+
+- (void)handleClick:(NSEvent *)event { (void)event; }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
@@ -2046,7 +2139,7 @@ static NSMutableDictionary<NSNumber *, SSBrowserWindowController *> *gWindows;
 }
 
 - (void)drawFocusRingWithPalette:(SSPalette *)p {
-    if (self.window.firstResponder == self) {
+    if (self.window.firstResponder == self && !self.ownerController.isDraggingSidebarItem) {
         NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, -1.5, -1.5)
                                                              xRadius:7.5
                                                              yRadius:7.5];
@@ -2096,6 +2189,51 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
     [path stroke];
 }
 
+@interface SSSidebarDragGhostView : SSSurfaceBandView
+@property (nonatomic, strong) SSSidebarRowView *source;
+@end
+
+@implementation SSSidebarDragGhostView
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    SSPalette *palette = self.source.palette;
+    NSRect icon = NSMakeRect(9, NSMidY(self.bounds) - 8, 16, 16);
+    if ([self.source isKindOfClass:SSTabRowView.class]) {
+        ssDrawFavicon(((SSTabRowView *)self.source).favicon, icon, palette.muted);
+    } else {
+        BOOL collapsed = ((SSStackHeaderView *)self.source).isCollapsed;
+        ssDrawVectorIcon(collapsed ? SSIconChevronRight : SSIconChevronDown, icon, palette.muted);
+    }
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: palette.onSurface,
+        NSParagraphStyleAttributeName: style
+    };
+    NSString *title = self.source.titleText;
+    CGFloat height = [title sizeWithAttributes:attrs].height;
+    [title drawInRect:NSMakeRect(33, (NSHeight(self.bounds) - height) / 2, NSWidth(self.bounds) - 41, height)
+       withAttributes:attrs];
+}
+@end
+
+@interface SSSidebarDropIndicatorView : NSView
+@property (nonatomic, strong) NSColor *color;
+@property (nonatomic) CGFloat cornerRadius;
+@end
+
+@implementation SSSidebarDropIndicatorView
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [self.color setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:self.cornerRadius yRadius:self.cornerRadius] fill];
+}
+@end
+
 @implementation SSTabRowView {
     NSTrackingArea *_trackingArea;
 }
@@ -2144,7 +2282,7 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
     [self setNeedsDisplay:YES];
 }
 
-- (void)mouseUp:(NSEvent *)event {
+- (void)handleClick:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagControl) != 0) {
         return;
     }
@@ -2162,6 +2300,13 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 }
 
 - (void)keyDown:(NSEvent *)event {
+    NSInteger delta = ssSidebarStep(event);
+    if (delta) {
+        if (!self.ownerController.isDraggingSidebarItem) {
+            ss_rust_on_move_tab_by_step(self.ownerController.windowId, self.tabId.UTF8String, delta);
+        }
+        return;
+    }
     NSString *chars = event.charactersIgnoringModifiers ?: @"";
     if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"]) {
         if (self.onSelect && self.tabId) {
@@ -2385,7 +2530,7 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
     [self setNeedsDisplay:YES];
 }
 
-- (void)mouseUp:(NSEvent *)event {
+- (void)handleClick:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagControl) != 0) {
         return;
     }
@@ -2400,6 +2545,13 @@ static void ssDrawFavicon(NSImage *image, NSRect slot, NSColor *muted) {
 }
 
 - (void)keyDown:(NSEvent *)event {
+    NSInteger delta = ssSidebarStep(event);
+    if (delta) {
+        if (!self.ownerController.isDraggingSidebarItem) {
+            ss_rust_on_move_stack_by_step(self.ownerController.windowId, self.stackId.UTF8String, delta);
+        }
+        return;
+    }
     NSString *chars = event.charactersIgnoringModifiers ?: @"";
     if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"]) {
         SSBrowserWindowController *owner = self.ownerController;
@@ -3631,7 +3783,131 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 
 @end
 
+static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
+    NSArray *rows = vm[@"sidebar_rows"];
+    if (![rows isKindOfClass:NSArray.class]) return @[];
+    // A collapsed stack's count affects indices even when its children are hidden.
+    NSArray *keys = @[@"kind", @"tab_id", @"stack_id", @"is_pinned", @"collapsed", @"tab_count", @"rect"];
+    NSMutableArray *signature = [NSMutableArray arrayWithCapacity:rows.count];
+    for (NSDictionary *row in rows) {
+        [signature addObject:[row dictionaryWithValuesForKeys:keys]];
+    }
+    return signature;
+}
+
 @implementation SSBrowserWindowController
+- (void)updateSidebarPreview {
+    SSSidebarRowView *row = self.dragSource;
+    if (!row || self.updatingSidebarPreview) return;
+    self.updatingSidebarPreview = YES;
+    NSPoint cursor = [self.tabDocumentView convertPoint:self.dragPoint fromView:nil];
+    NSRect visible = self.tabDocumentView.visibleRect;
+    NSRect frame = self.dragGhost.frame;
+    frame.origin.y = MAX(NSMinY(visible), MIN(cursor.y - self.dragOffset, NSMaxY(visible) - NSHeight(frame)));
+    self.dragGhost.frame = frame;
+
+    NSSize size = self.rootView.bounds.size;
+    char *json = [row isKindOfClass:SSTabRowView.class]
+        ? ss_rust_preview_tab_drop_json(self.windowId, ((SSTabRowView *)row).tabId.UTF8String,
+                                        size.width, size.height, cursor.y)
+        : ss_rust_preview_stack_drop_json(self.windowId, ((SSStackHeaderView *)row).stackId.UTF8String,
+                                          size.width, size.height, cursor.y);
+    self.dragPreview = nil;
+    if (json) {
+        NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+        ss_rust_free_drop_preview(json);
+        self.dragPreview = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    }
+    self.tabDropIndicatorView.hidden = !self.dragPreview;
+    self.tabDropIndicatorView.frame = ssRectFromDict(self.dragPreview[@"indicator_rect"]);
+    self.updatingSidebarPreview = NO;
+}
+
+- (void)tabScrollBoundsDidChange:(NSNotification *)notification {
+    (void)notification;
+    if (self.isDraggingSidebarItem) [self updateSidebarPreview];
+}
+
+- (void)scrollSidebarDuringDrag {
+    NSClipView *clip = self.tabScrollView.contentView;
+    NSPoint point = [clip convertPoint:self.dragPoint fromView:nil];
+    CGFloat top = point.y - NSMinY(clip.bounds);
+    CGFloat bottom = NSMaxY(clip.bounds) - point.y;
+    CGFloat speed = (MAX(0, 24 - bottom) - MAX(0, 24 - top)) / 3;
+    CGFloat limit = NSHeight(self.tabDocumentView.bounds) - NSHeight(clip.bounds);
+    CGFloat next = MAX(0, MIN(limit, NSMinY(clip.bounds) + MAX(-8, MIN(8, speed))));
+    if (speed == 0 || next == NSMinY(clip.bounds)) return;
+    [clip scrollToPoint:NSMakePoint(0, next)];
+    [self.tabScrollView reflectScrolledClipView:clip];
+}
+
+- (void)dragRow:(SSSidebarRowView *)row toPoint:(NSPoint)point {
+    if (!self.isDraggingSidebarItem) {
+        self.isDraggingSidebarItem = YES;
+        [self.tabDocumentView setNeedsDisplay:YES];
+        self.dragOffset = [row convertPoint:row.pressPoint fromView:nil].y;
+        row.alphaValue = 0.45;
+        SSSidebarDragGhostView *ghost = [[SSSidebarDragGhostView alloc] initWithFrame:row.frame];
+        ghost.source = row;
+        ghost.fillColor = self.palette.surfaceRaised;
+        ghost.boxBorderColor = self.palette.borderControl;
+        ghost.cornerRadius = 6;
+        NSShadow *shadow = [[NSShadow alloc] init];
+        shadow.shadowOffset = NSMakeSize(0, -8);
+        shadow.shadowBlurRadius = 32;
+        shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.25];
+        ghost.wantsLayer = YES;
+        ghost.shadow = shadow;
+        self.dragGhost = ghost;
+        [self.tabDocumentView addSubview:ghost];
+        self.tabDropIndicatorView = [[SSSidebarDropIndicatorView alloc] initWithFrame:NSZeroRect];
+        self.tabDropIndicatorView.color = self.palette.primary;
+        self.tabDropIndicatorView.cornerRadius = 1;
+        [self.tabDocumentView addSubview:self.tabDropIndicatorView];
+
+        __weak SSBrowserWindowController *weakSelf = self;
+        self.dragTimer = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            [weakSelf scrollSidebarDuringDrag];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:self.dragTimer forMode:NSRunLoopCommonModes];
+    }
+    self.dragPoint = point;
+    [self updateSidebarPreview];
+}
+
+- (void)finishSidebarDrag:(BOOL)commit {
+    if (!self.dragSource) return;
+    [self.dragTimer invalidate];
+    self.dragTimer = nil;
+    SSSidebarRowView *source = self.dragSource;
+    source.alphaValue = 1;
+    [self.dragGhost removeFromSuperview];
+    [self.tabDropIndicatorView removeFromSuperview];
+    self.dragGhost = nil;
+    self.tabDropIndicatorView = nil;
+    self.dragSource = nil;
+    self.isDraggingSidebarItem = NO;
+    [self.tabDocumentView setNeedsDisplay:YES];
+    NSDictionary *preview = self.dragPreview;
+    self.dragPreview = nil;
+    if (commit && preview) {
+        NSUInteger index = [preview[@"target_index"] unsignedIntegerValue];
+        if ([source isKindOfClass:SSTabRowView.class]) {
+            NSString *stack = [preview[@"target_stack_id"] isKindOfClass:NSString.class] ? preview[@"target_stack_id"] : nil;
+            ss_rust_on_reorder_tab(self.windowId, ((SSTabRowView *)source).tabId.UTF8String, index, stack.UTF8String);
+        } else {
+            ss_rust_on_reorder_stack(self.windowId, ((SSStackHeaderView *)source).stackId.UTF8String, index);
+        }
+    }
+    // A synchronous topology sync clears the pending snapshot.
+    if (self.pendingSidebarViewModel) [self syncWithViewModel:self.pendingSidebarViewModel];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [self finishSidebarDrag:NO];
+}
 
 - (void)vaultMenuAction:(NSMenuItem *)sender {
     ss_rust_on_toolbar_action(self.windowId, (uint32_t)sender.tag);
@@ -3989,6 +4265,9 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     _tabScrollView.scrollerStyle = NSScrollerStyleOverlay;
     _tabDocumentView = [[SSFlippedView alloc] initWithFrame:NSZeroRect];
     _tabScrollView.documentView = _tabDocumentView;
+    _tabScrollView.contentView.postsBoundsChangedNotifications = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tabScrollBoundsDidChange:)
+                                               name:NSViewBoundsDidChangeNotification object:_tabScrollView.contentView];
     [_sidebarView addSubview:_tabScrollView];
 
     _addTabButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -4008,10 +4287,15 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
 - (void)wireMainChromeKeyViewLoop {
     if (!self.overlayBackdrop.hidden) return;
     NSMutableArray<NSView *> *ring = [@[
-        self.workspaceSelectButton, self.workspaceAddButton, self.addTabButton,
-        self.backButton, self.forwardButton, self.reloadStopButton,
-        self.addressBox.textField, self.vaultButton, self.downloadsButton, self.hamburgerButton
+        self.workspaceSelectButton, self.workspaceAddButton
     ] mutableCopy];
+    for (NSView *row in self.sidebarItemViews) {
+        if ([row isKindOfClass:SSSidebarRowView.class]) [ring addObject:row];
+    }
+    [ring addObjectsFromArray:@[
+        self.addTabButton, self.backButton, self.forwardButton, self.reloadStopButton,
+        self.addressBox.textField, self.vaultButton, self.downloadsButton, self.hamburgerButton
+    ]];
     if (!self.settingsScroll.hidden && self.settingsPane) {
         ssCollectFocusableSubviews(self.settingsPane, ring);
     } else if (!self.webViewContainer.hidden && self.activeTabId) {
@@ -4021,8 +4305,15 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     ssWireClosedKeyViewLoop(ring);
 }
 
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSViewBoundsDidChangeNotification
+                                                object:self.tabScrollView.contentView];
+    [self finishSidebarDrag:NO];
     self.window.delegate = nil;
     [self destroyAllWebViews];
     [gWindows removeObjectForKey:@(self.windowId)];
@@ -4510,6 +4801,21 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
                          sidebarRect:(NSRect)sidebarRect
                    sidebarFooterRect:(NSRect)sidebarFooterGlobalRect
                     activeTabChanged:(BOOL)activeTabChanged {
+    NSArray *signature = ssSidebarLayoutSignature(vm);
+    if (self.dragSource && [self.sidebarLayoutSignature isEqualToArray:signature]) {
+        self.pendingSidebarViewModel = vm;
+        self.pendingActiveTabChange |= activeTabChanged;
+        return;
+    }
+    // Do not replay a deferred snapshot while cancelling a stale drag.
+    self.pendingSidebarViewModel = nil;
+    if (self.dragSource) [self finishSidebarDrag:NO];
+    self.sidebarLayoutSignature = signature;
+    activeTabChanged |= self.pendingActiveTabChange;
+    self.pendingActiveTabChange = NO;
+    NSResponder *focused = self.window.firstResponder;
+    NSString *focusedTab = [focused isKindOfClass:SSTabRowView.class] ? ((SSTabRowView *)focused).tabId : nil;
+    NSString *focusedStack = [focused isKindOfClass:SSStackHeaderView.class] ? ((SSStackHeaderView *)focused).stackId : nil;
     CGFloat prevScrollY = self.tabScrollView.contentView.bounds.origin.y;
 
     for (NSView *sub in self.sidebarItemViews) {
@@ -4611,6 +4917,16 @@ static NSData *ssRasterizeFaviconToPNG(NSData *rawData) {
     }
     [self.tabScrollView.contentView scrollToPoint:NSMakePoint(0.0, targetScrollY)];
     [self.tabScrollView reflectScrolledClipView:self.tabScrollView.contentView];
+
+    NSView *replacement = nil;
+    if (focusedTab) replacement = ssFindTabRowView(self, focusedTab);
+    if (focusedStack) replacement = ssFindStackHeaderView(self, focusedStack);
+    if (replacement) {
+        [self.window makeFirstResponder:replacement];
+        if (NSMinY(replacement.frame) != NSMinY(((NSView *)focused).frame) && !activeTabChanged) {
+            [replacement scrollRectToVisible:replacement.bounds];
+        }
+    }
 
     self.addTabButton.frame = NSMakeRect(
         newTabGlobalRect.origin.x - sidebarFooterGlobalRect.origin.x,
@@ -5629,6 +5945,7 @@ void ss_macos_teardown_windows(void) {
         ctrl.window.delegate = nil;
     }
     for (SSBrowserWindowController *ctrl in windows) {
+        [ctrl finishSidebarDrag:NO];
         [ctrl destroyAllWebViews];
         [ctrl.window orderOut:nil];
         [ctrl.window close];
@@ -7168,6 +7485,9 @@ static BOOL ssCheckPageKeyViewLoop(SSBrowserWindowController *ctrl, BOOL setting
         [visited addObject:view];
         view = view.nextKeyView;
     } while (view != menu);
+    for (NSView *row in ctrl.sidebarItemViews) {
+        if ([row isKindOfClass:SSSidebarRowView.class] && ![visited containsObject:row]) return NO;
+    }
     if (menu.previousKeyView != ctrl.downloadsButton ||
         ![visited containsObject:ctrl.workspaceSelectButton]) return NO;
     if (settingsOpen && ((pane.browserButton.enabled && ![visited containsObject:pane.browserButton]) ||
@@ -7328,6 +7648,103 @@ static SSStackHeaderView *ssFindStackHeaderView(SSBrowserWindowController *ctrl,
         }
     }
     return nil;
+}
+
+// Dispatch directly to the real row without ordering or activating the window.
+static SSSidebarRowView *ssSidebarRow(SSBrowserWindowController *ctrl, NSString *uuid, bool header) {
+    if (header) return ssFindStackHeaderView(ctrl, uuid);
+    return ssFindTabRowView(ctrl, uuid);
+}
+
+static NSEvent *ssSidebarKey(NSWindow *window, unichar key, unsigned short code, NSEventModifierFlags flags) {
+    NSString *chars = [NSString stringWithCharacters:&key length:1];
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                          timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                            context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
+}
+
+bool ss_macos_sidebar_step_row(uint64_t win_id, const char *uuid, bool header, bool down) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        NSString *item = [NSString stringWithUTF8String:uuid];
+        SSSidebarRowView *row = ssSidebarRow(ctrl, item, header);
+        if (!row || ![ctrl.window makeFirstResponder:row]) return false;
+        [row keyDown:ssSidebarKey(ctrl.window, down ? NSDownArrowFunctionKey : NSUpArrowFunctionKey,
+                                  down ? 125 : 126, NSEventModifierFlagOption)];
+        SSSidebarRowView *moved = ssSidebarRow(ctrl, item, header);
+        return moved && ctrl.window.firstResponder == moved;
+    }
+}
+
+bool ss_macos_sidebar_drag_row(uint64_t win_id, const char *uuid, bool header, double doc_y,
+                               bool cancel, bool close, bool scroll, void (*closePrevious)(uint64_t, size_t),
+                               void (*sync)(uint64_t), const char *png) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSSidebarRowView *row = ssSidebarRow(ctrl, [NSString stringWithUTF8String:uuid], header);
+        if (!row || (header && close)) return false;
+        NSClipView *clip = ctrl.tabScrollView.contentView;
+        if (scroll) {
+            [clip scrollToPoint:NSZeroPoint];
+            [ctrl.tabScrollView reflectScrolledClipView:clip];
+        }
+        CGFloat x = close ? NSMidX(((SSTabRowView *)row).closeHitRect) : NSMidX(row.bounds);
+        NSPoint start = [row convertPoint:NSMakePoint(x, NSMidY(row.bounds)) toView:nil];
+        NSPoint end = [ctrl.tabDocumentView convertPoint:NSMakePoint(NSMinX(row.frame) + x, doc_y) toView:nil];
+        NSEvent *(^mouse)(NSEventType, NSPoint) = ^NSEvent *(NSEventType type, NSPoint point) {
+            return [NSEvent mouseEventWithType:type location:point modifierFlags:0
+                                    timestamp:NSProcessInfo.processInfo.systemUptime
+                                 windowNumber:ctrl.window.windowNumber context:nil eventNumber:1
+                                   clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+        };
+        [row mouseDown:mouse(NSEventTypeLeftMouseDown, start)];
+        [row mouseDragged:mouse(NSEventTypeLeftMouseDragged, end)];
+        BOOL dragging = !close && fabs(start.y - end.y) >= 4;
+        BOOL ok = ctrl.isDraggingSidebarItem == dragging;
+        sync(win_id);
+        ok = ok && ctrl.pendingSidebarViewModel && row.superview == ctrl.tabDocumentView && ctrl.dragSource == row;
+        if (dragging) {
+            ok = ok && fabs(row.alphaValue - 0.45) < 0.001 &&
+                ctrl.dragGhost.superview == ctrl.tabDocumentView &&
+                ctrl.tabDropIndicatorView.superview == ctrl.tabDocumentView &&
+                !ctrl.tabDropIndicatorView.hidden && NSHeight(ctrl.tabDropIndicatorView.frame) == 2;
+        }
+        if (scroll) {
+            NSRect ghost = ctrl.dragGhost.frame;
+            NSRect line = ctrl.tabDropIndicatorView.frame;
+            CGFloat y = [clip convertPoint:end fromView:nil].y;
+            ok = ok && dragging && y > NSMinY(clip.bounds) + 24 && y < NSMaxY(clip.bounds) - 24 &&
+                [ctrl.dragPreview[@"target_index"] unsignedIntegerValue] == 5;
+            [clip scrollToPoint:NSMakePoint(0, 36)];
+            [ctrl.tabScrollView reflectScrolledClipView:clip];
+            ok = ok && ctrl.isDraggingSidebarItem && !ctrl.tabDropIndicatorView.hidden &&
+                NSEqualRects(ctrl.dragGhost.frame, NSOffsetRect(ghost, 0, 36)) &&
+                NSEqualRects(ctrl.tabDropIndicatorView.frame, NSOffsetRect(line, 0, 36)) &&
+                [ctrl.dragPreview[@"target_index"] unsignedIntegerValue] == 6;
+        }
+        if (closePrevious) {
+            // The scroll fixture contains only ungrouped, unpinned tab rows.
+            NSUInteger index = [ctrl.sidebarItemViews indexOfObjectIdenticalTo:row];
+            if (index == NSNotFound || index == 0 || !dragging) return false;
+            SSTabRowView *previous = (SSTabRowView *)ctrl.sidebarItemViews[index - 1];
+            NSString *sourceId = ((SSTabRowView *)row).tabId;
+            NSUInteger count = ctrl.sidebarItemViews.count;
+            closePrevious(win_id, index - 1);
+            SSTabRowView *rebuilt = ssFindTabRowView(ctrl, sourceId);
+            ok = ok && !ctrl.isDraggingSidebarItem && !ctrl.dragSource && !ctrl.dragGhost &&
+                !ctrl.tabDropIndicatorView && !ctrl.dragTimer && !ctrl.pendingSidebarViewModel &&
+                !ssFindTabRowView(ctrl, previous.tabId) && ctrl.sidebarItemViews.count == count - 1 &&
+                rebuilt.superview == ctrl.tabDocumentView && NSEqualRects(rebuilt.frame, previous.frame);
+        }
+        if (png) ok = ok && dragging && ss_macos_capture_window_png(win_id, png);
+        if (cancel) {
+            BOOL handled = [ctrl.window performKeyEquivalent:ssSidebarKey(ctrl.window, 27, 53, 0)];
+            ok = ok && handled && !ctrl.isDraggingSidebarItem;
+        }
+        [row mouseUp:mouse(NSEventTypeLeftMouseUp, end)];
+        return ok && row.alphaValue == 1 && !ctrl.isDraggingSidebarItem && !ctrl.dragGhost &&
+            !ctrl.tabDropIndicatorView && !ctrl.dragTimer && !ctrl.pendingSidebarViewModel;
+    }
 }
 
 char *ss_macos_window_tab_context_menu_titles_json(uint64_t win_id, const char *tab_uuid) {
