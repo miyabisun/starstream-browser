@@ -12,6 +12,8 @@ pub mod theme;
 pub mod totp;
 pub mod ui_state;
 pub mod updater;
+pub mod url_clean;
+pub mod url_clean_sync;
 pub mod url_input;
 pub mod vaultwarden;
 pub mod workspace;

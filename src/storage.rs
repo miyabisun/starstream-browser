@@ -87,6 +87,12 @@ fn normalize_windows(
 /// intentionally excluded from this type and never written to disk.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedBrowserState {
+    #[serde(default = "crate::url_clean::default_url_clean_rules")]
+    pub url_clean_rules: Vec<crate::url_clean::UrlCleanRule>,
+    #[serde(default)]
+    pub url_clean_sync_url: Option<String>,
+    #[serde(default)]
+    pub url_clean_sync_revision: u64,
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
     #[serde(default)]
@@ -119,6 +125,9 @@ const fn default_persist_vault_session() -> bool {
 impl Default for PersistedBrowserState {
     fn default() -> Self {
         Self {
+            url_clean_rules: crate::url_clean::default_url_clean_rules(),
+            url_clean_sync_url: None,
+            url_clean_sync_revision: 0,
             schema_version: CURRENT_SCHEMA_VERSION,
             theme_mode: ThemeMode::default(),
             search_engine_preset: SearchEnginePreset::default(),
@@ -224,6 +233,12 @@ pub fn save_state_atomic(path: &Path, state: &PersistedBrowserState) -> Result<(
 
 #[derive(Deserialize)]
 struct RawPersistedBrowserState {
+    #[serde(default = "crate::url_clean::default_url_clean_rules")]
+    url_clean_rules: Vec<crate::url_clean::UrlCleanRule>,
+    #[serde(default)]
+    url_clean_sync_url: Option<String>,
+    #[serde(default)]
+    url_clean_sync_revision: u64,
     schema_version: u32,
     theme_mode: ThemeMode,
     #[serde(default)]
@@ -336,6 +351,12 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
     }
 
     Ok(PersistedBrowserState {
+        url_clean_rules: crate::url_clean::normalize(raw.url_clean_rules)
+            .unwrap_or_else(|_| crate::url_clean::default_url_clean_rules()),
+        url_clean_sync_url: raw
+            .url_clean_sync_url
+            .and_then(|u| crate::url_clean_sync::normalize_url(&u).ok().flatten()),
+        url_clean_sync_revision: raw.url_clean_sync_revision,
         search_engine_preset,
         custom_search_template,
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -374,6 +395,32 @@ pub fn load_state_or_recover(path: &Path) -> RecoveredState {
 mod tests {
     use super::*;
     use crate::{tabs::ScrollPosition, workspace::WindowRect};
+    #[test]
+    fn clean_migration() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("state.json");
+        let mut v = serde_json::to_value(PersistedBrowserState::default()).unwrap();
+        for k in [
+            "url_clean_rules",
+            "url_clean_sync_url",
+            "url_clean_sync_revision",
+        ] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+        let mut state = load_state(&path).unwrap();
+        assert_eq!(
+            state.url_clean_rules,
+            crate::url_clean::default_url_clean_rules()
+        );
+        assert_eq!(
+            (&state.url_clean_sync_url, state.url_clean_sync_revision),
+            (&None, 0)
+        );
+        state.url_clean_rules.clear();
+        save_state_atomic(&path, &state).unwrap();
+        assert_eq!(load_state(&path).unwrap().url_clean_rules, vec![]);
+    }
 
     #[test]
     fn reordered_tabs_round_trip() {

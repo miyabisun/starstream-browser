@@ -500,8 +500,23 @@ pub struct DefaultBrowserViewModel {
     pub error: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Default, Eq, Serialize, Deserialize)]
+pub struct CleanSettings {
+    pub clean_rules: Vec<crate::url_clean::UrlCleanRule>,
+    pub sync_url: String,
+    pub sync_status: String,
+    pub sync_failed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressActions {
+    pub address_go_rect: SerializedRect,
+    pub address_copy_rect: SerializedRect,
+    pub can_copy_url: bool,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
+    #[serde(flatten)]
+    pub clean: CleanSettings,
     #[serde(flatten)]
     pub default_browser: DefaultBrowserViewModel,
     pub persist_vault_session: bool,
@@ -535,6 +550,8 @@ pub struct WindowViewModel {
     pub forward_rect: SerializedRect,
     pub reload_stop_rect: SerializedRect,
     pub address_rect: SerializedRect,
+    #[serde(flatten)]
+    pub address_actions: AddressActions,
     pub vault_rect: SerializedRect,
     pub settings_open: bool,
     pub hamburger_update_highlight: bool,
@@ -595,6 +612,7 @@ enum WindowStart {
 
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
+    clean_sync: crate::url_clean_sync::Session,
     update: SettingsPaneViewModel,
     state_path: PathBuf,
     persisted: PersistedBrowserState,
@@ -753,7 +771,10 @@ impl AppController {
             }));
             sessions.insert(WindowId(1), initial_session);
         }
+        let mut clean_sync = crate::url_clean_sync::Session::default();
+        clean_sync.start(&recovered.state, false);
         Self {
+            clean_sync,
             state_path,
             persisted: recovered.state,
             update: SettingsPaneViewModel::default(),
@@ -777,6 +798,7 @@ impl AppController {
         let state_path = std::path::absolute(&state_path).unwrap_or(state_path);
         Self {
             state_path,
+            clean_sync: crate::url_clean_sync::Session::default(),
             persisted: PersistedBrowserState::default(),
             update: SettingsPaneViewModel::default(),
             state_dirty: false,
@@ -2113,6 +2135,93 @@ impl AppController {
         }
     }
 
+    pub fn preview_url(&self, raw: &str) -> String {
+        crate::url_clean::clean_url(raw, &self.persisted.url_clean_rules)
+    }
+    pub fn copy_url(&self, window: WindowId) -> Option<String> {
+        let live = self.sessions.get(&window)?.live.as_ref()?;
+        let raw = &live.views.get(&live.active)?.url;
+        crate::url_clean::can_copy(raw).then(|| self.preview_url(raw))
+    }
+    pub fn clean_action(
+        &mut self,
+        action: &str,
+        value: &str,
+    ) -> Result<Vec<PlatformEffect>, String> {
+        use crate::{
+            url_clean::{self, UrlCleanRule},
+            url_clean_sync,
+        };
+        let push = !matches!(action, "connect" | "pull");
+        let mut rules = self.persisted.url_clean_rules.clone();
+        let old_url = self.persisted.url_clean_sync_url.clone();
+        let old_revision = self.persisted.url_clean_sync_revision;
+        let missing = "対象のルールがありません。";
+        match action {
+            "connect" => {
+                let url = url_clean_sync::normalize_url(value)?;
+                if url != old_url {
+                    self.persisted.url_clean_sync_revision = 0;
+                }
+                self.persisted.url_clean_sync_url = url;
+            }
+            "pull" => {
+                if old_url.is_none() {
+                    return Err("同期サーバーを設定してください。".into());
+                }
+            }
+            "reset" => rules = url_clean::default_url_clean_rules(),
+            "add" | "edit" => {
+                let rule: UrlCleanRule =
+                    serde_json::from_str(value).map_err(|_| "入力内容を確認してください。")?;
+                if action == "add" {
+                    rules.push(rule);
+                } else {
+                    let target = rules.iter_mut().find(|r| r.id == rule.id).ok_or(missing)?;
+                    *target = UrlCleanRule {
+                        enabled: target.enabled,
+                        ..rule
+                    };
+                }
+            }
+            "toggle" | "delete" => {
+                let index = rules.iter().position(|r| r.id == value).ok_or(missing)?;
+                if action == "toggle" {
+                    rules[index].enabled = !rules[index].enabled;
+                } else {
+                    rules.remove(index);
+                }
+            }
+            _ => return Err("操作を確認してください。".into()),
+        }
+        let previous = std::mem::replace(
+            &mut self.persisted.url_clean_rules,
+            url_clean::normalize(rules)?,
+        );
+        if let Err(error) = self.write_state() {
+            self.persisted.url_clean_rules = previous;
+            self.persisted.url_clean_sync_url = old_url;
+            self.persisted.url_clean_sync_revision = old_revision;
+            return Err(error);
+        }
+        if self.persisted.url_clean_sync_url != old_url {
+            self.clean_sync = url_clean_sync::Session::default();
+        }
+        self.clean_sync.start(&self.persisted, push);
+        Ok(self.sync_all_windows_effects())
+    }
+
+    pub fn finish_clean_sync(&mut self) -> Vec<PlatformEffect> {
+        if !self.clean_sync.finish(&mut self.persisted) {
+            return vec![];
+        }
+        if let Err(error) = self.write_state() {
+            self.clean_sync.status = error;
+            self.clean_sync.failed = true;
+            self.state_dirty = true;
+        }
+        self.sync_all_windows_effects()
+    }
     pub fn submit_address_bar(
         &mut self,
         window_id: WindowId,
@@ -3314,6 +3423,24 @@ impl AppController {
         folder: Option<&str>,
     ) -> SettingsPaneViewModel {
         SettingsPaneViewModel {
+            clean: CleanSettings {
+                clean_rules: if session.settings_open {
+                    self.persisted.url_clean_rules.clone()
+                } else {
+                    vec![]
+                },
+                sync_url: self
+                    .persisted
+                    .url_clean_sync_url
+                    .clone()
+                    .unwrap_or_default(),
+                sync_status: if self.clean_sync.status.is_empty() {
+                    "ローカル保存のみ".into()
+                } else {
+                    self.clean_sync.status.clone()
+                },
+                sync_failed: self.clean_sync.failed,
+            },
             persist_vault_session: self.persisted.persist_vault_session,
             search_engine_preset: if session.search_edit == SearchEdit::Inactive {
                 self.persisted.search_engine_preset
@@ -3396,6 +3523,11 @@ impl AppController {
             forward_rect: layout.forward_button.into(),
             reload_stop_rect: layout.reload_stop_button.into(),
             address_rect: layout.address_bar.into(),
+            address_actions: AddressActions {
+                address_go_rect: layout.address_go_button.into(),
+                address_copy_rect: layout.address_copy_button.into(),
+                can_copy_url: crate::url_clean::can_copy(&view.url),
+            },
             vault_rect: layout.vault_button.into(),
             settings_open: session.settings_open,
             settings,
@@ -4214,6 +4346,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clean_copy_and_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("state.json");
+        let mut c = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        c.bootstrap_initial_window();
+        let w = WindowId(1);
+        assert!(c.copy_url(w).is_none());
+        let raw = "https://example.com/?a=1&si=x";
+        c.submit_address_bar(w, raw);
+        assert_eq!(c.copy_url(w).unwrap(), "https://example.com/?a=1");
+        assert_eq!(
+            c.build_window_view_model(w, 800., 560.)
+                .unwrap()
+                .address_text,
+            raw
+        );
+        let mut r = c.persisted.url_clean_rules.last().unwrap().clone();
+        r.id = "new".into();
+        r.params = vec!["a".into()];
+        c.clean_action("add", &serde_json::to_string(&r).unwrap())
+            .unwrap();
+        assert_eq!(c.preview_url(raw), "https://example.com/");
+        r.name = "edited".into();
+        c.clean_action("edit", &serde_json::to_string(&r).unwrap())
+            .unwrap();
+        assert_eq!(
+            crate::storage::load_state(&path)
+                .unwrap()
+                .url_clean_rules
+                .last()
+                .unwrap()
+                .name,
+            "edited"
+        );
+        c.clean_action("toggle", "new").unwrap();
+        assert_eq!(c.preview_url(raw), "https://example.com/?a=1");
+        c.clean_action("delete", "new").unwrap();
+        assert_eq!(c.persisted.url_clean_rules.len(), 6);
+        c.clean_action("delete", "preset-common-tracking").unwrap();
+        assert_eq!(c.preview_url(raw), raw);
+        c.clean_action("reset", "").unwrap();
+        assert_ne!(c.preview_url(raw), raw);
+    }
     #[test]
     fn blob_receipt_uses_live_url_without_persisting_an_object_url() {
         let dir = tempfile::tempdir().unwrap();

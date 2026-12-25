@@ -83,6 +83,8 @@ unsafe extern "C" {
     fn ss_macos_pending_opener(win_id: u64) -> *const c_char;
     fn ss_macos_attach_pending_tab(win_id: u64, tab_id: *const c_char);
     fn ss_macos_dispatch_update();
+    fn ss_macos_dispatch_clean_sync();
+    fn ss_macos_copy_address(value: *const c_char, pasteboard: *const c_char) -> bool;
     fn ss_macos_quit_for_update();
     fn ss_macos_set_background_smoke_mode(enabled: bool);
     fn ss_macos_frontmost_app_pid() -> i32;
@@ -1521,11 +1523,11 @@ fn preview_json(preview: Option<crate::controller::SidebarDropPreview>) -> *mut 
 }
 
 /// # Safety
-/// Pass only a null pointer or an outstanding preview returned by this bridge.
+/// Pass only a null pointer or an outstanding Rust string returned by this bridge.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ss_rust_free_drop_preview(ptr: *mut c_char) {
+pub unsafe extern "C" fn ss_rust_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        // SAFETY: AppKit returns each allocation from preview_json exactly once.
+        // SAFETY: AppKit returns each allocation from Rust exactly once.
         unsafe { drop(CString::from_raw(ptr)) }
     }
 }
@@ -2016,6 +2018,60 @@ pub extern "C" fn ss_rust_update_ready() {
         Err(e) => Err(e.message().into()),
     };
     execute_effects(with_controller_mut(|c| c.finish_check(outcome)).unwrap_or_default());
+}
+
+pub(crate) fn wake_clean_sync() {
+    // SAFETY: The bridge only posts a callback to the main queue.
+    unsafe {
+        ss_macos_dispatch_clean_sync();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_clean_ready() {
+    execute_effects(with_controller_mut(AppController::finish_clean_sync).unwrap_or_default());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_copy_address(win: u64) {
+    let w = WindowId(win);
+    let Some(url) = with_controller(|c| c.copy_url(w)).flatten() else {
+        return;
+    };
+    let text = to_cstring_lossy(&url);
+    let (board, _) = runtime_options();
+    // SAFETY: The main-thread pasteboard call copies the string before returning.
+    let (tone, message) = if unsafe {
+        ss_macos_copy_address(
+            text.as_ptr(),
+            board.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
+        )
+    } {
+        (StatusTone::Success, format!("URLをコピーしました: {url}"))
+    } else {
+        (StatusTone::Danger, "URLをコピーできませんでした。".into())
+    };
+    with_controller_mut(|c| c.set_window_notice(w, tone, message));
+    sync_window_ui_now(w);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_clean_action(action: *const c_char, value: *const c_char) -> *mut c_char {
+    let action = cstr_to_str(action).unwrap_or_default();
+    let value = cstr_to_str(value).unwrap_or_default();
+    let text = if action == "preview" {
+        with_controller(|c| c.preview_url(value)).unwrap_or_default()
+    } else {
+        match with_controller_mut(|c| c.clean_action(action, value)) {
+            Some(Ok(effects)) => {
+                execute_effects(effects);
+                return std::ptr::null_mut();
+            }
+            Some(Err(error)) => error,
+            None => "設定を変更できません。".into(),
+        }
+    };
+    to_cstring_lossy(&text).into_raw()
 }
 
 #[cfg(test)]

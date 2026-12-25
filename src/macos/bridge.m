@@ -140,6 +140,9 @@ extern void ss_rust_set_persist_vault_session(bool enabled);
 extern void ss_rust_settings_set_search_engine(uint64_t, uint32_t);
 extern void ss_rust_settings_save_custom_search(uint64_t, const char *);
 extern void ss_rust_settings_save(uint64_t, const char *, const char *);
+extern void ss_rust_clean_ready(void);
+extern void ss_rust_copy_address(uint64_t);
+extern char *ss_rust_clean_action(const char *, const char *);
 extern void ss_rust_update_ready(void);
 extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
@@ -212,7 +215,7 @@ extern void ss_rust_on_tab_move_to_stack(
 extern void ss_rust_on_tab_remove_from_stack(uint64_t win_id, const char *tab_uuid);
 extern char *ss_rust_preview_tab_drop_json(uint64_t, const char *, double, double, double);
 extern char *ss_rust_preview_stack_drop_json(uint64_t, const char *, double, double, double);
-extern void ss_rust_free_drop_preview(char *);
+extern void ss_rust_free_string(char *);
 extern void ss_rust_on_reorder_tab(uint64_t, const char *, size_t, const char *);
 extern void ss_rust_on_reorder_stack(uint64_t, const char *, size_t);
 extern void ss_rust_on_move_tab_by_step(uint64_t, const char *, intptr_t);
@@ -265,6 +268,7 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconNone = 0,
     SSIconBack,
     SSIconForward,
+    SSIconGo, SSIconCopy,
     SSIconReload,
     SSIconStop,
     SSIconClose,
@@ -460,6 +464,19 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path stroke];
             break;
         }
+        case SSIconCopy: {
+            NSPoint pt = ssIconPt(rect, 9, 9);
+            [path appendBezierPathWithRoundedRect:NSMakeRect(pt.x,pt.y,11*scale,12*scale)
+                                          xRadius:2*scale yRadius:2*scale];
+            [path moveToPoint:ssIconPt(rect, 6, 15)];
+            [path lineToPoint:ssIconPt(rect, 4, 15)];
+            [path lineToPoint:ssIconPt(rect, 4, 3)];
+            [path lineToPoint:ssIconPt(rect, 15, 3)];
+            [path lineToPoint:ssIconPt(rect, 15, 6)];
+            [path stroke];
+            break;
+        }
+        case SSIconGo:
         case SSIconForward: {
             [path moveToPoint:ssIconPt(rect, 5.0, 12.0)];
             [path lineToPoint:ssIconPt(rect, 18.5, 12.0)];
@@ -641,6 +658,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
 // --- Custom 4-tier vector/text button with keyboard accessibility & focus ring ---
 @interface SSButton : NSView
+@property (nonatomic, copy) void (^onResignFocus)(void);
 @property (nonatomic) SSButtonTier tier;
 @property (nonatomic, copy) NSString *badge;
 @property (nonatomic) BOOL updateHighlight;
@@ -674,6 +692,11 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     return YES;
 }
 
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return self.enabled;
+}
+
 - (BOOL)acceptsFirstResponder {
     return self.enabled;
 }
@@ -689,7 +712,9 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
 - (BOOL)resignFirstResponder {
     [self setNeedsDisplay:YES];
-    return [super resignFirstResponder];
+    BOOL resigned = [super resignFirstResponder];
+    if (resigned && self.onResignFocus) self.onResignFocus();
+    return resigned;
 }
 
 - (void)updateTrackingAreas {
@@ -884,7 +909,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     BOOL hasTitle = (self.title.length > 0);
     if (!hasTitle && self.leadingIcon != SSIconNone) {
         BOOL vault = self.leadingIcon == SSIconShield || self.leadingIcon == SSIconKey;
-        CGFloat iconSize = vault ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
+        CGFloat iconSize = (vault || self.leadingIcon == SSIconGo || self.leadingIcon == SSIconCopy) ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
         NSRect iconRect = NSMakeRect(
             (self.bounds.size.width - iconSize) * 0.5,
             (self.bounds.size.height - iconSize) * 0.5,
@@ -1001,9 +1026,11 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 @property (nonatomic, copy) NSString *placeholderText;
 @property (nonatomic, copy) void (^onSubmit)(NSString *value);
 @property (nonatomic, copy) void (^onEscape)(void);
+@property (nonatomic, copy) void (^onInput)(NSString *);
 @property (nonatomic, copy) void (^onBlurUnsubmitted)(void);
 @property (nonatomic) BOOL isSubmitting;
 - (void)setCommittedTextValue:(NSString *)text;
+- (void)submitCurrentText;
 @end
 
 @implementation SSInputBoxView
@@ -1103,6 +1130,11 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
     [self setNeedsDisplay:YES];
 }
 
+- (void)controlTextDidChange:(NSNotification *)note {
+    (void)note;
+    if (self.onInput) self.onInput(self.textField.stringValue);
+}
+
 - (void)controlTextDidBeginEditing:(NSNotification *)obj {
     (void)obj;
     if (self.palette && [_textField currentEditor]) {
@@ -1110,6 +1142,13 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
         editor.insertionPointColor = self.palette.primary;
     }
     [self setNeedsDisplay:YES];
+}
+
+- (void)submitCurrentText {
+    if (!self.onSubmit) return;
+    self.isSubmitting = YES;
+    self.onSubmit(self.textField.stringValue ?: @"");
+    self.isSubmitting = NO;
 }
 
 - (void)controlTextDidEndEditing:(NSNotification *)obj {
@@ -1123,13 +1162,12 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
     (void)control;
     (void)textView;
+    if (commandSelector == @selector(insertTab:) && self.onBlurUnsubmitted) {
+        [self.window selectKeyViewFollowingView:self.textField];
+        return YES;
+    }
     if (commandSelector == @selector(insertNewline:)) {
-        if (self.onSubmit) {
-            self.isSubmitting = YES;
-            NSString *val = _textField.stringValue ?: @"";
-            self.onSubmit(val);
-            self.isSubmitting = NO;
-        }
+        [self submitCurrentText];
         return YES;
     }
     if (commandSelector == @selector(cancelOperation:)) {
@@ -1612,6 +1650,7 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 
 // --- Custom Window routing Cmd-shortcuts cleanly to Rust ---
 @interface SSBrowserWindow : NSWindow
+@property (nonatomic, weak) NSResponder *pendingFirstResponder;
 @property (nonatomic) uint64_t starstreamWindowId;
 @property (nonatomic) BOOL hasActiveModalSheet;
 @property (nonatomic) BOOL settingsOpen;
@@ -1629,6 +1668,15 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
 static BOOL ssCancelSidebarDrag(uint64_t windowId);
 
 @implementation SSBrowserWindow
+// The field editor can end editing before AppKit publishes the new responder.
+- (BOOL)makeFirstResponder:(NSResponder *)responder {
+    NSResponder *previous = self.pendingFirstResponder;
+    self.pendingFirstResponder = responder;
+    BOOL accepted = [super makeFirstResponder:responder];
+    self.pendingFirstResponder = previous;
+    return accepted;
+}
+
 // Plain Escape can otherwise be consumed by a focused page or field editor.
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeKeyDown && event.keyCode == 53 && ssCancelSidebarDrag(self.starstreamWindowId)) return;
@@ -1727,6 +1775,14 @@ static BOOL ssCancelSidebarDrag(uint64_t windowId);
 @property(nonatomic,strong) NSButton *persistSession;
 @property(nonatomic,strong) SSButton *closeButton;
 @property(nonatomic,strong) SSButton *updateButton;
+@property(nonatomic,strong) NSView *cleanCard;
+@property(nonatomic,strong) SSInputBoxView *syncBox, *previewBox;
+@property(nonatomic,strong) NSArray<SSInputBoxView *> *ruleFields;
+@property(nonatomic,strong) NSArray<SSButton *> *modeButtons;
+@property(nonatomic,strong) SSButton *cancelRule, *saveRule, *saveSync, *pullSync;
+@property(nonatomic,strong) NSTextField *ruleHeading, *ruleError, *previewResult, *syncError;
+@property(nonatomic,copy) NSString *editingRule;
+@property(nonatomic,strong) NSMutableArray<NSArray *> *ruleControls;
 @property(nonatomic,strong) SSButton *saveButton;
 @property(nonatomic,strong) SSInputBoxView *nameBox;
 @property(nonatomic,strong) SSInputBoxView *folderBox;
@@ -1792,6 +1848,191 @@ static BOOL ssCancelSidebarDrag(uint64_t windowId);
         [buttons addObject:button];
     }
     return buttons;
+}
+
+static NSString *ssCleanAction(const char *action, NSString *value) {
+    char *result = ss_rust_clean_action(action,value.UTF8String ?: "");
+    if (!result) return nil;
+    NSString *text = [NSString stringWithUTF8String:result];
+    ss_rust_free_string(result);
+    return text;
+}
+
+- (void)selectMode:(NSUInteger)index {
+    for (SSButton *button in self.modeButtons) {
+        button.selectedChoice = button == self.modeButtons[index];
+        [button setNeedsDisplay:YES];
+    }
+}
+
+- (void)editRule:(NSDictionary *)rule {
+    self.editingRule = rule[@"id"];
+    self.ruleHeading.stringValue = rule ? [@"編集中  " stringByAppendingString:rule[@"name"]] : @"新しいルールを追加";
+    self.cancelRule.hidden = !rule;
+    self.ruleError.stringValue = @"";
+    NSArray *values = rule ? @[rule[@"name"],rule[@"host_pattern"],rule[@"path_prefix"],
+                              [rule[@"params"] componentsJoinedByString:@", "]] : @[@"",@"",@"",@""];
+    for (NSUInteger i=0; i<values.count; i++) self.ruleFields[i].textField.stringValue = values[i];
+    [self selectMode:[rule[@"mode"] isEqual:@"denylist"] ? 1 : 0];
+}
+
+- (void)changeRule:(const char *)action value:(NSString *)value {
+    NSString *error = ssCleanAction(action,value);
+    self.ruleError.stringValue = error ?: @"";
+    if (error) [self.ruleError scrollRectToVisible:self.ruleError.bounds];
+}
+
+- (void)submitRule {
+    NSString *keys = self.ruleFields[3].textField.stringValue;
+    NSDictionary *rule = @{
+        @"id":self.editingRule ?: NSUUID.UUID.UUIDString,
+        @"enabled":@YES, @"name":self.ruleFields[0].textField.stringValue,
+        @"host_pattern":self.ruleFields[1].textField.stringValue,
+        @"path_prefix":self.ruleFields[2].textField.stringValue,
+        @"mode":self.modeButtons[0].selectedChoice ? @"allowlist" : @"denylist",
+        @"params":keys.length ? [keys componentsSeparatedByString:@","] : @[]
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:rule options:0 error:NULL];
+    [self changeRule:self.editingRule ? "edit" : "add" value:[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]];
+    if (!self.ruleError.stringValue.length) [self editRule:nil];
+}
+
+- (void)toggleRule:(NSButton *)sender {
+    [self changeRule:"toggle" value:sender.identifier];
+    if (self.ruleError.stringValue.length) sender.state = !sender.state;
+}
+
+- (CGFloat)cleanSettings:(NSDictionary *)settings frame:(NSRect)frame {
+    __weak SSSettingsPaneView *weak = self;
+    SSPalette *p = self.palette;
+    NSArray *rules = settings[@"clean_rules"];
+    CGFloat inner = frame.size.width-40;
+    NSView *card = [self card:@"URL コピー時のクエリ駆除" frame:frame];
+    card.autoresizesSubviews = NO;
+    self.cleanCard = card;
+    NSString *base = settings[@"sync_url"];
+    if ([self.syncBox.identifier isEqual:base]) base = self.syncBox.textField.stringValue;
+    self.syncBox = [self field:@"同期サーバー URL（任意）" value:base in:card y:50];
+    self.syncBox.identifier = settings[@"sync_url"];
+    self.syncBox.placeholderText = @"https://sync.example.com";
+    self.saveSync = [self button:@"保存して同期" in:card frame:NSMakeRect(20,116,140,34)
+        tier:SSButtonTierSecondary action:^{
+            NSString *error = ssCleanAction("connect",weak.syncBox.textField.stringValue);
+            if (error) {
+                weak.syncError.stringValue = error;
+                weak.syncError.textColor = weak.palette.danger;
+            }
+        }];
+    self.pullSync = [self button:@"今すぐ同期" in:card frame:NSMakeRect(172,116,136,34)
+        tier:SSButtonTierSecondary action:^{
+            NSString *error = ssCleanAction("pull",@"");
+            if (error) {
+                weak.syncError.stringValue = error;
+                weak.syncError.textColor = weak.palette.danger;
+            }
+        }];
+    self.pullSync.enabled = [settings[@"sync_url"] length] > 0;
+    self.syncError = ssMakeLabel(NSMakeRect(20,158,inner,22),settings[@"sync_status"],14,NSFontWeightMedium,
+                                [settings[@"sync_failed"] boolValue] ? p.danger : p.muted);
+    [card addSubview:self.syncError];
+    [card addSubview:ssMakeLabel(NSMakeRect(20,198,inner,22),@"登録済みルール",15,NSFontWeightSemibold,p.onSurface)];
+    CGFloat y = 228;
+    self.ruleControls = [NSMutableArray array];
+    if (!rules.count) {
+        [card addSubview:ssMakeLabel(NSMakeRect(20,y,inner,22),@"登録済みのルールはありません。",14,NSFontWeightRegular,p.muted)];
+        y += 32;
+    }
+    NSArray *modes = @[@"指定キーのみ残す",@"指定キーを消す"];
+    for (NSDictionary *rule in rules) {
+        NSButton *toggle = [NSButton checkboxWithTitle:rule[@"name"] target:self action:@selector(toggleRule:)];
+        toggle.identifier = rule[@"id"];
+        toggle.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        toggle.frame = NSMakeRect(20,y,inner-156,24);
+        toggle.state = [rule[@"enabled"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        toggle.toolTip = rule[@"name"];
+        [card addSubview:toggle];
+        NSString *target = [rule[@"host_pattern"] stringByAppendingString:rule[@"path_prefix"]];
+        NSString *mode = modes[[rule[@"mode"] isEqual:@"allowlist"] ? 0 : 1];
+        NSString *params = [rule[@"params"] componentsJoinedByString:@", "];
+        NSString *detail = [NSString stringWithFormat:@"%@  ·  %@",mode,params.length ? params : @"なし"];
+        NSTextField *host = ssMakeLabel(NSMakeRect(40,y+24,inner-172,18),target,13,NSFontWeightRegular,p.muted);
+        host.toolTip = target;
+        [card addSubview:host];
+        NSTextField *keys = ssMakeLabel(NSMakeRect(40,y+44,inner-20,18),detail,13,NSFontWeightRegular,p.muted);
+        keys.toolTip = detail;
+        [card addSubview:keys];
+        SSButton *edit = [self button:@"編集" in:card frame:NSMakeRect(inner-120,y+4,64,32)
+            tier:SSButtonTierQuiet action:^{
+                [weak editRule:rule];
+                [weak.cleanCard scrollRectToVisible:NSMakeRect(0,NSMinY(weak.ruleHeading.frame)-8,inner,472)];
+            }];
+        SSButton *remove = [self button:@"削除" in:card frame:NSMakeRect(inner-48,y+4,68,32)
+            tier:SSButtonTierDestructive action:^{ [weak changeRule:"delete" value:rule[@"id"]]; }];
+        [self.ruleControls addObject:@[toggle,edit,remove]];
+        y += 76;
+    }
+    y += 12;
+    self.ruleHeading = ssMakeLabel(NSMakeRect(20,y,inner,22),@"新しいルールを追加",15,NSFontWeightSemibold,p.onSurface);
+    [card addSubview:self.ruleHeading];
+    y += 32;
+    NSArray *labels = @[@"ルール名",@"対象ホスト",@"パス条件（任意）",@"パラメータ（カンマ区切り）"];
+    NSArray *examples = @[@"",@"youtube.com  /  *",@"/watch  /  /*/status/*",@"v, t, list"];
+    NSMutableArray *fields = [NSMutableArray array];
+    BOOL deny = self.modeButtons.lastObject.selectedChoice;
+    for (NSUInteger i=0; i<labels.count; i++) {
+        if (i==3) {
+            [card addSubview:ssMakeLabel(NSMakeRect(20,y,inner,18),@"方式",13,NSFontWeightMedium,p.muted)];
+            NSMutableArray *buttons = [NSMutableArray array];
+            for (NSUInteger j=0; j<2; j++) {
+                [buttons addObject:[self button:modes[j] in:card frame:NSMakeRect(20+j*180,y+22,172,32)
+                    tier:SSButtonTierSecondary action:^{ [weak selectMode:j]; }]];
+            }
+            self.modeButtons = buttons;
+            [self selectMode:deny ? 1 : 0];
+            y += 66;
+        }
+        SSInputBoxView *field = [self field:labels[i] value:self.ruleFields[i].textField.stringValue ?: @"" in:card y:y];
+        field.placeholderText = examples[i];
+        [fields addObject:field];
+        y += 66;
+    }
+    self.ruleFields = fields;
+    self.ruleError = ssMakeLabel(NSMakeRect(20,y,inner,20),self.ruleError.stringValue,14,NSFontWeightMedium,p.danger);
+    [card addSubview:self.ruleError];
+    y += 28;
+    self.saveRule = [self button:@"ルールを保存" in:card frame:NSMakeRect(20,y,136,34)
+        tier:SSButtonTierSecondary action:^{ [weak submitRule]; }];
+    self.cancelRule = [self button:@"編集キャンセル" in:card frame:NSMakeRect(164,y,136,34)
+        tier:SSButtonTierQuiet action:^{ [weak editRule:nil]; }];
+    self.cancelRule.hidden = YES;
+    if (self.editingRule) {
+        NSDictionary *current = nil;
+        for (NSDictionary *r in rules) if ([r[@"id"] isEqual:self.editingRule]) current = r;
+        if (current) {
+            self.ruleHeading.stringValue = [@"編集中  " stringByAppendingString:current[@"name"]];
+            self.cancelRule.hidden = NO;
+        } else [self editRule:nil];
+    }
+    [self button:@"初期プリセットに戻す" in:card frame:NSMakeRect(inner-180,y,200,34)
+        tier:SSButtonTierSecondary action:^{
+            [weak changeRule:"reset" value:@""];
+            if (!weak.ruleError.stringValue.length) [weak editRule:nil];
+        }];
+    y += 58;
+    self.previewBox = [self field:@"テスト用 URL" value:self.previewBox.textField.stringValue ?: @"" in:card y:y];
+    self.previewResult = ssMakeLabel(NSMakeRect(20,y+64,inner,22),@"",14,NSFontWeightRegular,p.onSurface);
+    self.previewResult.selectable = YES;
+    self.previewResult.accessibilityLabel = @"コピー結果";
+    [card addSubview:self.previewResult];
+    self.previewBox.onInput = ^(NSString *input){
+        NSString *result = ssCleanAction("preview",input);
+        weak.previewResult.stringValue = result ?: @"";
+        weak.previewResult.toolTip = result;
+    };
+    self.previewBox.onInput(self.previewBox.textField.stringValue);
+    frame.size.height = y+106;
+    card.frame = frame;
+    return NSMaxY(frame)+24;
 }
 
 - (void)render:(NSDictionary *)vm width:(CGFloat)width palette:(SSPalette *)p {
@@ -1955,7 +2196,8 @@ static BOOL ssCancelSidebarDrag(uint64_t windowId);
         }];
     [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,194,inner-208,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_open_workspace_sheet(wid,false); }];
-    self.frame = NSMakeRect(0,0,width,y+274);
+    CGFloat bottom = [self cleanSettings:settings frame:NSMakeRect(x,y+274,w,0)];
+    self.frame = NSMakeRect(0,0,width,bottom);
     if (revealSearch || revealError) {
         [self scrollRectToVisible:NSInsetRect(self.searchBox.superview.frame,0,-12)];
     }
@@ -2014,6 +2256,8 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *forwardButton;
 @property (nonatomic, strong) SSButton *reloadStopButton;
 @property (nonatomic, strong) SSInputBoxView *addressBox;
+@property (nonatomic, strong) SSButton *addressGoButton;
+@property (nonatomic, strong) SSButton *addressCopyButton;
 @property (nonatomic, strong) SSButton *vaultButton;
 @property (nonatomic, strong) SSButton *downloadsButton;
 @property (nonatomic, strong) SSButton *hamburgerButton;
@@ -3861,7 +4105,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.dragPreview = nil;
     if (json) {
         NSData *data = [NSData dataWithBytes:json length:strlen(json)];
-        ss_rust_free_drop_preview(json);
+        ss_rust_free_string(json);
         self.dragPreview = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     }
     self.tabDropIndicatorView.hidden = !self.dragPreview;
@@ -4230,9 +4474,38 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     };
     _addressBox.onBlurUnsubmitted = ^{
         SSBrowserWindowController *s = weakSelf;
-        if (s) {
+        SSButton *go = s.addressGoButton;
+        if (!s || s.window.firstResponder == go || s.window.pendingFirstResponder == go) return;
+        NSEvent *event = NSApp.currentEvent;
+        if (event.type == NSEventTypeLeftMouseDown && event.window == s.window &&
+            NSPointInRect([go convertPoint:event.locationInWindow fromView:nil], go.bounds)) return;
+        [s.addressBox setCommittedTextValue:(s.syncedAddressText ?: @"")];
+    };
+
+    _addressGoButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _addressCopyButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _addressGoButton.leadingIcon = SSIconGo;
+    _addressCopyButton.leadingIcon = SSIconCopy;
+    _addressGoButton.toolTip = @"入力したURLへ移動";
+    _addressCopyButton.toolTip = @"URLをクリップボードにコピー";
+    for (SSButton *button in @[_addressGoButton,_addressCopyButton]) {
+        button.tier = SSButtonTierQuiet;
+        [button setAccessibilityElement:YES];
+        button.accessibilityRole = NSAccessibilityButtonRole;
+        button.accessibilityLabel = button.toolTip;
+        [_toolbarView addSubview:button];
+    }
+    _addressGoButton.onClick = ^{
+        [weakSelf.addressBox submitCurrentText];
+    };
+    _addressGoButton.onResignFocus = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s && !s.addressBox.isSubmitting) {
             [s.addressBox setCommittedTextValue:(s.syncedAddressText ?: @"")];
         }
+    };
+    _addressCopyButton.onClick = ^{
+        if (weakSelf.addressCopyButton.enabled) ss_rust_copy_address(weakSelf.windowId);
     };
 
     _vaultButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -4340,7 +4613,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     }
     [ring addObjectsFromArray:@[
         self.addTabButton, self.backButton, self.forwardButton, self.reloadStopButton,
-        self.addressBox.textField, self.vaultButton, self.downloadsButton, self.hamburgerButton
+        self.addressBox.textField, self.addressGoButton, self.addressCopyButton, self.vaultButton, self.downloadsButton, self.hamburgerButton
     ]];
     if (!self.settingsScroll.hidden && self.settingsPane) {
         ssCollectFocusableSubviews(self.settingsPane, ring);
@@ -4349,6 +4622,11 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         if (web && !web.hidden) [ring addObject:web];
     }
     ssWireClosedKeyViewLoop(ring);
+    // Keep the explicit chain stable. AppKit skips disabled controls in nextValidKeyView.
+    if (!self.addressCopyButton.enabled) {
+        self.addressGoButton.nextKeyView = self.addressCopyButton;
+        self.addressCopyButton.nextKeyView = self.vaultButton;
+    }
 }
 
 - (void)dealloc {
@@ -4802,12 +5080,19 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     NSString *addrText = [vm[@"address_text"] isKindOfClass:[NSString class]] ? vm[@"address_text"] : @"";
     self.syncedAddressText = addrText;
     self.addressBox.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_rect"]) fromView:self.rootView];
-    if (activeTabChanged || ![self.addressBox isFieldFocused]) {
+    if (activeTabChanged || (![self.addressBox isFieldFocused] && self.window.firstResponder != self.addressGoButton)) {
         [self.addressBox setCommittedTextValue:addrText];
     }
     [self.addressBox applyPalette:p];
 
     NSDictionary *vaultDict = vm[@"vault"];
+    self.addressGoButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_go_rect"]) fromView:self.rootView];
+    self.addressCopyButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_copy_rect"]) fromView:self.rootView];
+    self.addressCopyButton.enabled = [vm[@"can_copy_url"] boolValue];
+    for (SSButton *button in @[self.addressGoButton,self.addressCopyButton]) {
+        button.palette = p;
+        [button setNeedsDisplay:YES];
+    }
     self.vaultButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"vault_rect"]) fromView:self.rootView];
     self.vaultButton.palette = p;
     BOOL unlocked = [vaultDict[@"is_unlocked"] boolValue];
@@ -7601,6 +7886,9 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
         if (ctrl.overlayBackdrop.hidden && !ssCheckPageKeyViewLoop(ctrl, [vm[@"settings_open"] boolValue])) {
             return false;
         }
+        if (ctrl.addressBox.textField.nextKeyView != ctrl.addressGoButton ||
+            ctrl.addressGoButton.nextKeyView != ctrl.addressCopyButton ||
+            ctrl.addressCopyButton.nextKeyView != ctrl.vaultButton) return false;
         if (ctrl.vaultButton.nextKeyView != ctrl.downloadsButton ||
             ctrl.downloadsButton.nextKeyView != ctrl.hamburgerButton ||
             !ctrl.downloadsButton.canBecomeKeyView) return false;
@@ -7615,6 +7903,7 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
         NSDictionary<NSString *, NSView *> *controls = @{
             @"back_rect": ctrl.backButton, @"forward_rect": ctrl.forwardButton,
             @"reload_stop_rect": ctrl.reloadStopButton, @"address_rect": ctrl.addressBox,
+            @"address_go_rect": ctrl.addressGoButton, @"address_copy_rect": ctrl.addressCopyButton,
             @"vault_rect": ctrl.vaultButton, @"downloads_rect": ctrl.downloadsButton,
             @"hamburger_rect": ctrl.hamburgerButton,
             @"workspace_select_rect": ctrl.workspaceSelectButton,
@@ -7733,7 +8022,7 @@ static SSSidebarRowView *ssSidebarRow(SSBrowserWindowController *ctrl, NSString 
     return ssFindTabRowView(ctrl, uuid);
 }
 
-static NSEvent *ssSidebarKey(NSWindow *window, unichar key, unsigned short code, NSEventModifierFlags flags) {
+static NSEvent *ssSmokeKey(NSWindow *window, unichar key, unsigned short code, NSEventModifierFlags flags) {
     NSString *chars = [NSString stringWithCharacters:&key length:1];
     return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
                           timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
@@ -7746,7 +8035,7 @@ bool ss_macos_sidebar_step_row(uint64_t win_id, const char *uuid, bool header, b
         NSString *item = [NSString stringWithUTF8String:uuid];
         SSSidebarRowView *row = ssSidebarRow(ctrl, item, header);
         if (!row || ![ctrl.window makeFirstResponder:row]) return false;
-        [row keyDown:ssSidebarKey(ctrl.window, down ? NSDownArrowFunctionKey : NSUpArrowFunctionKey,
+        [row keyDown:ssSmokeKey(ctrl.window, down ? NSDownArrowFunctionKey : NSUpArrowFunctionKey,
                                   down ? 125 : 126, NSEventModifierFlagOption)];
         SSSidebarRowView *moved = ssSidebarRow(ctrl, item, header);
         return moved && ctrl.window.firstResponder == moved;
@@ -7815,7 +8104,7 @@ bool ss_macos_sidebar_drag_row(uint64_t win_id, const char *uuid, bool header, d
         }
         if (png) ok = ok && dragging && ss_macos_capture_window_png(win_id, png);
         if (cancel) {
-            BOOL handled = [ctrl.window performKeyEquivalent:ssSidebarKey(ctrl.window, 27, 53, 0)];
+            BOOL handled = [ctrl.window performKeyEquivalent:ssSmokeKey(ctrl.window, 27, 53, 0)];
             ok = ok && handled && !ctrl.isDraggingSidebarItem;
         }
         [row mouseUp:mouse(NSEventTypeLeftMouseUp, end)];
@@ -8030,6 +8319,16 @@ char *ss_macos_webview_test_context_menu_json(
     }
 }
 
+void ss_macos_dispatch_clean_sync(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ ss_rust_clean_ready(); });
+}
+
+bool ss_macos_copy_address(const char *url, const char *board) {
+    NSPasteboard *pb = ssResolvePasteboard(board);
+    [pb clearContents];
+    return [pb setString:[NSString stringWithUTF8String:url] forType:NSPasteboardTypeString];
+}
+
 void ss_macos_dispatch_update(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ ss_rust_update_ready(); });
 }
@@ -8129,6 +8428,107 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
         SSBrowserWindowController *ctrl = gWindows[@(win)];
         SSSettingsPaneView *pane = ctrl.settingsPane;
         if (!ctrl) return false;
+        NSString *input = value ? [NSString stringWithUTF8String:value] : @"";
+        if (action >= 30) {
+            switch (action) {
+                case 30: return !ctrl.addressCopyButton.enabled;
+                case 31:
+                case 42:
+                case 43:
+                case 44: {
+                    NSWindow *window = ctrl.window;
+                    NSTextField *field = ctrl.addressBox.textField;
+                    SSButton *go = ctrl.addressGoButton;
+                    NSString *original = ctrl.syncedAddressText;
+                    if (!original.length || [original isEqual:input] ||
+                        ![field.stringValue isEqual:original] || ![window makeFirstResponder:field]) return false;
+                    NSTextView *editor = (NSTextView *)field.currentEditor;
+                    if (!editor || window.firstResponder != editor) return false;
+                    [editor insertText:input replacementRange:NSMakeRange(0, editor.string.length)];
+                    if (![editor.string isEqual:input]) return false;
+                    if (action == 31) {
+                        NSPoint center = NSMakePoint(NSMidX(go.bounds), NSMidY(go.bounds));
+                        NSPoint point = [go convertPoint:center toView:nil];
+                        if ([window.contentView hitTest:point] != go) return false;
+                        // Mirror AppKit click-focus transfer without activating the background smoke window.
+                        if (![window makeFirstResponder:go] || window.firstResponder != go ||
+                            ![field.stringValue isEqual:input]) return false;
+                        NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                            location:point modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                            windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+                        NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                            location:point modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                            windowNumber:window.windowNumber context:nil eventNumber:2 clickCount:1 pressure:0];
+                        if (!down || !up) return false;
+                        [go mouseDown:down];
+                        if (!go.pressed || ![field.stringValue isEqual:input]) return false;
+                        [go mouseUp:up];
+                        return !go.pressed;
+                    }
+                    [editor keyDown:ssSmokeKey(window, '\t', 48, 0)];
+                    if (window.firstResponder != go || ![field.stringValue isEqual:input]) return false;
+                    if (action == 42) {
+                        return [window makeFirstResponder:ctrl.addressCopyButton] &&
+                               window.firstResponder == ctrl.addressCopyButton &&
+                               [field.stringValue isEqual:original];
+                    }
+                    [go keyDown:ssSmokeKey(window, action == 43 ? ' ' : '\r', action == 43 ? 49 : 36, 0)];
+                    return true;
+                }
+                case 32:
+                    if (!ctrl.addressCopyButton.enabled || ![ctrl.addressBox.textField.stringValue isEqual:input]) return false;
+                    ctrl.addressCopyButton.onClick();
+                    return !ctrl.toastView.hidden && [ctrl.addressBox.textField.stringValue isEqual:input];
+                case 33:
+                case 34: {
+                    if (!pane.cleanCard || NSWidth(pane.cleanCard.frame)>720) return false;
+                    for (NSView *item in pane.cleanCard.subviews)
+                        if (!NSContainsRect(pane.cleanCard.bounds,item.frame)) return false;
+                    CGFloat y = action == 33 ? NSMinY(pane.cleanCard.frame)-8 : NSMaxY(pane.cleanCard.frame)-NSHeight(pane.visibleRect)+8;
+                    [pane scrollPoint:NSMakePoint(0,y)];
+                    return NSIntersectsRect(pane.visibleRect,pane.cleanCard.frame);
+                }
+                case 35:
+                    pane.syncBox.textField.stringValue = input;
+                    pane.saveSync.onClick();
+                    return true;
+                case 36:
+                    if (!pane.pullSync.enabled) return false;
+                    pane.pullSync.onClick();
+                    return true;
+                case 37:
+                    pane.ruleFields[0].textField.stringValue = @"Example";
+                    pane.ruleFields[1].textField.stringValue = @"example.com";
+                    pane.ruleFields[3].textField.stringValue = @"secret";
+                    pane.modeButtons[1].onClick();
+                    pane.saveRule.onClick();
+                    return !pane.ruleError.stringValue.length;
+                case 38: {
+                    SSButton *edit = pane.ruleControls.lastObject[1];
+                    edit.onClick();
+                    if (![pane.ruleFields[0].textField.stringValue isEqual:@"Example"]) return false;
+                    pane.ruleFields[0].textField.stringValue = @"Edited";
+                    pane.saveRule.onClick();
+                    return !pane.ruleError.stringValue.length;
+                }
+                case 39: {
+                    NSButton *toggle = pane.ruleControls.lastObject[0];
+                    if (![toggle.title isEqual:@"Edited"]) return false;
+                    [toggle performClick:nil];
+                    return true;
+                }
+                case 40: {
+                    SSButton *remove = pane.ruleControls.lastObject[2];
+                    remove.onClick();
+                    return true;
+                }
+                case 41:
+                    pane.previewBox.textField.stringValue = @"https://example.com/?secret=1&keep=2";
+                    [pane.previewBox controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:pane.previewBox.textField]];
+                    return [pane.previewResult.stringValue isEqual:input];
+                default: return false;
+            }
+        }
         if (action >= 20) return ssBrowserProbe(pane, action);
         switch (action) {
             case 0: return ctrl.hamburgerButton.updateHighlight;

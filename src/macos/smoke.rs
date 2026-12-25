@@ -667,6 +667,55 @@ fn serve_mock_icon(
     false
 }
 
+fn serve_clean_rules(
+    mut stream: &std::net::TcpStream,
+    store: &Mutex<serde_json::Value>,
+    body: &[u8],
+) {
+    let Ok(mut state) = store.lock() else { return };
+    if !body.is_empty() {
+        let Ok(request) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return;
+        };
+        if request["base_revision"] != state["revision"] {
+            return;
+        }
+        state["rules"] = request["rules"].clone();
+        state["revision"] = serde_json::json!(state["revision"].as_u64().unwrap_or_default() + 1);
+    } else if state["revision"] == 6 {
+        // Simulate a newer remote snapshot for the manual pull.
+        state["revision"] = serde_json::json!(7);
+    }
+    let response = state.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        response.len()
+    );
+}
+
+fn mock_request_headers(reader: &mut impl BufRead) -> (Option<usize>, String) {
+    let mut content_length = None;
+    let mut cookie_hdr = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("cookie")
+        {
+            v.trim().clone_into(&mut cookie_hdr);
+        } else if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().ok();
+        }
+    }
+
+    (content_length, cookie_hdr)
+}
+
 fn spawn_mock_web_server(
     server_title: &'static str,
     redirect_origin: Option<&str>,
@@ -681,6 +730,9 @@ fn spawn_mock_web_server(
     let flag_bg = Arc::clone(&stop_flag);
     let observed_paths = Arc::new(Mutex::new(BTreeSet::new()));
     let hits_bg = Arc::clone(&observed_paths);
+    let clean_store = Arc::new(Mutex::new(
+        serde_json::json!({"revision":0,"updated_at":null,"rules":[]}),
+    ));
 
     thread::spawn(move || {
         while !flag_bg.load(Ordering::SeqCst) {
@@ -691,6 +743,7 @@ fn spawn_mock_web_server(
                 break;
             }
             let hits_conn = Arc::clone(&hits_bg);
+            let store = Arc::clone(&clean_store);
             let redirect = redirect.clone();
             thread::spawn(move || {
                 let Ok(cloned) = stream.try_clone() else {
@@ -705,28 +758,18 @@ fn spawn_mock_web_server(
                 if let Ok(mut set) = hits_conn.lock() {
                     set.insert(raw_target.to_owned());
                 }
-                let mut content_length = None;
-                let mut cookie_hdr = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("cookie")
-                    {
-                        v.trim().clone_into(&mut cookie_hdr);
-                    } else if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = v.trim().parse::<usize>().ok();
-                    }
-                }
-
+                let (content_length, cookie_hdr) = mock_request_headers(&mut reader);
                 if serve_mock_icon(&stream, raw_target, redirect.as_deref()) {
                     return;
                 }
 
+                if raw_target == "/api/v1/url-clean-rules" {
+                    let mut data = vec![0; content_length.unwrap_or_default().min(65536)];
+                    if reader.read_exact(&mut data).is_ok() {
+                        serve_clean_rules(&stream, &store, &data);
+                    }
+                    return;
+                }
                 let mut post = [0; 1024];
                 let body = if req_line.starts_with("POST ")
                     && let Some(len) = content_length.filter(|&n| n <= post.len())
@@ -2436,8 +2479,12 @@ fn verify_chrome(
         || toolbar != RectF::new(left, 0.0, right_width, 44.0).into()
         || page != RectF::new(left, 44.0, right_width, height - 44.0).into()
         || (vm.active_overlay == "vault_candidate_popover") != expect_candidates
-        || vm.address_rect.width < 384.0
-        || vm.address_rect.x + vm.address_rect.width >= vm.vault_rect.x
+        || vm.address_rect.width < 316.0
+        || vm.address_actions.address_go_rect != RectF::new(width - 178., 7., 30., 30.).into()
+        || vm.address_actions.address_copy_rect != RectF::new(width - 144., 7., 30., 30.).into()
+        || (vm.address_rect.x + vm.address_rect.width + 4. - vm.address_actions.address_go_rect.x)
+            .abs()
+            > f64::EPSILON
         || vm.vault_rect.x + vm.vault_rect.width >= vm.downloads_rect.x
         || vm.downloads_rect.x + vm.downloads_rect.width >= vm.hamburger_rect.x
         || vm.downloads_rect != RectF::new(width - 72.0, 7.0, 30.0, 30.0).into()
@@ -6255,6 +6302,122 @@ fn verify_default_browser(w: WindowId) -> Result<(), String> {
     settings_probe(w, 29)
 }
 
+fn verify_address_actions(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    super::ss_rust_on_menu_theme(0);
+    settings_probe(w, 30)?;
+    let cleaned = format!("{}/cookie-read?v=abc&t=42", env.origin_a);
+    let raw = format!("{}/cookie-read?v=abc&si=junk&t=42", env.origin_a);
+    let input = super::to_cstring_lossy(&raw);
+    let original = format!("{}/cookie-read?before=go", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(w, Some(&original))).unwrap_or_default(),
+    );
+    wait_until_loaded(w, 4000);
+    let tab = active_tab_of(w)?;
+    if eval_js(w, tab, "location.href") != original {
+        return Err(format!("initial address navigation failed: {original}"));
+    }
+    settings_probe_value(w, 42, &input)?;
+    if eval_js(w, tab, "location.href") != original {
+        return Err("Leaving Go submitted the pending address".into());
+    }
+    for (probe, target) in [
+        (43, format!("{}/cookie-read?key=space", env.origin_a)),
+        (44, format!("{}/cookie-read?key=return", env.origin_a)),
+        (31, raw.clone()),
+    ] {
+        settings_probe_value(w, probe, &super::to_cstring_lossy(&target))?;
+        wait_until_loaded(w, 5000);
+        if active_tab_of(w)? != tab || eval_js(w, tab, "location.href") != target {
+            return Err(format!("Go probe {probe} failed to navigate to {target}"));
+        }
+    }
+    settings_probe_value(w, 32, &input)?;
+    // SAFETY: Read the isolated smoke pasteboard on the main thread.
+    let copied =
+        take_owned_cstring(unsafe { ss_macos_read_pasteboard_string(env.pb_cstr.as_ptr()) });
+    let vm = update_view(w)?;
+    if copied.as_deref() != Some(cleaned.as_str())
+        || vm.address_text != raw
+        || eval_js(w, tab, "location.href") != raw
+        || vm.status_notice.is_none_or(|n| {
+            n.tone != StatusTone::Success || n.message != format!("URLをコピーしました: {cleaned}")
+        })
+    {
+        return Err("Copy failed or changed the active page".into());
+    }
+    capture_png(w, env, "sumi-url-copy.png")?;
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(w)).unwrap_or_default());
+    Ok(())
+}
+
+fn wait_clean(w: WindowId, revision: u64, count: usize) -> Result<(), String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(7) {
+        let clean = update_view(w)?.settings.clean;
+        if clean.sync_failed {
+            return Err(clean.sync_status);
+        }
+        if clean.sync_status == format!("同期済み（リビジョン {revision}）")
+            && clean.clean_rules.len() == count
+        {
+            return Ok(());
+        }
+    }
+    Err(format!("URL sync timeout at revision {revision}"))
+}
+
+fn verify_clean_settings(w: WindowId, env: &SmokeEnv) -> Result<(), String> {
+    settings_probe_value(w, 35, &super::to_cstring_lossy(&env.origin_a))?;
+    wait_clean(w, 1, 6)?;
+    settings_probe(w, 37)?;
+    wait_clean(w, 2, 7)?;
+    settings_probe(w, 38)?;
+    wait_clean(w, 3, 7)?;
+    settings_probe_value(w, 41, c"https://example.com/?keep=2")?;
+    settings_probe(w, 39)?;
+    wait_clean(w, 4, 7)?;
+    settings_probe_value(w, 41, c"https://example.com/?secret=1&keep=2")?;
+    settings_probe(w, 39)?;
+    wait_clean(w, 5, 7)?;
+    settings_probe(w, 40)?;
+    wait_clean(w, 6, 6)?;
+    settings_probe(w, 36)?;
+    wait_clean(w, 7, 6)?;
+    settings_probe(w, 35)?;
+    if !update_view(w)?.settings.clean.sync_url.is_empty() {
+        return Err("URL sync still connected".into());
+    }
+    Ok(())
+}
+
+fn capture_settings_cards(
+    w: WindowId,
+    env: &mut SmokeEnv,
+    name: &str,
+    suffix: &str,
+) -> Result<(), String> {
+    settings_probe(w, 17)?;
+    capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
+    settings_probe(w, 22)?;
+    capture_png(
+        w,
+        env,
+        &format!("{name}-settings-default-browser-{suffix}.png"),
+    )?;
+    settings_probe(w, 18)?;
+    capture_png(w, env, &format!("{name}-settings-bitwarden-{suffix}.png"))?;
+    for (probe, section) in [(33, "rules"), (34, "form")] {
+        settings_probe(w, probe)?;
+        capture_png(
+            w,
+            env,
+            &format!("{name}-settings-url-{section}-{suffix}.png"),
+        )?;
+    }
+    Ok(())
+}
+
 fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let windows = with_controller(AppController::open_window_ids).unwrap_or_default();
     if windows.len() < 2 {
@@ -6292,18 +6455,10 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
             }
             sync_window_ui_now(w);
             verify_chrome(w, width, height, false)?;
-            settings_probe(w, 17)?;
-            capture_png(w, env, &format!("{name}-settings-{suffix}.png"))?;
-            settings_probe(w, 22)?;
-            capture_png(
-                w,
-                env,
-                &format!("{name}-settings-default-browser-{suffix}.png"),
-            )?;
-            settings_probe(w, 18)?;
-            capture_png(w, env, &format!("{name}-settings-bitwarden-{suffix}.png"))?;
+            capture_settings_cards(w, env, name, suffix)?;
         }
     }
+    verify_clean_settings(w, env)?;
     verify_default_browser(w)?;
     // The matrix ends at the minimum window size with Settings open.
     execute_effects(
@@ -6384,6 +6539,7 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
     execute_effects(with_controller_mut(|c| c.open_new_tab(w, None)).unwrap_or_default());
     super::start_update(false);
     update_view(w)?;
+    verify_address_actions(w, env)?;
     settings_matrix(w, env)?;
     settings_probe(w, 7)?;
     if update_view(w)?.settings.error != crate::updater::UpdaterError::ChecksumMismatch.message()

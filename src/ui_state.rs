@@ -130,6 +130,8 @@ pub struct ChromeLayout {
     pub forward_button: RectF,
     pub reload_stop_button: RectF,
     pub address_bar: RectF,
+    pub address_go_button: RectF,
+    pub address_copy_button: RectF,
     pub vault_button: RectF,
     pub downloads_button: RectF,
     pub hamburger_button: RectF,
@@ -307,7 +309,19 @@ impl ChromeLayout {
             nav_size,
         );
         let addr_x = reload_stop_button.right() + group_gap;
-        let addr_w = (vault_button.x - group_gap - addr_x).max(160.0);
+        let address_copy_button = RectF::new(
+            vault_button.x - group_gap - nav_size,
+            ctrl_y,
+            nav_size,
+            nav_size,
+        );
+        let address_go_button = RectF::new(
+            address_copy_button.x - nav_gap - nav_size,
+            ctrl_y,
+            nav_size,
+            nav_size,
+        );
+        let addr_w = (address_go_button.x - nav_gap - addr_x).max(160.);
         let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
 
         let inner_sidebar_w = (sidebar_w - 1.0).max(60.0);
@@ -352,6 +366,8 @@ impl ChromeLayout {
             forward_button,
             reload_stop_button,
             address_bar,
+            address_go_button,
+            address_copy_button,
             vault_button,
             downloads_button,
             hamburger_button,
@@ -943,6 +959,8 @@ mod tests {
             layout.forward_button,
             layout.reload_stop_button,
             layout.address_bar,
+            layout.address_go_button,
+            layout.address_copy_button,
             layout.vault_button,
             layout.downloads_button,
             layout.hamburger_button,
@@ -982,8 +1000,16 @@ mod tests {
             layout.address_bar.x,
             layout.reload_stop_button.right() + 8.0
         );
-        assert_eq!(layout.address_bar.right(), layout.vault_button.x - 8.0);
-        assert!(layout.address_bar.width >= 384.0);
+        assert_eq!(layout.address_bar.right() + 4., layout.address_go_button.x);
+        assert_eq!(
+            layout.address_go_button.right() + 4.,
+            layout.address_copy_button.x
+        );
+        assert_eq!(
+            layout.address_copy_button.right() + 8.,
+            layout.vault_button.x
+        );
+        assert!(layout.address_bar.width >= 316.0);
     }
 
     #[test]
@@ -997,7 +1023,7 @@ mod tests {
         ] {
             let layout = ChromeLayout::compute(w, h, tabs);
             if (w - MIN_WINDOW_WIDTH).abs() < f64::EPSILON {
-                assert_eq!(layout.address_bar.width, 384.0);
+                assert_eq!(layout.address_bar.width, 316.0);
             }
             assert_toolbar_and_sidebar_invariants(&layout, w, h, expected_sidebar_w);
             assert!(
