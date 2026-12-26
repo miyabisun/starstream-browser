@@ -187,6 +187,10 @@ extern SSPopupSize ss_rust_popup_size(double width, double height);
 extern uint8_t ss_rust_navigation_action_policy(const char *, bool, bool, bool);
 extern uint8_t ss_rust_navigation_response_policy(const char *, bool, const char *);
 extern bool ss_rust_is_download_redirect_allowed(const char *);
+extern bool ss_rust_is_download_url_allowed(const char *);
+extern char *ss_rust_download_referer_copy(const char *, const char *);
+extern char *ss_rust_download_resolve_filename_copy(const char *, const char *);
+extern char *ss_rust_download_http_error_copy(int64_t);
 extern bool ss_rust_download_reserve_path(const char *, const char *, char *, size_t, char *, size_t);
 extern void ss_rust_download_release_path(const char *);
 extern void ss_rust_on_download_started(uint64_t, const char *);
@@ -1560,10 +1564,22 @@ static BOOL ssIsHttpOrHttpsUrlString(NSString *raw) {
     return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
 }
 
+static NSString *ssTakeRustString(char *ptr) {
+    if (!ptr) return nil;
+    NSString *value = [NSString stringWithUTF8String:ptr];
+    ss_rust_free_string(ptr);
+    return value;
+}
+
 static NSString *ssContextMenuURL(id raw) {
     NSString *url = [raw isKindOfClass:[NSString class]] ? raw : nil;
     return ssIsHttpOrHttpsUrlString(url) && ss_rust_is_navigable_url_allowed(url.UTF8String)
         ? url : nil;
+}
+
+static NSString *ssContextMenuDownloadURL(id raw) {
+    NSString *url = [raw isKindOfClass:[NSString class]] ? raw : nil;
+    return url.length > 0 && ss_rust_is_download_url_allowed(url.UTF8String) ? url : nil;
 }
 
 static void ssNormalizeMenuSeparators(NSMenu *menu) {
@@ -1590,16 +1606,38 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic) BOOL lastContextMenuWasLink;
 @property (nonatomic, copy) NSString *lastContextMenuImageURL;
 @property (nonatomic) BOOL lastContextMenuHasImage;
+@property (nonatomic, copy) NSString *lastContextMenuMediaURL;
+@property (nonatomic) BOOL lastContextMenuHasMedia;
+@property (nonatomic, strong) WKFrameInfo *lastContextMenuFrame;
+@property (nonatomic, strong) WKFrameInfo *pendingContextMenuDownloadFrame;
 @property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
 - (void)recordContextMenuMessage:(id)message;
+- (void)recordContextMenuMessage:(id)message frame:(WKFrameInfo *)frame;
 - (void)clearContextMenuCapture;
 - (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender;
 - (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
 - (void)menuOpenCapturedImageInTabStack:(NSMenuItem *)sender;
 - (void)menuOpenCapturedImageInNewTab:(NSMenuItem *)sender;
 - (void)menuCopyCapturedImageURL:(NSMenuItem *)sender;
+- (void)menuDownloadCapturedURL:(NSMenuItem *)sender;
 - (void)clearLastLeftClick;
 - (void)customizeContextMenu:(NSMenu *)menu;
+@end
+
+@interface SSDownloadRecord : NSObject
+@property (nonatomic) uint64_t windowId;
+@property (nonatomic, copy) NSString *destinationPath;
+@property (nonatomic, copy) NSString *filename;
+@property (nonatomic, strong) WKWebView *retainedWebView;
+@end
+
+@interface SSDownloadManager : NSObject <WKDownloadDelegate>
+@property (nonatomic, strong) NSMapTable<WKDownload *, SSDownloadRecord *> *active;
+@property (nonatomic) uint64_t completed;
+@property (nonatomic) uint64_t failed;
+@property (nonatomic, copy) NSString *lastPath;
++ (instancetype)sharedManager;
+- (void)track:(WKDownload *)download windowId:(uint64_t)windowId retainView:(WKWebView *)view;
 @end
 
 @interface SSWebDelegate : NSObject <WKNavigationDelegate, WKUIDelegate>
@@ -3018,19 +3056,31 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     self.lastContextMenuLinkURL = nil;
     self.lastContextMenuImageURL = nil;
     self.lastContextMenuHasImage = NO;
+    self.lastContextMenuMediaURL = nil;
+    self.lastContextMenuHasMedia = NO;
+    self.lastContextMenuFrame = nil;
+    self.pendingContextMenuDownloadFrame = nil;
     self.lastContextMenuTimestamp = 0;
 }
 
 - (void)recordContextMenuMessage:(id)message {
+    [self recordContextMenuMessage:message frame:nil];
+}
+
+- (void)recordContextMenuMessage:(id)message frame:(WKFrameInfo *)frame {
     NSDictionary *body = [message isKindOfClass:NSDictionary.class] ? message : nil;
-    NSString *link = ssContextMenuURL(body ? body[@"url"] : message);
-    NSString *image = ssContextMenuURL(body[@"imageUrl"]);
+    NSString *link = ssContextMenuDownloadURL(body ? body[@"url"] : message);
+    NSString *image = ssContextMenuDownloadURL(body[@"imageUrl"]);
+    NSString *media = ssContextMenuDownloadURL(body[@"mediaUrl"]);
     [self clearContextMenuCapture];
-    if (!link && !image) return;
+    if (!link && !image && !media) return;
     self.lastContextMenuLinkURL = link;
     self.lastContextMenuWasLink = link != nil;
     self.lastContextMenuImageURL = image;
     self.lastContextMenuHasImage = image != nil;
+    self.lastContextMenuMediaURL = media;
+    self.lastContextMenuHasMedia = media != nil;
+    self.lastContextMenuFrame = frame;
     self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
 }
 
@@ -3085,6 +3135,57 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     }
 }
 
+- (void)menuDownloadCapturedURL:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *url = ssContextMenuDownloadURL(sender.representedObject);
+    WKFrameInfo *sourceFrame = self.pendingContextMenuDownloadFrame;
+    self.pendingContextMenuDownloadFrame = nil;
+    if (!owner || !url) return;
+
+    uint64_t winId = owner.windowId;
+    if (ssIsHttpOrHttpsUrlString(url)) {
+        NSURL *nsurl = [NSURL URLWithString:url];
+        if (!nsurl) return;
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:nsurl];
+        NSString *pageUrl = (sourceFrame && sourceFrame.request.URL.absoluteString.length > 0)
+            ? sourceFrame.request.URL.absoluteString
+            : (self.URL.absoluteString ?: @"");
+        NSString *referer = ssTakeRustString(
+            ss_rust_download_referer_copy(pageUrl.UTF8String, url.UTF8String));
+        if (referer.length > 0) {
+            [request setValue:referer forHTTPHeaderField:@"Referer"];
+        }
+        [self startDownloadUsingRequest:request completionHandler:^(WKDownload *download) {
+            if (!download) return;
+            [SSDownloadManager.sharedManager track:download windowId:winId retainView:nil];
+        }];
+        return;
+    }
+
+    // Trigger blob:/data: downloads inside the document context so WebKit routes them
+    // through navigationAction:didBecomeDownload: into SSDownloadManager.
+    NSString *js =
+        @"const root = document.body || document.documentElement;"
+         "if (!root) return false;"
+         "const a = document.createElementNS('http://www.w3.org/1999/xhtml', 'a');"
+         "a.href = url;"
+         "a.setAttribute('download', '');"
+         "a.style.display = 'none';"
+         "root.appendChild(a);"
+         "try { a.click(); } finally { a.remove(); }"
+         "return true;";
+    [self callAsyncJavaScript:js
+                    arguments:@{ @"url": url }
+                      inFrame:(sourceFrame && !sourceFrame.isMainFrame) ? sourceFrame : nil
+               inContentWorld:WKContentWorld.defaultClientWorld
+            completionHandler:^(id result, NSError *error) {
+                if (error || ![result isKindOfClass:NSNumber.class] || ![(NSNumber *)result boolValue]) {
+                    SSDownloadManager.sharedManager.failed++;
+                    ss_rust_on_download_failed(winId, "download", "ダウンロードを開始できません");
+                }
+            }];
+}
+
 - (void)customizeContextMenu:(NSMenu *)menu {
     if (!menu) {
         return;
@@ -3092,21 +3193,57 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     if (self.window.appearance) {
         menu.appearance = self.window.appearance;
     }
+
+    CFAbsoluteTime age = CFAbsoluteTimeGetCurrent() - self.lastContextMenuTimestamp;
+    BOOL captureFresh = self.lastContextMenuTimestamp > 0 && age >= 0 && age < 3.0;
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *linkUrl = (captureFresh && self.lastContextMenuWasLink)
+        ? ssContextMenuDownloadURL(self.lastContextMenuLinkURL) : nil;
+    NSString *imageUrl = (captureFresh && self.lastContextMenuHasImage)
+        ? ssContextMenuDownloadURL(self.lastContextMenuImageURL) : nil;
+    NSString *mediaUrl = (captureFresh && self.lastContextMenuHasMedia)
+        ? ssContextMenuDownloadURL(self.lastContextMenuMediaURL) : nil;
+    WKFrameInfo *sourceFrame = captureFresh ? self.lastContextMenuFrame : nil;
+    [self clearContextMenuCapture];
+
+    BOOL attachedDownload = NO;
     for (NSMenuItem *item in [menu.itemArray copy]) {
         NSString *ident = item.identifier ?: @"";
         NSString *title = item.title;
         if ([ident hasSuffix:@"InNewWindow"] || [ident containsString:@"CopySubject"] ||
             [title isEqualToString:@"被写体をコピー"] || [title isEqualToString:@"Copy Subject"]) {
             [menu removeItem:item];
+            continue;
         }
+        BOOL isDownloadImage = [ident containsString:@"DownloadImage"];
+        BOOL isDownloadLink = [ident containsString:@"DownloadLinkedFile"];
+        BOOL isDownloadMedia = [ident containsString:@"DownloadMedia"] ||
+                               [ident containsString:@"DownloadVideo"] ||
+                               [ident containsString:@"DownloadAudio"];
+        if (isDownloadImage || isDownloadLink || isDownloadMedia) {
+            NSString *downloadUrl = nil;
+            if (owner) {
+                if (isDownloadImage) downloadUrl = imageUrl;
+                else if (isDownloadLink) downloadUrl = linkUrl;
+                else downloadUrl = mediaUrl;
+            }
+            if (downloadUrl) {
+                item.target = self;
+                item.action = @selector(menuDownloadCapturedURL:);
+                item.representedObject = downloadUrl;
+                item.enabled = YES;
+                attachedDownload = YES;
+            } else {
+                [menu removeItem:item];
+            }
+        }
+    }
+    if (attachedDownload && sourceFrame && !sourceFrame.isMainFrame) {
+        self.pendingContextMenuDownloadFrame = sourceFrame;
     }
     ssNormalizeMenuSeparators(menu);
 
-    CFAbsoluteTime age = CFAbsoluteTimeGetCurrent() - self.lastContextMenuTimestamp;
-    NSString *linkUrl = self.lastContextMenuWasLink ? self.lastContextMenuLinkURL : nil;
-    NSString *imageUrl = self.lastContextMenuHasImage ? self.lastContextMenuImageURL : nil;
-    [self clearContextMenuCapture];
-    if (age < 0 || age >= 3.0 || !self.contextMenuOwner || !self.contextMenuSourceTabId.length) return;
+    if (!captureFresh || !owner || !self.contextMenuSourceTabId.length) return;
 
     __block NSInteger idx = 0;
     void (^insert)(NSString *, NSString *, SEL, NSString *) =
@@ -3164,7 +3301,7 @@ static void ssHandleLinkClick(SSBrowserWindowController *owner, NSString *source
         if (popup.webView != view || ![owner.popupControllers containsObject:popup]) return;
     }
     if ([message.name isEqualToString:@"ssContextMenu"]) {
-        [view recordContextMenuMessage:message.body];
+        [view recordContextMenuMessage:message.body frame:message.frameInfo];
     } else if ([message.name isEqualToString:@"ssLinkClick"]) {
         ssHandleLinkClick(owner, view.contextMenuSourceTabId, view, message.body);
     } else if (entry) {
@@ -3211,20 +3348,7 @@ static void ssOpenDownloadsDirectory(void) {
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
 }
 
-@interface SSDownloadRecord : NSObject
-@property (nonatomic) uint64_t windowId;
-@property (nonatomic, copy) NSString *destinationPath;
-@property (nonatomic, copy) NSString *filename;
-@property (nonatomic, strong) WKWebView *retainedWebView;
-@end
 @implementation SSDownloadRecord
-@end
-
-@interface SSDownloadManager : NSObject <WKDownloadDelegate>
-@property (nonatomic, strong) NSMapTable<WKDownload *, SSDownloadRecord *> *active;
-@property (nonatomic) uint64_t completed;
-@property (nonatomic) uint64_t failed;
-@property (nonatomic, copy) NSString *lastPath;
 @end
 
 @implementation SSDownloadManager
@@ -3260,10 +3384,30 @@ static void ssOpenDownloadsDirectory(void) {
     SSDownloadRecord *record = [self.active objectForKey:download];
     if (!record) { complete(nil); return; }
     if (!suggested.length) suggested = response.suggestedFilename;
-    if (!suggested.length) suggested = response.URL.lastPathComponent;
+    if (!suggested.length && ![response.URL.scheme.lowercaseString isEqualToString:@"data"]) {
+        suggested = response.URL.lastPathComponent;
+    }
     if (!suggested.length) suggested = @"download";
+
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSInteger statusCode = ((NSHTTPURLResponse *)response).statusCode;
+        NSString *httpError = ssTakeRustString(ss_rust_download_http_error_copy((int64_t)statusCode));
+        if (httpError.length > 0) {
+            NSString *displayName = ssTakeRustString(
+                ss_rust_download_resolve_filename_copy(suggested.UTF8String, NULL)) ?: @"download";
+            [self remove:download];
+            self.failed++;
+            ss_rust_on_download_failed(record.windowId, displayName.UTF8String, httpError.UTF8String);
+            complete(nil);
+            return;
+        }
+    }
+
+    NSString *mimeType = response.MIMEType;
+    NSString *resolvedName = ssTakeRustString(ss_rust_download_resolve_filename_copy(
+        suggested.UTF8String, mimeType.length > 0 ? mimeType.UTF8String : NULL)) ?: suggested;
     char path[4096], name[256];
-    if (!ss_rust_download_reserve_path(ssDownloadsDirectory().UTF8String, suggested.UTF8String,
+    if (!ss_rust_download_reserve_path(ssDownloadsDirectory().UTF8String, resolvedName.UTF8String,
                                        path, sizeof(path), name, sizeof(name))) {
         [self remove:download];
         self.failed++;
@@ -4839,20 +4983,31 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "    } catch (_) {}"
          "    return '';"
          "  }"
+         "  function parseDownloadUrl(raw){"
+         "    if (!raw) return '';"
+         "    try {"
+         "      const parsed = new URL(raw, document.baseURI);"
+         "      if (parsed.protocol === 'http:' || parsed.protocol === 'https:' ||"
+         "          parsed.protocol === 'blob:' || parsed.protocol === 'data:') return parsed.href;"
+         "    } catch (_) {}"
+         "    return '';"
+         "  }"
          "  function eventPath(ev){"
          "    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];"
          "    return path.length ? path : [ev.target];"
          "  }"
-         "  function resolveHttpLink(ev){"
+         "  function resolveLink(ev, parser){"
          "    for (const node of eventPath(ev)) {"
          "      const tag = node?.tagName?.toUpperCase();"
          "      if (tag === 'A' || tag === 'AREA') {"
          "        const raw = extractHrefString(node);"
-         "        if (raw) return parseHttpUrl(raw);"
+         "        if (raw) return parser(raw);"
          "      }"
          "    }"
          "    return '';"
          "  }"
+         "  function resolveHttpLink(ev){ return resolveLink(ev, parseHttpUrl); }"
+         "  function resolveDownloadLink(ev){ return resolveLink(ev, parseDownloadUrl); }"
          "  function extractImageSrc(node){"
          "    const tag = node?.tagName?.toUpperCase();"
          "    if (tag === 'IMG') {"
@@ -4865,19 +5020,30 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "    }"
          "    return null;"
          "  }"
-         "  function firstImage(nodes){"
-         "    for (const node of nodes) {"
-         "      const src = extractImageSrc(node);"
-         "      if (src !== null) return parseHttpUrl(src);"
+         "  function extractMediaSrc(node){"
+         "    const tag = node?.tagName?.toUpperCase();"
+         "    if (tag === 'VIDEO' || tag === 'AUDIO') {"
+         "      const direct = node.currentSrc || node.src ||"
+         "        (typeof node.getAttribute === 'function' ? node.getAttribute('src') : '') || '';"
+         "      if (direct) return direct;"
+         "      const srcEl = typeof node.querySelector === 'function' ? node.querySelector('source[src]') : null;"
+         "      return (srcEl && (srcEl.src || srcEl.getAttribute('src'))) || '';"
          "    }"
          "    return null;"
          "  }"
-         "  function resolveHttpImage(ev){"
-         "    const image = firstImage(eventPath(ev));"
-         "    if (image !== null) return image;"
+         "  function firstMatch(nodes, extractor){"
+         "    for (const node of nodes) {"
+         "      const src = extractor(node);"
+         "      if (src !== null) return parseDownloadUrl(src);"
+         "    }"
+         "    return null;"
+         "  }"
+         "  function resolveTargetSrc(ev, extractor){"
+         "    const found = firstMatch(eventPath(ev), extractor);"
+         "    if (found !== null) return found;"
          "    if (typeof document.elementsFromPoint === 'function' &&"
          "        Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {"
-         "      return firstImage(document.elementsFromPoint(ev.clientX, ev.clientY)) || '';"
+         "      return firstMatch(document.elementsFromPoint(ev.clientX, ev.clientY), extractor) || '';"
          "    }"
          "    return '';"
          "  }"
@@ -4887,7 +5053,11 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "  }"
          "  function reportContextTarget(ev){"
          "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
-         "      window.webkit.messageHandlers.ssContextMenu.postMessage({url: resolveHttpLink(ev), imageUrl: resolveHttpImage(ev)});"
+         "      window.webkit.messageHandlers.ssContextMenu.postMessage({"
+         "        url: resolveDownloadLink(ev),"
+         "        imageUrl: resolveTargetSrc(ev, extractImageSrc),"
+         "        mediaUrl: resolveTargetSrc(ev, extractMediaSrc)"
+         "      });"
          "    }"
          "  }"
          "  window.addEventListener('mousedown', function(ev){"
@@ -8230,6 +8400,8 @@ char *ss_macos_webview_test_context_menu_json(
     uint64_t win_id,
     const char *tab_uuid,
     bool include_wk_open_link_item,
+    bool include_wk_download_image_item,
+    bool include_wk_download_link_item,
     const char *invoke_title_or_null
 ) {
     @autoreleasepool {
@@ -8267,6 +8439,16 @@ char *ss_macos_webview_test_context_menu_json(
             NSMenuItem *frameNewWin = [[NSMenuItem alloc] initWithTitle:@"フレームを新規ウインドウで開く" action:nil keyEquivalent:@""];
             frameNewWin.identifier = @"WKMenuItemIdentifierOpenFrameInNewWindow";
             [menu addItem:frameNewWin];
+        }
+        if (include_wk_download_image_item) {
+            NSMenuItem *downloadImg = [[NSMenuItem alloc] initWithTitle:@"イメージをダウンロード" action:nil keyEquivalent:@""];
+            downloadImg.identifier = @"WKMenuItemIdentifierDownloadImage";
+            [menu addItem:downloadImg];
+        }
+        if (include_wk_download_link_item) {
+            NSMenuItem *downloadLink = [[NSMenuItem alloc] initWithTitle:@"リンク先のファイルをダウンロード" action:nil keyEquivalent:@""];
+            downloadLink.identifier = @"WKMenuItemIdentifierDownloadLinkedFile";
+            [menu addItem:downloadLink];
         }
 
         for (NSString *title in @[@"被写体をコピー", @"Copy Subject"]) {

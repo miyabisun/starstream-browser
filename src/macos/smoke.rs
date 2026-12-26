@@ -401,6 +401,8 @@ fn links_hub_page_html() -> String {
     <p style="margin:0 0 10px 0;"><a id="normal-link" href="/article/2" style="color:#7fb0e5;">Spec Note #2 を開く</a></p>
     <p><a id="blank-link" href="/article/3" target="_blank">Spec Note #3 を開く</a></p>
     <div id="shadow-host" style="margin:0 0 10px 0;"></div>
+    <p style="margin:0 0 10px 0;"><a id="download-link" href="/media/linked-file.png" style="color:#7fb0e5;">Download Linked Image</a></p>
+    <p style="margin:0 0 10px 0;"><a id="missing-download-link" href="/media/missing-img.png" style="color:#97a0aa;">Missing Image Link</a></p>
     <p style="margin:0;"><a id="js-link" href="javascript:void(0)" style="color:#97a0aa;">JavaScript アクション</a></p>
     <div style="display:flex;gap:12px;margin-top:16px">
       <img id="plain-img" src="/media/sample.png" width="48" height="48">
@@ -410,12 +412,18 @@ fn links_hub_page_html() -> String {
       </div>
       <a id="img-link" href="/article/2"><img id="linked-img" src="/media/linked.png" width="48" height="48"></a>
       <img id="data-img" width="48" height="48" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+      <img id="query-img" src="/media/photo?format=png&name=large" width="48" height="48">
+      <img id="blob-img" width="48" height="48">
     </div>
   </div>
   <script>
     const host = document.getElementById("shadow-host");
     const root = host.attachShadow({ mode: "open" });
     root.innerHTML = '<a id="shadow-link" href="/article/3" style="color:#7fb0e5;"><span id="shadow-inner">Shadow Spec Note #3 を開く</span></a>';
+    const raw = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    document.getElementById("blob-img").src = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
   </script>
 </body>
 </html>"#
@@ -647,7 +655,12 @@ fn serve_mock_icon(
 
     if matches!(
         raw_target,
-        "/favicon.png" | "/media/sample.png" | "/media/overlay.png" | "/media/linked.png"
+        "/favicon.png"
+            | "/media/sample.png"
+            | "/media/overlay.png"
+            | "/media/linked.png"
+            | "/media/linked-file.png"
+            | "/media/photo?format=png&name=large"
     ) {
         let png = crate::favicon::sample_png([35, 112, 210]);
         let _ = write!(
@@ -656,6 +669,16 @@ fn serve_mock_icon(
             png.len()
         );
         let _ = stream.write_all(&png);
+        return true;
+    }
+    if raw_target == "/media/missing-img.png" {
+        let html = b"<html>Not Found</html>";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            html.len()
+        );
+        let _ = stream.write_all(html);
         return true;
     }
     if matches!(raw_target, "/missing-icon.png" | "/favicon.ico") {
@@ -4260,11 +4283,37 @@ fn phase_verify_modifier_clicks(win: WindowId, env: &mut SmokeEnv) -> Result<(),
     invoke_tab_menu_item(win, hub, "タブの固定を解除")
 }
 
+#[derive(Clone, Copy, Default)]
+struct WkContextMenuFixture {
+    open_link: bool,
+    download_image: bool,
+    download_link: bool,
+}
+
 fn dispatch_webview_right_click_and_inspect_menu(
     win_id: WindowId,
     tab_id: impl Into<Option<TabId>>,
     target_js_expr: &str,
     include_wk_open_link: bool,
+    invoke_title: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    dispatch_webview_context_menu_with_downloads(
+        win_id,
+        tab_id,
+        target_js_expr,
+        WkContextMenuFixture {
+            open_link: include_wk_open_link,
+            ..WkContextMenuFixture::default()
+        },
+        invoke_title,
+    )
+}
+
+fn dispatch_webview_context_menu_with_downloads(
+    win_id: WindowId,
+    tab_id: impl Into<Option<TabId>>,
+    target_js_expr: &str,
+    fixture: WkContextMenuFixture,
     invoke_title: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let tab_id = tab_id.into();
@@ -4297,7 +4346,9 @@ fn dispatch_webview_right_click_and_inspect_menu(
         ss_macos_webview_test_context_menu_json(
             win_id.0,
             tab_c.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
-            include_wk_open_link,
+            fixture.open_link,
+            fixture.download_image,
+            fixture.download_link,
             invoke_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         )
     })
@@ -4327,6 +4378,250 @@ fn dispatch_webview_right_click_and_inspect_menu(
     Ok(menu)
 }
 
+struct CtxDownloadsGuard;
+
+impl Drop for CtxDownloadsGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restore default downloads directory on the main thread.
+        unsafe {
+            ss_macos_set_downloads_dir_override(std::ptr::null());
+        }
+    }
+}
+
+fn wait_for_context_menu_download(
+    win: WindowId,
+    dir: &Path,
+    expected_completed: u64,
+    expected_failed: u64,
+    expected_bytes: &[u8],
+    matches_name: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    let start = Instant::now();
+    loop {
+        pump_ms(25);
+        let (stats, path) = download_stats();
+        if stats.failed != expected_failed || start.elapsed() > Duration::from_secs(8) {
+            return Err(format!("context-menu download failed: {stats:?}"));
+        }
+        if stats.completed == expected_completed && stats.active == 0 {
+            let Some(path) = path else {
+                return Err(format!("missing context-menu download path: {stats:?}"));
+            };
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| format!("invalid downloaded filename: {}", path.display()))?;
+            let notice =
+                with_controller(|c| c.build_window_view_model(win, 1280., 800.)?.status_notice)
+                    .flatten();
+            if path.parent() != Some(dir)
+                || !matches_name(name)
+                || fs::read(&path).as_deref().ok() != Some(expected_bytes)
+                || !notice
+                    .is_some_and(|n| n.tone == StatusTone::Success && n.message.contains(name))
+            {
+                return Err(format!(
+                    "context-menu download mismatch: path={}, stats={stats:?}",
+                    path.display()
+                ));
+            }
+            return Ok(name.to_owned());
+        }
+    }
+}
+
+fn wait_for_context_menu_download_failure(
+    win: WindowId,
+    dir: &Path,
+    expected_completed: u64,
+    expected_failed: u64,
+    expected_reason: &str,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        pump_ms(25);
+        let (stats, _) = download_stats();
+        if stats.completed != expected_completed || start.elapsed() > Duration::from_secs(8) {
+            return Err(format!(
+                "expected failed context-menu download ({expected_reason}): {stats:?}"
+            ));
+        }
+        if stats.failed == expected_failed && stats.active == 0 {
+            let notice =
+                with_controller(|c| c.build_window_view_model(win, 1280., 800.)?.status_notice)
+                    .flatten();
+            if !notice.is_some_and(|n| {
+                n.tone == StatusTone::Danger && n.message.contains(expected_reason)
+            }) || dir.join("missing-img.png").exists()
+            {
+                return Err(format!(
+                    "HTTP error download was not rejected cleanly: {stats:?}"
+                ));
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn verify_context_menu_download_strips_invalid(win: WindowId, hub: TabId) -> Result<(), String> {
+    for (id, open_link) in [("plain-paragraph", false), ("js-link", true)] {
+        let stripped = dispatch_webview_context_menu_with_downloads(
+            win,
+            hub,
+            &format!("document.getElementById('{id}')"),
+            WkContextMenuFixture {
+                open_link,
+                download_image: true,
+                download_link: true,
+            },
+            None,
+        )?;
+        let has_download = stripped["identifiers"].as_array().is_some_and(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|s| s.contains("DownloadImage") || s.contains("DownloadLinkedFile"))
+        });
+        if has_download {
+            return Err(format!(
+                "unallowed target {id} retained WebKit download menu items: {stripped}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_context_menu_link_downloads(
+    win: WindowId,
+    env: &SmokeEnv,
+    hub: TabId,
+    dir: &Path,
+    sample_png: &[u8],
+    counts: &mut (u64, u64),
+) -> Result<(), String> {
+    const DL_LINK: &str = "リンク先のファイルをダウンロード";
+    let link_fixture = WkContextMenuFixture {
+        open_link: true,
+        download_image: false,
+        download_link: true,
+    };
+    let link_menu = dispatch_webview_context_menu_with_downloads(
+        win,
+        hub,
+        "document.getElementById('download-link')",
+        link_fixture,
+        Some(DL_LINK),
+    )?;
+    if link_menu["urls"]["WKMenuItemIdentifierDownloadLinkedFile"]
+        != format!("{}/media/linked-file.png", env.origin_a)
+    {
+        return Err(format!("wrong download link menu URL: {link_menu}"));
+    }
+    counts.0 += 1;
+    wait_for_context_menu_download(win, dir, counts.0, counts.1, sample_png, |n| {
+        n == "linked-file.png"
+    })?;
+
+    dispatch_webview_context_menu_with_downloads(
+        win,
+        hub,
+        "document.getElementById('missing-download-link')",
+        link_fixture,
+        Some(DL_LINK),
+    )?;
+    counts.1 += 1;
+    wait_for_context_menu_download_failure(win, dir, counts.0, counts.1, "HTTP 404")
+}
+
+fn verify_context_menu_downloads(win: WindowId, env: &SmokeEnv, hub: TabId) -> Result<(), String> {
+    const DL_IMG: &str = "イメージをダウンロード";
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let img_fixture = WkContextMenuFixture {
+        open_link: false,
+        download_image: true,
+        download_link: false,
+    };
+    let dir = env
+        .temp_dir
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join("ctx-downloads");
+    let dir_c = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let _guard = CtxDownloadsGuard;
+    // SAFETY: Set an isolated directory on the main thread; the bridge copies the string.
+    unsafe {
+        ss_macos_set_downloads_dir_override(dir_c.as_ptr());
+    }
+
+    let sample_png = crate::favicon::sample_png([35, 112, 210]);
+    let tiny_png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, TINY_PNG_B64)
+        .map_err(|e| e.to_string())?;
+    let (base, _) = download_stats();
+    let mut counts = (base.completed, base.failed);
+
+    for (id, expected_url, expected_name) in [
+        (
+            "plain-img",
+            format!("{}/media/sample.png", env.origin_a),
+            "sample.png",
+        ),
+        (
+            "query-img",
+            format!("{}/media/photo?format=png&name=large", env.origin_a),
+            "photo.png",
+        ),
+    ] {
+        let menu = dispatch_webview_context_menu_with_downloads(
+            win,
+            hub,
+            &format!("document.getElementById('{id}')"),
+            img_fixture,
+            Some(DL_IMG),
+        )?;
+        if menu["urls"]["WKMenuItemIdentifierDownloadImage"] != expected_url {
+            return Err(format!("wrong download image menu URL for {id}: {menu}"));
+        }
+        counts.0 += 1;
+        wait_for_context_menu_download(win, &dir, counts.0, counts.1, &sample_png, |n| {
+            n == expected_name
+        })?;
+    }
+
+    for (id, scheme_prefix) in [
+        ("data-img", "data:image/png;base64,"),
+        ("blob-img", "blob:"),
+    ] {
+        let menu = dispatch_webview_context_menu_with_downloads(
+            win,
+            hub,
+            &format!("document.getElementById('{id}')"),
+            img_fixture,
+            Some(DL_IMG),
+        )?;
+        let url = menu["urls"]["WKMenuItemIdentifierDownloadImage"]
+            .as_str()
+            .unwrap_or_default();
+        if menu["titles"] != serde_json::json!(["再読み込み", DL_IMG])
+            || !url.starts_with(scheme_prefix)
+        {
+            return Err(format!(
+                "unexpected non-HTTP image download menu for {id}: {menu}"
+            ));
+        }
+        counts.0 += 1;
+        wait_for_context_menu_download(win, &dir, counts.0, counts.1, &tiny_png, |n| {
+            Path::new(n)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        })?;
+    }
+
+    verify_context_menu_link_downloads(win, env, hub, &dir, &sample_png, &mut counts)?;
+    verify_context_menu_download_strips_invalid(win, hub)?;
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(win)).unwrap_or_default());
+    Ok(())
+}
+
 fn verify_image_context_menu(win: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     let hub_url = format!("{}/links-hub", env.origin_a);
     execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
@@ -4338,11 +4633,12 @@ fn verify_image_context_menu(win: WindowId, env: &mut SmokeEnv) -> Result<(), St
     if eval_js(
         win,
         hub,
-        "String(document.images.length === 4 && Array.from(document.images).every(i => i.naturalWidth > 0))",
+        "String(document.images.length === 6 && Array.from(document.images).every(i => i.naturalWidth > 0))",
     ) != "true"
     {
         return Err("image fixtures did not load".into());
     }
+    verify_context_menu_downloads(win, env, hub)?;
     verify_image_actions(win, env, hub, Some(hub))?;
     execute_effects(with_controller_mut(|c| c.select_tab(win, hub)).unwrap_or_default());
     let baseline = context_counts(win)?;
@@ -4355,7 +4651,7 @@ fn verify_image_context_menu(win: WindowId, env: &mut SmokeEnv) -> Result<(), St
         wait_for_opener(
             win,
             hub,
-            "String(window.imgpop?.document.images.length === 4 && Array.from(window.imgpop.document.images).every(i => i.naturalWidth > 0))",
+            "String(window.imgpop?.document.images.length === 6 && Array.from(window.imgpop.document.images).every(i => i.naturalWidth > 0))",
             "true",
         )?;
         if baseline.1 != 0 || context_counts(win)? != (baseline.0, 1) {

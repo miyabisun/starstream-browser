@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+use url::Url;
 
 pub fn is_attachment_content_disposition(header_value: &str) -> bool {
     header_value
@@ -27,6 +28,83 @@ pub fn is_download_url_allowed(raw: &str) -> bool {
         || strip_ascii_prefix_ignore_case(raw, "blob:null/").is_some()
         || is_blob_http_url(raw)
         || is_download_redirect_url_allowed(raw)
+}
+
+pub fn download_referer_header(page_url: &str, target_url: &str) -> Option<String> {
+    let clean_page = sanitize_external_http_url(page_url).ok()?;
+    let clean_target = sanitize_external_http_url(target_url).ok()?;
+    let mut page = Url::parse(&clean_page).ok()?;
+    let target = Url::parse(&clean_target).ok()?;
+
+    let _ = page.set_username("");
+    let _ = page.set_password(None);
+    page.set_fragment(None);
+
+    if page.origin() == target.origin() {
+        return Some(page.into());
+    }
+    if page.scheme() == "https" && target.scheme() == "http" {
+        return None;
+    }
+    Some(format!("{}/", page.origin().ascii_serialization()))
+}
+
+fn mime_extension_for_download(mime_type: &str) -> Option<&'static str> {
+    let essence = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "image/jpeg" | "image/jpg" => Some(".jpg"),
+        "image/png" => Some(".png"),
+        "image/webp" => Some(".webp"),
+        "image/gif" => Some(".gif"),
+        "image/svg+xml" => Some(".svg"),
+        "image/avif" => Some(".avif"),
+        "image/bmp" | "image/x-ms-bmp" => Some(".bmp"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(".ico"),
+        "image/tiff" => Some(".tiff"),
+        "image/heic" => Some(".heic"),
+        "image/heif" => Some(".heif"),
+        "image/apng" => Some(".apng"),
+        "video/mp4" => Some(".mp4"),
+        "video/webm" => Some(".webm"),
+        "video/quicktime" => Some(".mov"),
+        "audio/mpeg" => Some(".mp3"),
+        "audio/mp4" | "audio/x-m4a" => Some(".m4a"),
+        "audio/ogg" => Some(".ogg"),
+        "audio/wav" | "audio/x-wav" => Some(".wav"),
+        "audio/webm" => Some(".weba"),
+        "audio/flac" => Some(".flac"),
+        "application/pdf" => Some(".pdf"),
+        _ => None,
+    }
+}
+
+fn has_valid_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    (1..=16).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn resolve_download_filename(suggested: &str, mime_type: Option<&str>) -> String {
+    let base = sanitize_download_filename(suggested);
+    let Some(ext) = mime_type.and_then(mime_extension_for_download) else {
+        return base;
+    };
+    if has_valid_extension(&base) {
+        return base;
+    }
+    let stem = base.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let stem = if stem.is_empty() { "download" } else { stem };
+    sanitize_download_filename(&format!("{stem}{ext}"))
+}
+
+pub fn http_download_error_reason(status_code: i64) -> Option<String> {
+    (status_code >= 400).then(|| format!("HTTP {status_code}"))
 }
 
 #[repr(u8)]
@@ -351,5 +429,156 @@ mod tests {
             failed("a", &"x".repeat(200)).len() < 150,
             "reason should fit the toast"
         );
+    }
+
+    #[test]
+    fn referer_follows_strict_origin_when_cross_origin() {
+        for (page, target, expected) in [
+            (
+                "https://user:secret@example.com/gallery/1?page=2#section",
+                "https://example.com/media/pic.jpg",
+                Some("https://example.com/gallery/1?page=2"),
+            ),
+            (
+                "https://example.com:443/a?x=1#frag",
+                "https://example.com/b.png",
+                Some("https://example.com/a?x=1"),
+            ),
+            (
+                "http://127.0.0.1:8080/links-hub?tab=1#hash",
+                "http://127.0.0.1:8080/media/photo?format=png",
+                Some("http://127.0.0.1:8080/links-hub?tab=1"),
+            ),
+            (
+                "https://user:pass@example.com/private/path?token=1#h",
+                "https://cdn.example.com/media/photo.jpg",
+                Some("https://example.com/"),
+            ),
+            (
+                "https://example.com:8443/a/b",
+                "https://cdn.example.com/img.png",
+                Some("https://example.com:8443/"),
+            ),
+            (
+                "https://example.com:8443/a/b",
+                "https://example.com:8444/img.png",
+                Some("https://example.com:8443/"),
+            ),
+            (
+                "http://example.com/page?q=1",
+                "http://cdn.example.com/img.png",
+                Some("http://example.com/"),
+            ),
+            (
+                "http://example.com/page?q=1",
+                "https://cdn.example.com/img.png",
+                Some("http://example.com/"),
+            ),
+            (
+                "https://example.com/page",
+                "http://example.com/img.png",
+                None,
+            ),
+            (
+                "https://example.com/page",
+                "http://cdn.example.com/img.png",
+                None,
+            ),
+            ("about:blank", "https://example.com/img.png", None),
+            ("file:///tmp/page.html", "https://example.com/img.png", None),
+            (
+                "blob:https://example.com/id",
+                "https://example.com/img.png",
+                None,
+            ),
+            ("data:text/html,hello", "https://example.com/img.png", None),
+            (
+                "https://example.com/page",
+                "data:image/png;base64,AA==",
+                None,
+            ),
+            (
+                "https://example.com/page",
+                "blob:https://example.com/id",
+                None,
+            ),
+            ("", "https://example.com/img.png", None),
+        ] {
+            assert_eq!(
+                download_referer_header(page, target).as_deref(),
+                expected,
+                "page={page}, target={target}"
+            );
+        }
+    }
+
+    #[test]
+    fn mime_completes_missing_or_trailing_dot_extensions_only() {
+        for (suggested, mime, expected) in [
+            ("Gxxxx", Some("image/jpeg"), "Gxxxx.jpg"),
+            ("Gxxxx", Some("IMAGE/JPEG; charset=utf-8"), "Gxxxx.jpg"),
+            ("Gxxxx", Some("image/png"), "Gxxxx.png"),
+            ("Gxxxx", Some("image/webp"), "Gxxxx.webp"),
+            ("Gxxxx", Some("image/gif"), "Gxxxx.gif"),
+            ("Gxxxx", Some("image/svg+xml"), "Gxxxx.svg"),
+            ("Gxxxx", Some("image/avif"), "Gxxxx.avif"),
+            ("Gxxxx", Some("image/bmp"), "Gxxxx.bmp"),
+            ("Gxxxx", Some("image/x-icon"), "Gxxxx.ico"),
+            ("Gxxxx", Some("image/vnd.microsoft.icon"), "Gxxxx.ico"),
+            ("Gxxxx.", Some("image/png"), "Gxxxx.png"),
+            ("Gxxxx...", Some("image/webp"), "Gxxxx.webp"),
+            ("../../evil/photo", Some("image/jpeg"), "photo.jpg"),
+            ("", Some("image/png"), "download.png"),
+            ("..", Some("image/gif"), "download.gif"),
+            ("photo.jpg", Some("image/png"), "photo.jpg"),
+            ("photo.PNG", Some("image/jpeg"), "photo.PNG"),
+            ("archive.tar.gz", Some("image/png"), "archive.tar.gz"),
+            ("README", Some("text/plain"), "README"),
+            ("Gxxxx", Some("application/octet-stream"), "Gxxxx"),
+            ("Gxxxx", None, "Gxxxx"),
+        ] {
+            assert_eq!(
+                resolve_download_filename(suggested, mime),
+                expected,
+                "suggested={suggested}, mime={mime:?}"
+            );
+        }
+
+        let long = resolve_download_filename(&"あ".repeat(100), Some("image/png"));
+        assert!(long.len() <= 220, "bounded filename length: {}", long.len());
+        assert!(
+            Path::new(&long)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "long extensionless filename should keep completed extension: {long}"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let tracker = DownloadPathRegistry::default();
+        let name = resolve_download_filename("Gxxxx", Some("image/jpeg"));
+        let (first, first_name) = tracker.reserve_download_path(temp.path(), &name).unwrap();
+        assert_eq!(first_name, "Gxxxx.jpg");
+        fs::write(&first, b"img").unwrap();
+        tracker.release_download_path(&first);
+        let (_, second_name) = tracker.reserve_download_path(temp.path(), &name).unwrap();
+        assert_eq!(second_name, "Gxxxx (1).jpg");
+    }
+
+    #[test]
+    fn http_status_error_rejects_client_and_server_errors() {
+        for ok in [-1, 0, 100, 200, 206, 302, 304, 399] {
+            assert_eq!(http_download_error_reason(ok), None, "status={ok}");
+        }
+        for (status, expected) in [
+            (400, "HTTP 400"),
+            (401, "HTTP 401"),
+            (403, "HTTP 403"),
+            (404, "HTTP 404"),
+            (500, "HTTP 500"),
+            (503, "HTTP 503"),
+        ] {
+            let reason = http_download_error_reason(status);
+            assert_eq!(reason.as_deref(), Some(expected), "status={status}");
+        }
     }
 }

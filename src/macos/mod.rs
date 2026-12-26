@@ -233,6 +233,8 @@ unsafe extern "C" {
         win_id: u64,
         tab_uuid: *const c_char,
         include_wk_open_link_item: bool,
+        include_wk_download_image_item: bool,
+        include_wk_download_link_item: bool,
         invoke_title_or_null: *const c_char,
     ) -> *mut c_char;
     pub(crate) fn ss_macos_webview_eval_js_sync(
@@ -1258,6 +1260,47 @@ pub extern "C" fn ss_rust_navigation_response_policy(
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_is_download_redirect_allowed(url: *const c_char) -> bool {
     cstr_to_str(url).is_some_and(crate::download::is_download_redirect_url_allowed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_is_download_url_allowed(url: *const c_char) -> bool {
+    cstr_to_str(url).is_some_and(crate::download::is_download_url_allowed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_download_referer_copy(
+    page_url: *const c_char,
+    target_url: *const c_char,
+) -> *mut c_char {
+    let Some(page) = cstr_to_str(page_url) else {
+        return std::ptr::null_mut();
+    };
+    let Some(target) = cstr_to_str(target_url) else {
+        return std::ptr::null_mut();
+    };
+    crate::download::download_referer_header(page, target).map_or(std::ptr::null_mut(), |referer| {
+        to_cstring_lossy(&referer).into_raw()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_download_resolve_filename_copy(
+    suggested: *const c_char,
+    mime_type: *const c_char,
+) -> *mut c_char {
+    let name = crate::download::resolve_download_filename(
+        cstr_to_str(suggested).unwrap_or_default(),
+        cstr_to_str(mime_type),
+    );
+    to_cstring_lossy(&name).into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_download_http_error_copy(status_code: i64) -> *mut c_char {
+    crate::download::http_download_error_reason(status_code)
+        .map_or(std::ptr::null_mut(), |reason| {
+            to_cstring_lossy(&reason).into_raw()
+        })
 }
 
 static DOWNLOADS: std::sync::LazyLock<crate::download::DownloadPathRegistry> =

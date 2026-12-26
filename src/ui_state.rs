@@ -844,6 +844,8 @@ pub fn macos_info_plist_xml(version: &str) -> String {
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>ローカルネットワーク上でユーザーが開いた Web サービスや管理画面に接続するために使用します。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Web ページからダウンロードしたファイルや画像をダウンロードフォルダへ保存するために使用します。</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -1240,6 +1242,15 @@ mod tests {
         assert!(
             usage.has_tag_name("string") && usage.text().unwrap().contains("ローカルネットワーク"),
             "explain LAN access"
+        );
+        let downloads_usage = value(root, "NSDownloadsFolderUsageDescription");
+        assert!(
+            downloads_usage.has_tag_name("string")
+                && downloads_usage
+                    .text()
+                    .unwrap()
+                    .contains("ダウンロードフォルダ"),
+            "explain Downloads folder access"
         );
     }
 
