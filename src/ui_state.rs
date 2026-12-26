@@ -54,6 +54,45 @@ pub enum ActiveOverlay {
     VaultCandidatePopover,
 }
 
+/// Active view mode inside `VaultManageSheet` (single-slot switching).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultManageMode {
+    #[default]
+    List,
+    Generator,
+    Editor,
+}
+
+impl VaultManageMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Generator => "generator",
+            Self::Editor => "editor",
+        }
+    }
+}
+
+/// Individual field copied from a Bitwarden login item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultCopyField {
+    Username,
+    Password,
+    Totp,
+}
+
+impl VaultCopyField {
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Username),
+            1 => Some(Self::Password),
+            2 => Some(Self::Totp),
+            _ => None,
+        }
+    }
+}
+
 impl ActiveOverlay {
     pub const fn is_modal_sheet(self) -> bool {
         matches!(

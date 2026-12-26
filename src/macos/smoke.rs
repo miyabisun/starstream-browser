@@ -60,8 +60,8 @@ use crate::{
     },
     ui_state::{ActiveOverlay, ShortcutCommand, parse_png_dimensions},
     vaultwarden::{
-        BITWARDEN_CLIENT_NAME, BITWARDEN_CLIENT_VERSION, KdfConfig, SymmetricKey, SyncCipher,
-        SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, VaultError,
+        BITWARDEN_CLIENT_NAME, BITWARDEN_CLIENT_VERSION, KdfConfig, SecretString, SymmetricKey,
+        SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, VaultError,
         VaultSessionResumeMaterial, derive_master_key, derive_master_password_hash,
         encrypt_cose_type7_utf8, encrypt_type2, stretch_master_key,
     },
@@ -198,6 +198,27 @@ pub struct VerticalTabsStacksMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct VaultGeneratorSmokeMetrics {
+    pub locked_generator_verified: bool,
+    pub right_click_generated_and_filled: bool,
+    pub toolbar_fill_avoided_current_password: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VaultCrudSmokeMetrics {
+    pub created_cipher_verified: bool,
+    pub edited_cipher_verified: bool,
+    pub deleted_cipher_verified: bool,
+    pub manual_resync_item_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VaultGeneratorCrudMetrics {
+    pub generator: VaultGeneratorSmokeMetrics,
+    pub crud: VaultCrudSmokeMetrics,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     frontmost_app_pid: i32,
     final_frontmost_app_pid: i32,
@@ -214,6 +235,7 @@ pub struct SmokeMetrics {
     pub autofill_applied: bool,
     pub origin_mismatch_blocked: bool,
     pub vault_unlocked_item_count: usize,
+    pub vault_generator_and_crud: VaultGeneratorCrudMetrics,
     pub reinit_safety: ReinitSafetyMetrics,
     pub app_launch: AppLaunchVerificationMetrics,
     pub isolation: IsolationMetrics,
@@ -385,6 +407,56 @@ fn login_page_html(portal_label: &str) -> String {
     </div>
   </div>
   <script>{LOGIN_PAGE_SCRIPT}</script>
+</body>
+</html>"#
+    )
+}
+
+fn signup_page_html() -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Starstream Account Registration</title><style>{LOGIN_PAGE_CSS}</style></head>
+<body>
+  <div class="layout">
+    <form class="card" id="signup-form" onsubmit="return false;">
+      <h1>アカウント新規登録</h1>
+      <p class="sub">パスワード生成・右クリック注入・新規登録検証フォーム</p>
+      <label for="signup-user">メールアドレス</label>
+      <input id="signup-user" name="email" type="email" autocomplete="username" value="new-user@work.example">
+      <label for="signup-old-pw">現在のパスワード</label>
+      <input id="signup-old-pw" name="current_password" type="password" autocomplete="current-password" value="Old-Untouched-1!">
+      <label for="signup-new-pw">新しいパスワード</label>
+      <input id="signup-new-pw" name="new_password" type="password" autocomplete="new-password">
+      <label for="signup-confirm-pw">確認用パスワード</label>
+      <input id="signup-confirm-pw" name="confirm_password" type="password" autocomplete="new-password">
+    </form>
+  </div>
+  <script>
+    window.__signupControlled = {{
+      username: "new-user@work.example",
+      oldPassword: "Old-Untouched-1!",
+      newPassword: "",
+      confirmPassword: "",
+      inputEvents: 0,
+      changeEvents: 0
+    }};
+    function bindSignup(id, key) {{
+      const el = document.getElementById(id);
+      el.addEventListener("input", function(e) {{
+        window.__signupControlled[key] = e.target.value;
+        window.__signupControlled.inputEvents += 1;
+      }});
+      el.addEventListener("change", function(e) {{
+        window.__signupControlled[key] = e.target.value;
+        window.__signupControlled.changeEvents += 1;
+      }});
+    }}
+    bindSignup("signup-user", "username");
+    bindSignup("signup-old-pw", "oldPassword");
+    bindSignup("signup-new-pw", "newPassword");
+    bindSignup("signup-confirm-pw", "confirmPassword");
+  </script>
 </body>
 </html>"#
     )
@@ -878,6 +950,8 @@ fn build_mock_web_response(
         (String::new(), article_page_html(idx))
     } else if raw_target.starts_with("/single-login") {
         (String::new(), login_page_html("Single Account Console"))
+    } else if raw_target.starts_with("/signup") {
+        (String::new(), signup_page_html())
     } else if let Some(mode) = raw_target.strip_prefix("/launch-verify?mode=") {
         let label = if mode.starts_with("app-bundle") {
             "Starstream.app Launch Verified"
@@ -895,7 +969,10 @@ struct MockVaultResponses {
     expected_hash: String,
     prelogin_json: String,
     token_json: String,
-    sync_json: String,
+    profile_value: serde_json::Value,
+    folders_value: serde_json::Value,
+    ciphers: Mutex<Vec<serde_json::Value>>,
+    next_cipher_id: Mutex<u64>,
 }
 
 fn build_mock_vault_responses(
@@ -944,7 +1021,7 @@ fn build_mock_vault_responses(
         "KdfIterations": 2000
     })
     .to_string();
-    let sync_json = serde_json::to_string(&SyncPayload {
+    let payload_value = serde_json::to_value(SyncPayload {
         profile: SyncProfile {
             id: Some("u-smoke".into()),
             email: email.to_owned(),
@@ -961,13 +1038,20 @@ fn build_mock_vault_responses(
         ciphers,
     })
     .map_err(|e| e.to_string())?;
+    let cipher_values = payload_value["ciphers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
 
     Ok(MockVaultResponses {
         expected_email: email.to_lowercase(),
         expected_hash,
         prelogin_json,
         token_json,
-        sync_json,
+        profile_value: payload_value["profile"].clone(),
+        folders_value: payload_value["folders"].clone(),
+        ciphers: Mutex::new(cipher_values),
+        next_cipher_id: Mutex::new(1),
     })
 }
 
@@ -1047,6 +1131,85 @@ fn smoke_token_response(body_str: &str, data: &MockVaultResponses) -> (&'static 
     }
 }
 
+fn smoke_cipher_api_response(
+    method: &str,
+    path: &str,
+    body_str: &str,
+    data: &MockVaultResponses,
+) -> (&'static str, String) {
+    let Ok(mut store) = data.ciphers.lock() else {
+        return (
+            "500 Internal Server Error",
+            r#"{"error":"lock"}"#.to_owned(),
+        );
+    };
+    if method == "GET" && path == "/api/sync" {
+        let sync = serde_json::json!({
+            "profile": data.profile_value,
+            "folders": data.folders_value,
+            "ciphers": *store,
+        });
+        return ("200 OK", sync.to_string());
+    }
+    if method == "POST" && path == "/api/ciphers" {
+        let Ok(mut created) = serde_json::from_str::<serde_json::Value>(body_str) else {
+            return ("400 Bad Request", r#"{"error":"bad_json"}"#.to_owned());
+        };
+        let next_num = data.next_cipher_id.lock().map_or(1, |mut n| {
+            let id = *n;
+            *n += 1;
+            id
+        });
+        let assigned_id = format!("cipher-smoke-created-{next_num}");
+        if let Some(obj) = created.as_object_mut() {
+            obj.insert("id".into(), serde_json::Value::String(assigned_id));
+        }
+        store.push(created.clone());
+        return ("200 OK", created.to_string());
+    }
+    if let Some(rest) = path.strip_prefix("/api/ciphers/") {
+        if let Some(id) = rest.strip_suffix("/delete")
+            && method == "PUT"
+        {
+            let before = store.len();
+            store.retain(|c| c.get("id").and_then(serde_json::Value::as_str) != Some(id));
+            return if store.len() < before {
+                ("200 OK", "{}".to_owned())
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+            };
+        }
+        if !rest.contains('/') {
+            if method == "GET" {
+                return store
+                    .iter()
+                    .find(|c| c.get("id").and_then(serde_json::Value::as_str) == Some(rest))
+                    .map_or_else(
+                        || ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+                        |c| ("200 OK", c.to_string()),
+                    );
+            }
+            if method == "PUT" {
+                let Ok(mut updated) = serde_json::from_str::<serde_json::Value>(body_str) else {
+                    return ("400 Bad Request", r#"{"error":"bad_json"}"#.to_owned());
+                };
+                if let Some(obj) = updated.as_object_mut() {
+                    obj.insert("id".into(), serde_json::Value::String(rest.to_owned()));
+                }
+                if let Some(slot) = store
+                    .iter_mut()
+                    .find(|c| c.get("id").and_then(serde_json::Value::as_str) == Some(rest))
+                {
+                    *slot = updated.clone();
+                    return ("200 OK", updated.to_string());
+                }
+                return ("404 Not Found", r#"{"error":"not_found"}"#.to_owned());
+            }
+        }
+    }
+    ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+}
+
 fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVaultResponses) {
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -1096,18 +1259,17 @@ fn handle_single_vault_http_conn(stream: &mut std::net::TcpStream, data: &MockVa
     let has_required_client_headers = client_name == BITWARDEN_CLIENT_NAME
         && client_ver == BITWARDEN_CLIENT_VERSION
         && device_type == "7";
+    let is_authorized = matches!(
+        bearer.as_str(),
+        "Bearer smoke-vault-token" | "Bearer smoke-new-access"
+    );
 
     let (status, payload) = if has_required_client_headers {
         match (method.as_str(), path.as_str()) {
             ("POST", "/identity/accounts/prelogin") => ("200 OK", data.prelogin_json.clone()),
             ("POST", "/identity/connect/token") => smoke_token_response(&body_str, data),
-            ("GET", "/api/sync")
-                if matches!(
-                    bearer.as_str(),
-                    "Bearer smoke-vault-token" | "Bearer smoke-new-access"
-                ) =>
-            {
-                ("200 OK", data.sync_json.clone())
+            (m, p) if is_authorized && (p == "/api/sync" || p.starts_with("/api/ciphers")) => {
+                smoke_cipher_api_response(m, p, &body_str, data)
             }
             _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
         }
@@ -2276,7 +2438,7 @@ fn execute_smoke_phases(
         ss_macos_window_set_content_size(win_work.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     }
 
-    let (unlocked_count, async_unlock_ok) = phase_unlock_vault(win_work, env)?;
+    let (unlocked_count, async_unlock_ok, locked_gen_ok) = phase_unlock_vault(win_work, env)?;
     verify_session_restart(win_work, env)?;
     let ws_outcome = phase_verify_workspace_isolation(win_work, env)?;
     let downloads = verify_downloads_and_button_navigation(win_work, env)?;
@@ -2288,6 +2450,8 @@ fn execute_smoke_phases(
     verify_image_context_menu(win_work, env)?;
     let vertical_tabs_and_stacks =
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
+    let vault_generator_and_crud =
+        phase_verify_vault_generator_and_crud(win_work, env, locked_gen_ok)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
 
@@ -2318,6 +2482,7 @@ fn execute_smoke_phases(
         autofill_applied,
         origin_mismatch_blocked: origin_blocked,
         vault_unlocked_item_count: unlocked_count,
+        vault_generator_and_crud,
         reinit_safety,
         app_launch,
         isolation: ws_outcome.isolation,
@@ -2434,13 +2599,112 @@ fn verify_native_two_factor_unlock_and_focus(
     Ok(saw_in_progress)
 }
 
-fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, bool), String> {
+fn vault_manage_probe(
+    win: WindowId,
+    action: u32,
+    arg1: Option<&str>,
+    arg2: Option<&str>,
+) -> Result<(), String> {
+    let c1 = arg1
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let c2 = arg2
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    sync_window_ui_now(win);
+    pump_ms(40);
+    // SAFETY: Main thread synchronous probe of the live `VaultManageSheet`.
+    let ok = unsafe {
+        super::ss_macos_vault_manage_probe(
+            win.0,
+            action,
+            c1.as_deref()
+                .map_or(std::ptr::null(), std::ffi::CStr::as_ptr),
+            c2.as_deref()
+                .map_or(std::ptr::null(), std::ffi::CStr::as_ptr),
+        )
+    };
+    if !ok {
+        return Err(format!("vault_manage_probe action={action} failed"));
+    }
+    Ok(())
+}
+
+fn wait_for_vault_crud_idle() -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if with_controller(AppController::is_vault_crud_in_progress) != Some(true) {
+            pump_ms(40);
+            return Ok(());
+        }
+        pump_ms(25);
+    }
+    Err("timed out waiting for vault CRUD operation".into())
+}
+
+fn capture_vault_manage_matrix(win: WindowId, env: &mut SmokeEnv, tag: &str) -> Result<(), String> {
+    for (theme, theme_name) in [(ThemeMode::Sumi, "sumi"), (ThemeMode::Yuki, "yuki")] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(theme)).unwrap_or_default());
+        for (w, h) in [(800, 560), (1280, 800)] {
+            // SAFETY: Resizes the live background window on the main thread.
+            unsafe {
+                ss_macos_window_set_content_size(win.0, f64::from(w), f64::from(h));
+            }
+            vault_manage_probe(win, 1, None, None)?;
+            capture_png(win, env, &format!("{theme_name}-{tag}-{w}x{h}.png"))?;
+        }
+    }
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    // SAFETY: Restore default logical window dimensions after matrix capture.
+    unsafe {
+        ss_macos_window_set_content_size(win.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    Ok(())
+}
+
+fn verify_locked_password_generator(win: WindowId, env: &mut SmokeEnv) -> Result<bool, String> {
+    execute_effects(
+        with_controller_mut(|c| c.open_vault_generator_sheet(win, false)).unwrap_or_default(),
+    );
+    let gen_pw = with_controller(|c| {
+        let vm = c.build_window_view_model(win, 1280.0, 800.0)?;
+        let manage = vm.vault_manage;
+        if vm.vault.is_unlocked || manage.mode != "generator" {
+            return None;
+        }
+        Some(manage.generator.generated_password)
+    })
+    .flatten()
+    .ok_or("locked password generator did not open in generator mode")?;
+    if gen_pw.len() != 20 {
+        return Err(format!(
+            "expected 20-char generated password, got {}",
+            gen_pw.len()
+        ));
+    }
+    capture_vault_manage_matrix(win, env, "vault-generator-locked")?;
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win)).unwrap_or_default());
+    check_saved_session(env, None)?;
+    let state = fs::read_to_string(&env.state_path).unwrap_or_default();
+    if state.contains(&gen_pw) {
+        return Err("generated password leaked into state.json".into());
+    }
+    Ok(true)
+}
+
+fn phase_unlock_vault(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<(usize, bool, bool), String> {
     let login_url = format!("{}/login", env.origin_a);
     let fx =
         with_controller_mut(|c| c.submit_address_bar(win_work, &login_url)).unwrap_or_default();
     execute_effects(fx);
     wait_until_loaded(win_work, 4_000);
     capture_vault_matrix(win_work, env, "locked")?;
+    let locked_gen_ok = verify_locked_password_generator(win_work, env)?;
 
     let fx = with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultUnlockSheet))
         .unwrap_or_default();
@@ -2476,9 +2740,14 @@ fn phase_unlock_vault(win_work: WindowId, env: &mut SmokeEnv) -> Result<(usize, 
         with_controller_mut(|c| c.open_overlay(win_work, ActiveOverlay::VaultManageSheet))
             .unwrap_or_default(),
     );
+    vault_manage_probe(win_work, 1, None, None)?;
     capture_png(win_work, env, "sumi-bitwarden-manage-sheet.png")?;
     execute_effects(with_controller_mut(|c| c.dismiss_overlay(win_work)).unwrap_or_default());
-    Ok((unlocked_count, saw_in_progress && unlocked_count == 3))
+    Ok((
+        unlocked_count,
+        saw_in_progress && unlocked_count == 3,
+        locked_gen_ok,
+    ))
 }
 
 fn verify_chrome(
@@ -5397,6 +5666,225 @@ fn phase_verify_pin_stacks_and_capture_matrix(
             shadow_dom_link_opened_in_stack: shadow_link_ok,
             non_link_and_javascript_link_omitted_stack_menu: non_link_ok,
         },
+    })
+}
+
+fn verify_password_context_menu_and_toolbar_fill(
+    win: WindowId,
+    signup_tab: TabId,
+    env: &SmokeEnv,
+) -> Result<(bool, bool), String> {
+    let menu = dispatch_webview_right_click_and_inspect_menu(
+        win,
+        signup_tab,
+        "document.getElementById('signup-new-pw')",
+        false,
+        Some("パスワードを生成して入力"),
+    )?;
+    let titles: Vec<&str> = menu["titles"]
+        .as_array()
+        .map_or_default(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect());
+    for required in [
+        "パスワードを生成して入力",
+        "Bitwarden パスワード生成…",
+        "Bitwarden に新規ログインを登録…",
+    ] {
+        if !titles.contains(&required) {
+            return Err(format!(
+                "missing password context menu item {required:?} in {titles:?}"
+            ));
+        }
+    }
+    pump_ms(180);
+    let state: serde_json::Value = serde_json::from_str(&eval_js(
+        win,
+        signup_tab,
+        "JSON.stringify(window.__signupControlled)",
+    ))
+    .map_err(|e| format!("bad signup json: {e}"))?;
+    let new_pw = state["newPassword"].as_str().unwrap_or("");
+    let confirm_pw = state["confirmPassword"].as_str().unwrap_or("");
+    let old_pw = state["oldPassword"].as_str().unwrap_or("");
+    let input_events = state["inputEvents"].as_u64().unwrap_or(0);
+    let change_events = state["changeEvents"].as_u64().unwrap_or(0);
+    // SAFETY: Read generated password copied to isolated smoke `NSPasteboard`.
+    let pasted =
+        take_owned_cstring(unsafe { ss_macos_read_pasteboard_string(env.pb_cstr.as_ptr()) })
+            .unwrap_or_default();
+    let right_click_ok = new_pw.len() == 20
+        && confirm_pw == new_pw
+        && old_pw == "Old-Untouched-1!"
+        && pasted == new_pw
+        && input_events >= 2
+        && change_events >= 2;
+    if !right_click_ok {
+        return Err(format!(
+            "right-click password generation fill failed: len={}, confirm_eq={}, old_ok={}, pasted_eq={}, events={input_events}/{change_events}",
+            new_pw.len(),
+            confirm_pw == new_pw,
+            old_pw == "Old-Untouched-1!",
+            pasted == new_pw
+        ));
+    }
+
+    // Open generator sheet from toolbar action, regenerate, and inject into page (must avoid current-password).
+    execute_effects(
+        with_controller_mut(|c| c.open_vault_generator_sheet(win, false)).unwrap_or_default(),
+    );
+    vault_manage_probe(win, 1, None, None)?;
+    execute_effects(with_controller_mut(|c| c.regenerate_password(win)).unwrap_or_default());
+    vault_manage_probe(win, 2, None, None)?;
+    pump_ms(180);
+    let state_after: serde_json::Value = serde_json::from_str(&eval_js(
+        win,
+        signup_tab,
+        "JSON.stringify(window.__signupControlled)",
+    ))
+    .map_err(|e| format!("bad signup json after toolbar fill: {e}"))?;
+    let toolbar_pw = state_after["newPassword"].as_str().unwrap_or("");
+    let toolbar_confirm = state_after["confirmPassword"].as_str().unwrap_or("");
+    let toolbar_old = state_after["oldPassword"].as_str().unwrap_or("");
+    let toolbar_ok = toolbar_pw.len() == 20
+        && toolbar_pw != new_pw
+        && toolbar_confirm == toolbar_pw
+        && toolbar_old == "Old-Untouched-1!";
+    if !toolbar_ok {
+        return Err("toolbar generator fill failed or modified current-password".into());
+    }
+    Ok((right_click_ok, toolbar_ok))
+}
+
+fn verify_vault_crud_sheet_lifecycle(
+    win: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<VaultCrudSmokeMetrics, String> {
+    // 1. Capture list mode across Sumi/Yuki x 800x560/1280x800.
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win, ActiveOverlay::VaultManageSheet))
+            .unwrap_or_default(),
+    );
+    capture_vault_manage_matrix(win, env, "vault-manage-list")?;
+
+    // 2. Create a new login item via the editor sheet.
+    execute_effects(
+        with_controller_mut(|c| c.open_vault_create_editor(win, None, None)).unwrap_or_default(),
+    );
+    capture_vault_manage_matrix(win, env, "vault-manage-editor")?;
+    vault_manage_probe(
+        win,
+        3,
+        Some("Smoke Signup Account"),
+        Some("new-user@work.example"),
+    )?;
+    vault_manage_probe(win, 4, None, None)?;
+    wait_for_vault_crud_idle()?;
+    let created_id = with_controller(|c| {
+        c.vault()
+            .items()
+            .iter()
+            .find(|it| it.name == "Smoke Signup Account")
+            .map(|it| it.cipher_id.clone())
+    })
+    .flatten()
+    .ok_or("created login cipher was not reflected in unlocked vault")?;
+
+    // 3. Edit the created login item via the editor sheet.
+    execute_effects(
+        with_controller_mut(|c| c.open_vault_edit_editor(win, &created_id)).unwrap_or_default(),
+    );
+    vault_manage_probe(win, 1, None, None)?;
+    vault_manage_probe(
+        win,
+        5,
+        Some("Smoke Signup Account Edited"),
+        Some("Edited-Smoke-Pass-99!"),
+    )?;
+    wait_for_vault_crud_idle()?;
+    let edited_ok = with_controller(|c| {
+        c.vault().item_by_id(&created_id).is_some_and(|it| {
+            it.name == "Smoke Signup Account Edited"
+                && it.password.as_ref().map(SecretString::expose_secret)
+                    == Some("Edited-Smoke-Pass-99!")
+        })
+    })
+    .unwrap_or(false);
+    if !edited_ok {
+        return Err("edited login cipher was not updated in unlocked vault".into());
+    }
+
+    // 4. Manual resync must preserve the edited item from the mock server.
+    super::ss_rust_on_vault_resync(win.0);
+    wait_for_vault_crud_idle()?;
+    let (resync_count, resync_ok) = with_controller(|c| {
+        let count = c.vault().item_count();
+        let ok = count == 4
+            && c.vault()
+                .item_by_id(&created_id)
+                .is_some_and(|it| it.name == "Smoke Signup Account Edited");
+        (count, ok)
+    })
+    .unwrap_or((0, false));
+    if !resync_ok {
+        return Err("manual vault resync did not match expected server state".into());
+    }
+
+    // 5. Move created item to trash so original 3-item fixture is restored cleanly.
+    execute_effects(
+        with_controller_mut(|c| c.open_vault_edit_editor(win, &created_id)).unwrap_or_default(),
+    );
+    vault_manage_probe(win, 6, None, None)?;
+    wait_for_vault_crud_idle()?;
+    let deleted_ok = with_controller(|c| {
+        c.vault().item_count() == 3 && c.vault().item_by_id(&created_id).is_none()
+    })
+    .unwrap_or(false);
+    if !deleted_ok {
+        return Err("deleted login cipher remained in unlocked vault".into());
+    }
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win)).unwrap_or_default());
+    Ok(VaultCrudSmokeMetrics {
+        created_cipher_verified: true,
+        edited_cipher_verified: edited_ok,
+        deleted_cipher_verified: deleted_ok,
+        manual_resync_item_count: resync_count,
+    })
+}
+
+fn phase_verify_vault_generator_and_crud(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+    locked_generator_verified: bool,
+) -> Result<VaultGeneratorCrudMetrics, String> {
+    let previous_tab = active_tab_of(win_work)?;
+    let signup_url = format!("{}/signup", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win_work, Some(&signup_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let signup_tab = active_tab_of(win_work)?;
+
+    let (right_click_ok, toolbar_ok) =
+        verify_password_context_menu_and_toolbar_fill(win_work, signup_tab, env)?;
+    let crud = verify_vault_crud_sheet_lifecycle(win_work, env)?;
+
+    execute_effects(with_controller_mut(|c| c.close_tab(win_work, signup_tab)).unwrap_or_default());
+    execute_effects(
+        with_controller_mut(|c| c.select_tab(win_work, previous_tab)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    check_saved_session(env, Some("smoke-initial-refresh"))?;
+    let state = fs::read_to_string(&env.state_path).unwrap_or_default();
+    if state.contains("Edited-Smoke-Pass-99!") {
+        return Err("edited password leaked into state.json".into());
+    }
+
+    Ok(VaultGeneratorCrudMetrics {
+        generator: VaultGeneratorSmokeMetrics {
+            locked_generator_verified,
+            right_click_generated_and_filled: right_click_ok,
+            toolbar_fill_avoided_current_password: toolbar_ok,
+        },
+        crud,
     })
 }
 

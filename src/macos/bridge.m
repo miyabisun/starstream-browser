@@ -180,6 +180,35 @@ extern void ss_rust_on_vault_unlock_submit(
 );
 extern void ss_rust_on_vault_lock_clicked(uint64_t win_id);
 extern void ss_rust_on_candidate_selected(uint64_t win_id, const char *cipher_id);
+extern void ss_rust_on_vault_crud_job_ready(uint64_t job_id);
+extern void ss_rust_on_generated_password_fill_finished(
+    uint64_t win_id,
+    const char *report_json,
+    bool copied_to_clipboard
+);
+extern void ss_rust_on_page_login_context_ready(
+    uint64_t win_id,
+    const char *context_json,
+    bool from_generator
+);
+extern bool ss_rust_is_vault_unlocked(void);
+extern char *ss_rust_first_matching_cipher_id_copy(uint64_t win_id);
+extern void ss_rust_on_vault_open_list(uint64_t win_id);
+extern void ss_rust_on_vault_open_generator(uint64_t win_id, bool use_context_target);
+extern void ss_rust_on_vault_open_create(uint64_t win_id, bool from_generator);
+extern void ss_rust_on_vault_open_edit(uint64_t win_id, const char *cipher_id);
+extern void ss_rust_on_vault_search_changed(uint64_t win_id, const char *query);
+extern void ss_rust_on_vault_gen_options_changed(uint64_t win_id, size_t length, uint8_t flags_bits);
+extern void ss_rust_on_vault_gen_regenerate(uint64_t win_id);
+extern void ss_rust_on_vault_gen_copy(uint64_t win_id);
+extern void ss_rust_on_vault_gen_fill_page(uint64_t win_id);
+extern void ss_rust_on_vault_context_generate_and_fill(uint64_t win_id);
+extern void ss_rust_on_vault_copy_field(uint64_t win_id, const char *cipher_id, uint32_t field_code);
+extern void ss_rust_on_vault_editor_generate_password(uint64_t win_id, const char *form_json);
+extern void ss_rust_on_vault_editor_toggle_pw_visible(uint64_t win_id, const char *form_json);
+extern void ss_rust_on_vault_editor_save(uint64_t win_id, const char *form_json);
+extern void ss_rust_on_vault_editor_delete(uint64_t win_id, const char *cipher_id);
+extern void ss_rust_on_vault_resync(uint64_t win_id);
 typedef struct { double width, height; } SSPopupSize;
 extern void ss_rust_on_popup_opened(uint64_t win_id, const char *opener_tab_id);
 extern void ss_rust_on_popup_closed(uint64_t win_id, const char *opener_tab_id);
@@ -265,6 +294,8 @@ enum {
     SSToolbarActionDismissNotice = 9,
     SSToolbarActionVaultLock = 13,
     SSToolbarActionSetDefaultBrowser = 14,
+    SSToolbarActionVaultCreate = 15,
+    SSToolbarActionVaultGenerator = 16,
 };
 
 // Unified 24x24 vector icon dictionary (`2px` stroke, round cap/join, `currentColor`).
@@ -988,8 +1019,13 @@ static BOOL ssIsKeyView(NSView *view) {
         NSTextField *field = (NSTextField *)view;
         return field.editable && field.enabled;
     }
+    if ([view isKindOfClass:NSTextView.class]) {
+        NSTextView *tv = (NSTextView *)view;
+        return tv.isEditable;
+    }
     // Keep explicit links independent of the system keyboard navigation preference.
     if ([view isKindOfClass:NSButton.class]) return ((NSButton *)view).enabled;
+    if ([view isKindOfClass:NSSlider.class]) return ((NSSlider *)view).enabled;
     if ([view isKindOfClass:WKWebView.class]) return YES;
     return view.canBecomeKeyView;
 }
@@ -1227,6 +1263,135 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 
     if (focused) {
         // DESIGN.md: single gapless 2px primary border on input fields (no double outer ring).
+        NSRect strokeRect = NSInsetRect(self.bounds, 1.0, 1.0);
+        NSBezierPath *focusBorder = [NSBezierPath bezierPathWithRoundedRect:strokeRect xRadius:6.0 yRadius:6.0];
+        focusBorder.lineWidth = 2.0;
+        [p.primary setStroke];
+        [focusBorder stroke];
+    } else {
+        fillPath.lineWidth = 1.0;
+        [p.borderControl setStroke];
+        [fillPath stroke];
+    }
+}
+@end
+
+// --- Multiline input container for multiple URIs (`surface-sunken`, Tab moves focus, Escape dismisses) ---
+@interface SSTabbingTextView : NSTextView
+@property (nonatomic, copy) void (^onEscape)(void);
+@property (nonatomic, copy) void (^onFocusChanged)(void);
+@end
+
+@implementation SSTabbingTextView
+- (BOOL)becomeFirstResponder {
+    BOOL ok = [super becomeFirstResponder];
+    if (ok && self.onFocusChanged) self.onFocusChanged();
+    return ok;
+}
+- (BOOL)resignFirstResponder {
+    BOOL ok = [super resignFirstResponder];
+    if (ok && self.onFocusChanged) self.onFocusChanged();
+    return ok;
+}
+- (void)insertTab:(id)sender {
+    (void)sender;
+    [self.window selectKeyViewFollowingView:self];
+}
+- (void)insertBacktab:(id)sender {
+    (void)sender;
+    [self.window selectKeyViewPrecedingView:self];
+}
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    if (self.onEscape) {
+        self.onEscape();
+    } else {
+        [self.window makeFirstResponder:nil];
+    }
+}
+@end
+
+@interface SSMultilineInputBoxView : NSView
+@property (nonatomic, strong, readonly) NSScrollView *scrollView;
+@property (nonatomic, strong, readonly) SSTabbingTextView *textView;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, copy) void (^onEscape)(void);
+- (void)applyPalette:(SSPalette *)palette;
+- (BOOL)isFieldFocused;
+@end
+
+@implementation SSMultilineInputBoxView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        NSRect inner = NSInsetRect(self.bounds, 6.0, 5.0);
+        _scrollView = [[NSScrollView alloc] initWithFrame:inner];
+        _scrollView.drawsBackground = NO;
+        _scrollView.borderType = NSNoBorder;
+        _scrollView.hasVerticalScroller = YES;
+        _scrollView.hasHorizontalScroller = NO;
+        _scrollView.autohidesScrollers = YES;
+        _scrollView.scrollerStyle = NSScrollerStyleOverlay;
+
+        _textView = [[SSTabbingTextView alloc] initWithFrame:NSMakeRect(0.0, 0.0, MAX(20.0, inner.size.width), MAX(20.0, inner.size.height))];
+        _textView.drawsBackground = NO;
+        _textView.richText = NO;
+        _textView.automaticQuoteSubstitutionEnabled = NO;
+        _textView.automaticDashSubstitutionEnabled = NO;
+        _textView.automaticSpellingCorrectionEnabled = NO;
+        _textView.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightRegular];
+        _textView.verticallyResizable = YES;
+        _textView.horizontallyResizable = NO;
+        _textView.textContainerInset = NSMakeSize(2.0, 2.0);
+        _textView.textContainer.widthTracksTextView = YES;
+        __weak SSMultilineInputBoxView *weakSelf = self;
+        _textView.onFocusChanged = ^{
+            [weakSelf setNeedsDisplay:YES];
+        };
+        _textView.onEscape = ^{
+            if (weakSelf.onEscape) weakSelf.onEscape();
+        };
+        _scrollView.documentView = _textView;
+        [self addSubview:_scrollView];
+    }
+    return self;
+}
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (BOOL)isFieldFocused {
+    return self.window && self.window.firstResponder == _textView;
+}
+
+- (void)applyPalette:(SSPalette *)palette {
+    self.palette = palette;
+    if (!palette) return;
+    _textView.textColor = palette.onSurface;
+    _textView.insertionPointColor = palette.primary;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (_textView.isEditable) {
+        [self.window makeFirstResponder:_textView];
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    SSPalette *p = self.palette;
+    if (!p) return;
+    BOOL focused = [self isFieldFocused];
+    NSRect fillRect = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *fillPath = [NSBezierPath bezierPathWithRoundedRect:fillRect xRadius:6.0 yRadius:6.0];
+    [p.surfaceSunken setFill];
+    [fillPath fill];
+    if (focused) {
         NSRect strokeRect = NSInsetRect(self.bounds, 1.0, 1.0);
         NSBezierPath *focusBorder = [NSBezierPath bezierPathWithRoundedRect:strokeRect xRadius:6.0 yRadius:6.0];
         focusBorder.lineWidth = 2.0;
@@ -1608,6 +1773,7 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic) BOOL lastContextMenuHasImage;
 @property (nonatomic, copy) NSString *lastContextMenuMediaURL;
 @property (nonatomic) BOOL lastContextMenuHasMedia;
+@property (nonatomic) BOOL lastContextMenuIsPasswordField;
 @property (nonatomic, strong) WKFrameInfo *lastContextMenuFrame;
 @property (nonatomic, strong) WKFrameInfo *pendingContextMenuDownloadFrame;
 @property (nonatomic) CFAbsoluteTime lastContextMenuTimestamp;
@@ -1620,6 +1786,10 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 - (void)menuOpenCapturedImageInNewTab:(NSMenuItem *)sender;
 - (void)menuCopyCapturedImageURL:(NSMenuItem *)sender;
 - (void)menuDownloadCapturedURL:(NSMenuItem *)sender;
+- (void)menuVaultGenerateAndFill:(NSMenuItem *)sender;
+- (void)menuVaultOpenGeneratorFromContext:(NSMenuItem *)sender;
+- (void)menuVaultCreateLoginFromContext:(NSMenuItem *)sender;
+- (void)menuVaultEditMatchingLogin:(NSMenuItem *)sender;
 - (void)clearLastLeftClick;
 - (void)customizeContextMenu:(NSMenu *)menu;
 @end
@@ -2325,6 +2495,26 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSInputBoxView *vaultPasswordInput;
 @property (nonatomic, strong) SSInputBoxView *vaultTwoFactorInput;
 @property (nonatomic, copy) NSString *cachedCustomServerDraft;
+@property (nonatomic, strong) SSInputBoxView *vaultSearchInput;
+@property (nonatomic, strong) SSInputBoxView *vaultGenLengthInput;
+@property (nonatomic, strong) NSSlider *vaultGenLengthSlider;
+@property (nonatomic, strong) NSArray<NSButton *> *vaultGenCheckboxes;
+@property (nonatomic, strong) NSTextField *vaultGenDisplayLabel;
+@property (nonatomic, strong) SSButton *vaultGenPrimaryButton;
+@property (nonatomic, strong) SSInputBoxView *vaultEditorNameInput;
+@property (nonatomic, strong) SSInputBoxView *vaultEditorUserInput;
+@property (nonatomic, strong) SSInputBoxView *vaultEditorPasswordInput;
+@property (nonatomic, strong) SSInputBoxView *vaultEditorTotpInput;
+@property (nonatomic, strong) SSMultilineInputBoxView *vaultEditorUrisInput;
+@property (nonatomic, strong) NSPopUpButton *vaultEditorFolderPopup;
+@property (nonatomic, copy) NSString *vaultEditorCipherId;
+@property (nonatomic, copy) NSArray<NSString *> *vaultEditorFolderIds;
+@property (nonatomic) uint64_t vaultEditorLastRevision;
+@property (nonatomic, copy) NSString *vaultManageLastMode;
+@property (nonatomic, strong) NSArray<NSView *> *vaultManageKeyLoopViews;
+@property (nonatomic, strong) SSButton *vaultEditorSaveButton;
+@property (nonatomic, strong) SSButton *vaultEditorDeleteButton;
+@property (nonatomic, strong) SSButton *vaultEditorGenButton;
 @property (nonatomic) BOOL suppressCloseCallback;
 
 - (instancetype)initWithWindowId:(uint64_t)winId
@@ -3058,6 +3248,7 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     self.lastContextMenuHasImage = NO;
     self.lastContextMenuMediaURL = nil;
     self.lastContextMenuHasMedia = NO;
+    self.lastContextMenuIsPasswordField = NO;
     self.lastContextMenuFrame = nil;
     self.pendingContextMenuDownloadFrame = nil;
     self.lastContextMenuTimestamp = 0;
@@ -3072,14 +3263,18 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     NSString *link = ssContextMenuDownloadURL(body ? body[@"url"] : message);
     NSString *image = ssContextMenuDownloadURL(body[@"imageUrl"]);
     NSString *media = ssContextMenuDownloadURL(body[@"mediaUrl"]);
+    BOOL isMainFrame = (frame == nil || frame.isMainFrame);
+    BOOL isPwField = isMainFrame && [body[@"isPasswordField"] boolValue] &&
+                     ssIsHttpOrHttpsUrlString(self.URL.absoluteString);
     [self clearContextMenuCapture];
-    if (!link && !image && !media) return;
+    if (!link && !image && !media && !isPwField) return;
     self.lastContextMenuLinkURL = link;
     self.lastContextMenuWasLink = link != nil;
     self.lastContextMenuImageURL = image;
     self.lastContextMenuHasImage = image != nil;
     self.lastContextMenuMediaURL = media;
     self.lastContextMenuHasMedia = media != nil;
+    self.lastContextMenuIsPasswordField = isPwField;
     self.lastContextMenuFrame = frame;
     self.lastContextMenuTimestamp = CFAbsoluteTimeGetCurrent();
 }
@@ -3186,6 +3381,38 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
             }];
 }
 
+- (void)menuVaultGenerateAndFill:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    if (owner) {
+        ss_rust_on_vault_context_generate_and_fill(owner.windowId);
+    }
+}
+
+- (void)menuVaultOpenGeneratorFromContext:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    if (owner) {
+        ss_rust_on_vault_open_generator(owner.windowId, true);
+    }
+}
+
+- (void)menuVaultCreateLoginFromContext:(NSMenuItem *)sender {
+    (void)sender;
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    if (owner) {
+        ss_rust_on_vault_open_create(owner.windowId, false);
+    }
+}
+
+- (void)menuVaultEditMatchingLogin:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSString *cid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : nil;
+    if (owner && cid.length > 0) {
+        ss_rust_on_vault_open_edit(owner.windowId, cid.UTF8String);
+    }
+}
+
 - (void)customizeContextMenu:(NSMenu *)menu {
     if (!menu) {
         return;
@@ -3203,6 +3430,7 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
         ? ssContextMenuDownloadURL(self.lastContextMenuImageURL) : nil;
     NSString *mediaUrl = (captureFresh && self.lastContextMenuHasMedia)
         ? ssContextMenuDownloadURL(self.lastContextMenuMediaURL) : nil;
+    BOOL isPasswordField = (captureFresh && self.lastContextMenuIsPasswordField);
     WKFrameInfo *sourceFrame = captureFresh ? self.lastContextMenuFrame : nil;
     [self clearContextMenuCapture];
 
@@ -3246,15 +3474,31 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     if (!captureFresh || !owner || !self.contextMenuSourceTabId.length) return;
 
     __block NSInteger idx = 0;
-    void (^insert)(NSString *, NSString *, SEL, NSString *) =
-        ^(NSString *title, NSString *identifier, SEL action, NSString *url) {
+    void (^insert)(NSString *, NSString *, SEL, id) =
+        ^(NSString *title, NSString *identifier, SEL action, id repObj) {
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
             item.identifier = identifier;
             item.target = self;
-            item.representedObject = url;
+            item.representedObject = repObj;
             [menu insertItem:item atIndex:idx++];
         };
+    if (isPasswordField && self.ssEntry) {
+        insert(@"パスワードを生成して入力", @"SSMenuItemVaultGenerateAndFill",
+               @selector(menuVaultGenerateAndFill:), nil);
+        insert(@"Bitwarden パスワード生成…", @"SSMenuItemVaultOpenGenerator",
+               @selector(menuVaultOpenGeneratorFromContext:), nil);
+        insert(@"Bitwarden に新規ログインを登録…", @"SSMenuItemVaultCreateLogin",
+               @selector(menuVaultCreateLoginFromContext:), nil);
+        if (ss_rust_is_vault_unlocked()) {
+            NSString *matchId = ssTakeRustString(ss_rust_first_matching_cipher_id_copy(owner.windowId));
+            if (matchId.length > 0) {
+                insert(@"ログイン情報を編集…", @"SSMenuItemVaultEditLogin",
+                       @selector(menuVaultEditMatchingLogin:), matchId);
+            }
+        }
+    }
     if (ssContextMenuURL(linkUrl)) {
+        if (idx > 0) [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
         insert(@"新しいタブで開く", @"SSMenuItemOpenLinkInNewTab",
                @selector(menuOpenCapturedLinkInNewTab:), linkUrl);
         insert(@"タブスタックで開く", @"SSMenuItemOpenLinkInTabStack",
@@ -4344,7 +4588,93 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
 }
 
 - (void)vaultMenuAction:(NSMenuItem *)sender {
-    ss_rust_on_toolbar_action(self.windowId, (uint32_t)sender.tag);
+    if (sender.tag == SSToolbarActionVaultCreate) {
+        ss_rust_on_vault_open_create(self.windowId, false);
+    } else if (sender.tag == SSToolbarActionVaultGenerator) {
+        ss_rust_on_vault_open_generator(self.windowId, false);
+    } else {
+        ss_rust_on_toolbar_action(self.windowId, (uint32_t)sender.tag);
+    }
+}
+
+- (void)vaultCopyMenuAction:(NSMenuItem *)sender {
+    NSDictionary *info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+    NSString *cid = info[@"cipher_id"];
+    NSNumber *field = info[@"field"];
+    if ([cid isKindOfClass:NSString.class] && cid.length > 0 && [field isKindOfClass:NSNumber.class]) {
+        ss_rust_on_vault_copy_field(self.windowId, cid.UTF8String, field.unsignedIntValue);
+    }
+}
+
+- (NSMenu *)buildVaultCopyMenuForCipherId:(NSString *)cipherId
+                              hasUsername:(BOOL)hasUsername
+                              hasPassword:(BOOL)hasPassword
+                                  hasTotp:(BOOL)hasTotp {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"コピー"];
+    menu.autoenablesItems = NO;
+    if (self.window.appearance) {
+        menu.appearance = self.window.appearance;
+    }
+    void (^addCopy)(NSString *, uint32_t, BOOL) = ^(NSString *title, uint32_t fieldCode, BOOL enabled) {
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(vaultCopyMenuAction:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = @{ @"cipher_id": cipherId ?: @"", @"field": @(fieldCode) };
+        item.enabled = enabled;
+    };
+    addCopy(@"ユーザー名をコピー", 0, hasUsername);
+    addCopy(@"パスワードをコピー", 1, hasPassword);
+    addCopy(@"TOTP をコピー", 2, hasTotp);
+    return menu;
+}
+
+- (NSString *)currentVaultEditorFormJson {
+    NSString *folderId = @"";
+    if (self.vaultEditorFolderPopup && self.vaultEditorFolderIds.count > 0) {
+        NSInteger idx = self.vaultEditorFolderPopup.indexOfSelectedItem;
+        if (idx >= 0 && (NSUInteger)idx < self.vaultEditorFolderIds.count) {
+            folderId = self.vaultEditorFolderIds[(NSUInteger)idx];
+        }
+    }
+    NSDictionary *dict = @{
+        @"cipher_id": self.vaultEditorCipherId ?: @"",
+        @"name": self.vaultEditorNameInput ? (self.vaultEditorNameInput.textField.stringValue ?: @"") : @"",
+        @"username": self.vaultEditorUserInput ? (self.vaultEditorUserInput.textField.stringValue ?: @"") : @"",
+        @"password": self.vaultEditorPasswordInput ? (self.vaultEditorPasswordInput.textField.stringValue ?: @"") : @"",
+        @"totp": self.vaultEditorTotpInput ? (self.vaultEditorTotpInput.textField.stringValue ?: @"") : @"",
+        @"uris_text": self.vaultEditorUrisInput ? (self.vaultEditorUrisInput.textView.string ?: @"") : @"",
+        @"folder_id": folderId ?: @"",
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:NULL];
+    if (!data) return @"{}";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"{}";
+}
+
+- (void)emitVaultGenOptionsFromControls {
+    NSInteger len = self.vaultGenLengthSlider ? (NSInteger)llround(self.vaultGenLengthSlider.doubleValue) : 20;
+    if (self.vaultGenLengthInput) {
+        NSInteger typed = self.vaultGenLengthInput.textField.integerValue;
+        if (typed > 0) len = typed;
+    }
+    uint8_t bits = 0;
+    for (NSUInteger i = 0; i < self.vaultGenCheckboxes.count && i < 5; i++) {
+        if (self.vaultGenCheckboxes[i].state == NSControlStateValueOn) {
+            bits |= (uint8_t)(1u << i);
+        }
+    }
+    ss_rust_on_vault_gen_options_changed(self.windowId, (size_t)MAX(0, len), bits);
+}
+
+- (void)vaultGenCheckboxToggled:(NSButton *)sender {
+    (void)sender;
+    [self emitVaultGenOptionsFromControls];
+}
+
+- (void)vaultGenSliderChanged:(NSSlider *)sender {
+    NSInteger len = (NSInteger)llround(sender.doubleValue);
+    if (self.vaultGenLengthInput) {
+        self.vaultGenLengthInput.textField.stringValue = [NSString stringWithFormat:@"%ld", (long)len];
+    }
+    [self emitVaultGenOptionsFromControls];
 }
 
 - (void)ctxTogglePin:(NSMenuItem *)sender {
@@ -5051,12 +5381,24 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "    return ev.isTrusted === true && ev.button === 0 && ev.shiftKey"
          "      && !ev.metaKey && !ev.ctrlKey && !ev.altKey;"
          "  }"
+         "  function resolvePasswordInput(ev){"
+         "    for (const node of eventPath(ev)) {"
+         "      if (node && node.tagName && node.tagName.toUpperCase() === 'INPUT') {"
+         "        const t = (node.type || '').toLowerCase();"
+         "        if (t === 'password' && !node.disabled && !node.readOnly) return node;"
+         "      }"
+         "    }"
+         "    return null;"
+         "  }"
          "  function reportContextTarget(ev){"
+         "    const pwEl = (window === window.top) ? resolvePasswordInput(ev) : null;"
+         "    window.__ssContextPasswordTarget = pwEl;"
          "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
          "      window.webkit.messageHandlers.ssContextMenu.postMessage({"
          "        url: resolveDownloadLink(ev),"
          "        imageUrl: resolveTargetSrc(ev, extractImageSrc),"
-         "        mediaUrl: resolveTargetSrc(ev, extractMediaSrc)"
+         "        mediaUrl: resolveTargetSrc(ev, extractMediaSrc),"
+         "        isPasswordField: pwEl !== null"
          "      });"
          "    }"
          "  }"
@@ -5272,14 +5614,34 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.vaultButton.toolTip = vaultDict[@"tooltip"];
     self.vaultButton.accessibilityLabel = vaultDict[@"accessibility_label"];
     NSMenu *vaultMenu = [[NSMenu alloc] initWithTitle:@"Bitwarden"];
-    NSMenuItem *first = [vaultMenu addItemWithTitle:unlocked ? @"Bitwarden 管理・接続設定" : @"Bitwarden を解錠 (Cmd+Shift+L)"
-                                             action:@selector(vaultMenuAction:) keyEquivalent:@""];
-    first.target = self;
-    first.tag = unlocked ? SSToolbarActionVaultManage : SSToolbarActionVaultPrimary;
-    NSMenuItem *second = [vaultMenu addItemWithTitle:unlocked ? @"今すぐ施錠 (Cmd+Option+L)" : @"Bitwarden 接続設定"
-                                              action:@selector(vaultMenuAction:) keyEquivalent:@""];
-    second.target = self;
-    second.tag = unlocked ? SSToolbarActionVaultLock : SSToolbarActionVaultManage;
+    if (unlocked) {
+        NSMenuItem *mList = [vaultMenu addItemWithTitle:@"Bitwarden 保管庫・検索…"
+                                                 action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mList.target = self;
+        mList.tag = SSToolbarActionVaultManage;
+        NSMenuItem *mCreate = [vaultMenu addItemWithTitle:@"新規ログインを登録…"
+                                                   action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mCreate.target = self;
+        mCreate.tag = SSToolbarActionVaultCreate;
+        NSMenuItem *mGen = [vaultMenu addItemWithTitle:@"パスワードを生成…"
+                                                action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mGen.target = self;
+        mGen.tag = SSToolbarActionVaultGenerator;
+        [vaultMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *mLock = [vaultMenu addItemWithTitle:@"今すぐ施錠 (Cmd+Option+L)"
+                                                 action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mLock.target = self;
+        mLock.tag = SSToolbarActionVaultLock;
+    } else {
+        NSMenuItem *mUnlock = [vaultMenu addItemWithTitle:@"Bitwarden を解錠… (Cmd+Shift+L)"
+                                                   action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mUnlock.target = self;
+        mUnlock.tag = SSToolbarActionVaultPrimary;
+        NSMenuItem *mGen = [vaultMenu addItemWithTitle:@"パスワードを生成…"
+                                                action:@selector(vaultMenuAction:) keyEquivalent:@""];
+        mGen.target = self;
+        mGen.tag = SSToolbarActionVaultGenerator;
+    }
     self.vaultButton.menu = vaultMenu;
     [self.vaultButton setNeedsDisplay:YES];
 
@@ -5522,9 +5884,26 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         sigObj[@"unlocking"] = vd[@"is_unlocking"] ?: @NO;
     } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
         NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+        NSDictionary *md = [vm[@"vault_manage"] isKindOfClass:[NSDictionary class]] ? vm[@"vault_manage"] : @{};
+        sigObj[@"unlocked"] = vd[@"is_unlocked"] ?: @NO;
         sigObj[@"server"] = vd[@"server_url"] ?: @"";
         sigObj[@"email"] = vd[@"email"] ?: @"";
         sigObj[@"count"] = vd[@"item_count"] ?: @0;
+        sigObj[@"mode"] = md[@"mode"] ?: @"list";
+        sigObj[@"busy"] = md[@"busy"] ?: @NO;
+        sigObj[@"can_fill"] = md[@"can_fill_page_password"] ?: @NO;
+        sigObj[@"folders"] = md[@"folders"] ?: @[];
+        if ([md[@"mode"] isEqualToString:@"list"]) {
+            sigObj[@"items"] = md[@"items"] ?: @[];
+            sigObj[@"search"] = md[@"search_query"] ?: @"";
+        } else if ([md[@"mode"] isEqualToString:@"generator"]) {
+            sigObj[@"gen"] = md[@"generator"] ?: @{};
+        } else if ([md[@"mode"] isEqualToString:@"editor"]) {
+            NSDictionary *ed = [md[@"editor"] isKindOfClass:[NSDictionary class]] ? md[@"editor"] : @{};
+            sigObj[@"ed_rev"] = ed[@"revision"] ?: @0;
+            sigObj[@"ed_edit"] = ed[@"is_edit"] ?: @NO;
+            sigObj[@"ed_show"] = ed[@"show_password"] ?: @NO;
+        }
     } else if ([overlay isEqualToString:@"vault_candidate_popover"]) {
         sigObj[@"vault_rect"] = vm[@"vault_rect"] ?: @{};
         sigObj[@"candidates"] = vm[@"candidates"] ?: @[];
@@ -5544,6 +5923,13 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     if ([self.vaultEmailInput isFieldFocused]) return @"vault_email";
     if ([self.vaultPasswordInput isFieldFocused]) return @"vault_pw";
     if ([self.vaultTwoFactorInput isFieldFocused]) return @"vault_2fa";
+    if ([self.vaultSearchInput isFieldFocused]) return @"vault_search";
+    if ([self.vaultGenLengthInput isFieldFocused]) return @"vault_gen_len";
+    if ([self.vaultEditorNameInput isFieldFocused]) return @"vault_ed_name";
+    if ([self.vaultEditorUserInput isFieldFocused]) return @"vault_ed_user";
+    if ([self.vaultEditorPasswordInput isFieldFocused]) return @"vault_ed_pw";
+    if ([self.vaultEditorTotpInput isFieldFocused]) return @"vault_ed_totp";
+    if ([self.vaultEditorUrisInput isFieldFocused]) return @"vault_ed_uris";
     return nil;
 }
 
@@ -5560,9 +5946,46 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [self.window makeFirstResponder:self.vaultPasswordInput.textField];
     } else if ([focusKey isEqualToString:@"vault_2fa"] && self.vaultTwoFactorInput) {
         [self.window makeFirstResponder:self.vaultTwoFactorInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_search"] && self.vaultSearchInput) {
+        [self.window makeFirstResponder:self.vaultSearchInput.textField];
+        NSText *ed = [self.vaultSearchInput.textField currentEditor];
+        if (ed) [ed setSelectedRange:NSMakeRange(ed.string.length, 0)];
+    } else if ([focusKey isEqualToString:@"vault_gen_len"] && self.vaultGenLengthInput) {
+        [self.window makeFirstResponder:self.vaultGenLengthInput.textField];
+        NSText *ed = [self.vaultGenLengthInput.textField currentEditor];
+        if (ed) [ed setSelectedRange:NSMakeRange(ed.string.length, 0)];
+    } else if ([focusKey isEqualToString:@"vault_ed_name"] && self.vaultEditorNameInput) {
+        [self.window makeFirstResponder:self.vaultEditorNameInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_ed_user"] && self.vaultEditorUserInput) {
+        [self.window makeFirstResponder:self.vaultEditorUserInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_ed_pw"] && self.vaultEditorPasswordInput) {
+        [self.window makeFirstResponder:self.vaultEditorPasswordInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_ed_totp"] && self.vaultEditorTotpInput) {
+        [self.window makeFirstResponder:self.vaultEditorTotpInput.textField];
+    } else if ([focusKey isEqualToString:@"vault_ed_uris"] && self.vaultEditorUrisInput) {
+        [self.window makeFirstResponder:self.vaultEditorUrisInput.textView];
     } else if (isInitialOpen && self.wsNameInput) {
         [self.window makeFirstResponder:self.wsNameInput.textField];
     }
+}
+
+- (void)clearVaultManageControlRefs {
+    self.vaultSearchInput = nil;
+    self.vaultGenLengthInput = nil;
+    self.vaultGenLengthSlider = nil;
+    self.vaultGenCheckboxes = nil;
+    self.vaultGenDisplayLabel = nil;
+    self.vaultGenPrimaryButton = nil;
+    self.vaultEditorNameInput = nil;
+    self.vaultEditorUserInput = nil;
+    self.vaultEditorPasswordInput = nil;
+    self.vaultEditorTotpInput = nil;
+    self.vaultEditorUrisInput = nil;
+    self.vaultEditorFolderPopup = nil;
+    self.vaultEditorSaveButton = nil;
+    self.vaultEditorDeleteButton = nil;
+    self.vaultEditorGenButton = nil;
+    self.vaultManageKeyLoopViews = nil;
 }
 
 - (void)syncOverlayFromViewModel:(NSDictionary *)vm {
@@ -5581,6 +6004,11 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         self.vaultPasswordInput = nil;
         self.vaultTwoFactorInput = nil;
         self.cachedCustomServerDraft = nil;
+        [self clearVaultManageControlRefs];
+        self.vaultEditorCipherId = nil;
+        self.vaultEditorFolderIds = nil;
+        self.vaultEditorLastRevision = 0;
+        self.vaultManageLastMode = nil;
         return;
     }
 
@@ -5606,12 +6034,32 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     NSString *savedVaultPw = sameOverlayKind && self.vaultPasswordInput ? (self.vaultPasswordInput.textField.stringValue ?: @"") : @"";
     NSString *savedVault2fa = sameOverlayKind && self.vaultTwoFactorInput ? (self.vaultTwoFactorInput.textField.stringValue ?: @"") : @"";
 
+    NSDictionary *savedEditorDraft = nil;
+    if (sameOverlayKind && [self.vaultManageLastMode isEqualToString:@"editor"] && self.vaultEditorNameInput) {
+        NSString *selFolder = @"";
+        if (self.vaultEditorFolderPopup && self.vaultEditorFolderIds.count > 0) {
+            NSInteger idx = self.vaultEditorFolderPopup.indexOfSelectedItem;
+            if (idx >= 0 && (NSUInteger)idx < self.vaultEditorFolderIds.count) {
+                selFolder = self.vaultEditorFolderIds[(NSUInteger)idx];
+            }
+        }
+        savedEditorDraft = @{
+            @"name": self.vaultEditorNameInput.textField.stringValue ?: @"",
+            @"username": self.vaultEditorUserInput ? (self.vaultEditorUserInput.textField.stringValue ?: @"") : @"",
+            @"password": self.vaultEditorPasswordInput ? (self.vaultEditorPasswordInput.textField.stringValue ?: @"") : @"",
+            @"totp": self.vaultEditorTotpInput ? (self.vaultEditorTotpInput.textField.stringValue ?: @"") : @"",
+            @"uris_text": self.vaultEditorUrisInput ? (self.vaultEditorUrisInput.textView.string ?: @"") : @"",
+            @"folder_id": selFolder ?: @"",
+        };
+    }
+
     self.wsNameInput = nil;
     self.wsFolderInput = nil;
     self.vaultServerInput = nil;
     self.vaultEmailInput = nil;
     self.vaultPasswordInput = nil;
     self.vaultTwoFactorInput = nil;
+    [self clearVaultManageControlRefs];
 
     self.overlayBackdrop.frame = self.rootView.bounds;
     self.overlayBackdrop.hidden = NO;
@@ -5643,7 +6091,9 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
                                       priorFocusKey:effectiveFocusKey
                                       isInitialOpen:!sameOverlayKind];
     } else if ([overlay isEqualToString:@"vault_manage_sheet"]) {
-        [self buildVaultManageSheetInBackdropWithVm:vm];
+        [self buildVaultManageSheetInBackdropWithVm:vm
+                                   savedEditorDraft:savedEditorDraft
+                                      priorFocusKey:priorFocusKey];
     } else if (isPopover) {
         [self buildCandidatePopoverInBackdropWithVm:vm];
     }
@@ -6187,12 +6637,34 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     }
 }
 
-- (void)buildVaultManageSheetInBackdropWithVm:(NSDictionary *)vm {
+- (void)buildVaultManageSheetInBackdropWithVm:(NSDictionary *)vm
+                             savedEditorDraft:(NSDictionary *)savedEditorDraft
+                                priorFocusKey:(NSString *)priorFocusKey {
+    NSDictionary *md = [vm[@"vault_manage"] isKindOfClass:[NSDictionary class]] ? vm[@"vault_manage"] : @{};
+    NSString *mode = [md[@"mode"] isKindOfClass:[NSString class]] ? md[@"mode"] : @"list";
+    self.vaultManageLastMode = mode;
+
+    if ([mode isEqualToString:@"generator"]) {
+        [self buildVaultGeneratorSheetWithVm:vm priorFocusKey:priorFocusKey];
+    } else if ([mode isEqualToString:@"editor"]) {
+        [self buildVaultEditorSheetWithVm:vm savedEditorDraft:savedEditorDraft priorFocusKey:priorFocusKey];
+    } else {
+        [self buildVaultListSheetWithVm:vm priorFocusKey:priorFocusKey];
+    }
+}
+
+- (void)buildVaultListSheetWithVm:(NSDictionary *)vm priorFocusKey:(NSString *)priorFocusKey {
     SSPalette *p = self.palette;
-    NSDictionary *vaultDict = vm[@"vault"];
-    CGFloat cardW = 420.0;
-    CGFloat cardH = 228.0;
+    NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+    NSDictionary *md = [vm[@"vault_manage"] isKindOfClass:[NSDictionary class]] ? vm[@"vault_manage"] : @{};
+    NSArray<NSDictionary *> *items = [md[@"items"] isKindOfClass:[NSArray class]] ? md[@"items"] : @[];
+    NSString *searchQuery = [md[@"search_query"] isKindOfClass:[NSString class]] ? md[@"search_query"] : @"";
+    BOOL busy = [md[@"busy"] boolValue];
+    NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
+
     NSSize rootSz = self.rootView.bounds.size;
+    CGFloat cardW = MIN(560.0, rootSz.width - 32.0);
+    CGFloat cardH = MIN(520.0, rootSz.height - 32.0);
     NSRect cardRect = NSMakeRect(
         floor((rootSz.width - cardW) * 0.5),
         MAX(16.0, floor((rootSz.height - cardH) * 0.5)),
@@ -6210,38 +6682,227 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
 
     CGFloat pad = 20.0;
     CGFloat innerW = cardW - pad * 2.0;
-    [card addSubview:ssMakeLabel(NSMakeRect(pad, 18.0, innerW, 22.0), @"Bitwarden 接続中", 16.0, NSFontWeightSemibold, p.onSurface)];
-
-    SSSurfaceBandView *infoBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, 52.0, innerW, 102.0)];
-    infoBox.fillColor = p.surfaceSunken;
-    infoBox.boxBorderColor = p.borderSubtle;
-    infoBox.cornerRadius = 8.0;
-    [card addSubview:infoBox];
-
-    NSString *srv = vaultDict[@"server_url"] ?: @"";
-    NSString *em = vaultDict[@"email"] ?: @"";
-    NSInteger count = [vaultDict[@"item_count"] integerValue];
-
-    [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 10.0, innerW - 24.0, 18.0),
-                                    [NSString stringWithFormat:@"接続先: %@", srv], 13.0, NSFontWeightRegular, p.onSurface)];
-    [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 40.0, innerW - 24.0, 18.0),
-                                    [NSString stringWithFormat:@"アカウント: %@", em], 13.0, NSFontWeightRegular, p.onSurface)];
-    [infoBox addSubview:ssMakeLabel(NSMakeRect(12.0, 70.0, innerW - 24.0, 18.0),
-                                    [NSString stringWithFormat:@"ログイン項目: %ld 件（メモリ保持）", (long)count],
-                                    13.0, NSFontWeightMedium, p.muted)];
-
+    CGFloat y = 16.0;
     __weak SSBrowserWindowController *weakSelf = self;
-    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 116.0 - 12.0 - 88.0, 174.0, 88.0, 32.0)];
-    closeBtn.tier = SSButtonTierSecondary;
-    closeBtn.title = @"閉じる";
-    closeBtn.palette = p;
-    closeBtn.onClick = ^{
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 22.0), @"Bitwarden 保管庫", 16.0, NSFontWeightSemibold, p.onSurface)];
+    y += 23.0;
+    NSString *srv = [vd[@"server_url"] isKindOfClass:[NSString class]] ? vd[@"server_url"] : @"";
+    NSString *em = [vd[@"email"] isKindOfClass:[NSString class]] ? vd[@"email"] : @"";
+    NSInteger count = [vd[@"item_count"] integerValue];
+    NSString *metaLine = [NSString stringWithFormat:@"%@  ·  %@  ·  %ld 件", em, srv, (long)count];
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 16.0), metaLine, 12.0, NSFontWeightRegular, p.muted)];
+    y += 24.0;
+
+    // Action row: max 3 bordered buttons, single Primary button (`+ 新規登録`).
+    SSButton *createBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, y, 120.0, 30.0)];
+    createBtn.tier = SSButtonTierPrimary;
+    createBtn.leadingIcon = SSIconPlus;
+    createBtn.title = @"新規登録";
+    createBtn.enabled = !busy;
+    createBtn.palette = p;
+    createBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_create(s.windowId, false);
+    };
+    [card addSubview:createBtn];
+    [loopViews addObject:createBtn];
+
+    SSButton *genBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad + 128.0, y, 132.0, 30.0)];
+    genBtn.tier = SSButtonTierSecondary;
+    genBtn.leadingIcon = SSIconKey;
+    genBtn.title = @"パスワード生成";
+    genBtn.enabled = !busy;
+    genBtn.palette = p;
+    genBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_generator(s.windowId, false);
+    };
+    [card addSubview:genBtn];
+    [loopViews addObject:genBtn];
+
+    SSButton *syncBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad + 268.0, y, 96.0, 30.0)];
+    syncBtn.tier = SSButtonTierSecondary;
+    syncBtn.leadingIcon = SSIconReload;
+    syncBtn.title = busy ? @"同期中…" : @"再同期";
+    syncBtn.enabled = !busy;
+    syncBtn.palette = p;
+    syncBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_resync(s.windowId);
+    };
+    [card addSubview:syncBtn];
+    [loopViews addObject:syncBtn];
+    y += 40.0;
+
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, y, innerW, 15.0), @"保管庫を検索", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *searchBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 30.0) secure:NO];
+    searchBox.placeholderText = @"項目名・ユーザー名・URL・フォルダで検索";
+    searchBox.textField.accessibilityLabel = @"保管庫を検索";
+    searchBox.textField.stringValue = searchQuery;
+    [searchBox applyPalette:p];
+    searchBox.onInput = ^(NSString *val) {
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_search_changed(s.windowId, (val ?: @"").UTF8String);
+    };
+    searchBox.onEscape = ^{
         SSBrowserWindowController *s = weakSelf;
         if (s) ss_rust_on_overlay_dismiss(s.windowId);
     };
-    [card addSubview:closeBtn];
+    [card addSubview:searchBox];
+    self.vaultSearchInput = searchBox;
+    [loopViews addObject:searchBox.textField];
+    y += 38.0;
 
-    SSButton *lockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 116.0, 174.0, 116.0, 32.0)];
+    if (errText.length > 0) {
+        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, 28.0)];
+        errBox.fillColor = p.dangerSubtle;
+        errBox.boxBorderColor = p.danger;
+        errBox.cornerRadius = 6.0;
+        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 5.0, innerW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
+        [card addSubview:errBox];
+        y += 36.0;
+    }
+
+    CGFloat footerH = 54.0;
+    CGFloat listH = MAX(100.0, cardH - y - footerH);
+    SSSurfaceBandView *listBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(pad, y, innerW, listH)];
+    listBox.fillColor = p.surfaceSunken;
+    listBox.boxBorderColor = p.borderSubtle;
+    listBox.cornerRadius = 8.0;
+    [card addSubview:listBox];
+
+    CGFloat rowH = 72.0;
+    CGFloat contentH = MAX(listH - 2.0, (CGFloat)MAX((NSUInteger)1, items.count) * rowH);
+    BOOL scrolls = contentH > (listH - 2.0) + 0.5;
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSInsetRect(listBox.bounds, 1.0, 1.0)];
+    scroll.drawsBackground = NO;
+    scroll.borderType = NSNoBorder;
+    scroll.hasVerticalScroller = scrolls;
+    scroll.hasHorizontalScroller = NO;
+    scroll.autohidesScrollers = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
+    CGFloat rowW = scroll.bounds.size.width - (scrolls ? 10.0 : 0.0);
+    SSFlippedView *doc = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, scroll.bounds.size.width, contentH)];
+    scroll.documentView = doc;
+    [listBox addSubview:scroll];
+
+    if (items.count == 0) {
+        NSString *emptyMsg = searchQuery.length > 0
+            ? @"検索条件に一致するログイン項目がありません"
+            : @"ログイン項目がありません。「新規登録」から追加できます。";
+        [doc addSubview:ssMakeLabel(NSMakeRect(14.0, 16.0, rowW - 28.0, 20.0), emptyMsg, 13.0, NSFontWeightRegular, p.muted)];
+    } else {
+        for (NSUInteger i = 0; i < items.count; i++) {
+            NSDictionary *item = items[i];
+            NSString *cid = item[@"cipher_id"] ?: @"";
+            NSString *name = item[@"name"] ?: @"Login";
+            NSString *userHint = item[@"username_hint"] ?: @"";
+            NSString *folder = [item[@"folder_name"] isKindOfClass:[NSString class]] ? item[@"folder_name"] : nil;
+            BOOL matchesPage = [item[@"matches_current_page"] boolValue];
+            BOOL prefMatched = [item[@"preferred_folder_matched"] boolValue];
+            BOOL hasPw = [item[@"has_password"] boolValue];
+            BOOL hasTotp = [item[@"has_totp"] boolValue];
+
+            CGFloat rowY = (CGFloat)i * rowH;
+            if (i > 0) {
+                SSSurfaceBandView *sep = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(10.0, rowY, rowW - 20.0, 1.0)];
+                sep.fillColor = p.borderSubtle;
+                [doc addSubview:sep];
+            }
+
+            CGFloat rightX = rowW - 10.0;
+            SSButton *editBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rightX - 52.0, rowY + 22.0, 52.0, 28.0)];
+            editBtn.tier = SSButtonTierQuiet;
+            editBtn.title = @"編集";
+            editBtn.palette = p;
+            editBtn.onClick = ^{
+                SSBrowserWindowController *s = weakSelf;
+                if (s) ss_rust_on_vault_open_edit(s.windowId, cid.UTF8String);
+            };
+            rightX -= 56.0;
+
+            SSButton *copyBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rightX - 74.0, rowY + 22.0, 74.0, 28.0)];
+            copyBtn.tier = SSButtonTierQuiet;
+            copyBtn.title = @"コピー";
+            copyBtn.trailingIcon = SSIconChevronDown;
+            copyBtn.palette = p;
+            __weak SSButton *weakCopyBtn = copyBtn;
+            copyBtn.onClick = ^{
+                SSBrowserWindowController *s = weakSelf;
+                SSButton *b = weakCopyBtn;
+                if (!s || !b) return;
+                NSMenu *m = [s buildVaultCopyMenuForCipherId:cid
+                                                 hasUsername:(userHint.length > 0)
+                                                 hasPassword:hasPw
+                                                     hasTotp:hasTotp];
+                [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0.0, b.bounds.size.height + 2.0) inView:b];
+            };
+            rightX -= 78.0;
+
+            SSButton *fillBtn = nil;
+            if (matchesPage) {
+                fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rightX - 78.0, rowY + 22.0, 78.0, 28.0)];
+                fillBtn.tier = SSButtonTierSecondary;
+                fillBtn.title = @"自動入力";
+                fillBtn.palette = p;
+                fillBtn.onClick = ^{
+                    SSBrowserWindowController *s = weakSelf;
+                    if (s) ss_rust_on_candidate_selected(s.windowId, cid.UTF8String);
+                };
+                rightX -= 84.0;
+            }
+
+            CGFloat textMaxW = MAX(100.0, rightX - 16.0);
+            [doc addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 8.0, textMaxW, 18.0), name, 13.5, NSFontWeightMedium, p.onSurface)];
+            [doc addSubview:ssMakeLabel(NSMakeRect(12.0, rowY + 28.0, textMaxW, 16.0), userHint, 12.0, NSFontWeightRegular, p.muted)];
+
+            CGFloat bx = 12.0;
+            if (matchesPage) {
+                CGFloat bw = ssMeasureBadgeWidth(@"このページ", 66.0, 88.0);
+                SSBadgeView *b = [[SSBadgeView alloc] initWithFrame:NSMakeRect(bx, rowY + 48.0, bw, 17.0)];
+                b.text = @"このページ";
+                b.fillColor = p.primarySubtle;
+                b.borderColor = p.primary;
+                b.textColor = p.onSurface;
+                [doc addSubview:b];
+                bx += bw + 6.0;
+            }
+            if (folder.length > 0 && bx + 54.0 < rightX) {
+                CGFloat bw = ssMeasureBadgeWidth(folder, 44.0, MAX(54.0, rightX - bx - 54.0));
+                SSBadgeView *b = [[SSBadgeView alloc] initWithFrame:NSMakeRect(bx, rowY + 48.0, bw, 17.0)];
+                b.text = folder;
+                b.fillColor = p.surface;
+                b.borderColor = prefMatched ? p.primary : p.borderSubtle;
+                b.textColor = prefMatched ? p.primary : p.muted;
+                [doc addSubview:b];
+                bx += bw + 6.0;
+            }
+            if (hasTotp && bx + 44.0 < rightX) {
+                CGFloat bw = ssMeasureBadgeWidth(@"TOTP", 44.0, 56.0);
+                SSBadgeView *b = [[SSBadgeView alloc] initWithFrame:NSMakeRect(bx, rowY + 48.0, bw, 17.0)];
+                b.text = @"TOTP";
+                b.fillColor = p.surface;
+                b.borderColor = p.borderSubtle;
+                b.textColor = p.muted;
+                [doc addSubview:b];
+            }
+
+            if (fillBtn) {
+                [doc addSubview:fillBtn];
+                [loopViews addObject:fillBtn];
+            }
+            [doc addSubview:copyBtn];
+            [doc addSubview:editBtn];
+            [loopViews addObject:copyBtn];
+            [loopViews addObject:editBtn];
+        }
+    }
+
+    CGFloat footY = cardH - 44.0;
+    SSButton *lockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, footY, 116.0, 32.0)];
     lockBtn.tier = SSButtonTierDestructive;
     lockBtn.leadingIcon = SSIconVaultLocked;
     lockBtn.title = @"今すぐ施錠";
@@ -6252,8 +6913,553 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     };
     [card addSubview:lockBtn];
 
-    ssWireClosedKeyViewLoop(@[closeBtn, lockBtn]);
-    [self.window makeFirstResponder:closeBtn];
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 88.0, footY, 88.0, 32.0)];
+    closeBtn.tier = SSButtonTierSecondary;
+    closeBtn.title = @"閉じる";
+    closeBtn.palette = p;
+    closeBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_overlay_dismiss(s.windowId);
+    };
+    [card addSubview:closeBtn];
+
+    [loopViews addObject:lockBtn];
+    [loopViews addObject:closeBtn];
+    self.vaultManageKeyLoopViews = loopViews;
+    ssWireClosedKeyViewLoop(loopViews);
+
+    if (priorFocusKey.length > 0) {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
+    } else {
+        [self.window makeFirstResponder:searchBox.textField];
+    }
+}
+
+- (void)buildVaultGeneratorSheetWithVm:(NSDictionary *)vm priorFocusKey:(NSString *)priorFocusKey {
+    SSPalette *p = self.palette;
+    NSDictionary *vd = [vm[@"vault"] isKindOfClass:[NSDictionary class]] ? vm[@"vault"] : @{};
+    NSDictionary *md = [vm[@"vault_manage"] isKindOfClass:[NSDictionary class]] ? vm[@"vault_manage"] : @{};
+    NSDictionary *gen = [md[@"generator"] isKindOfClass:[NSDictionary class]] ? md[@"generator"] : @{};
+    BOOL unlocked = [vd[@"is_unlocked"] boolValue];
+    BOOL canFillPage = [md[@"can_fill_page_password"] boolValue];
+    NSInteger length = MAX(8, [gen[@"length"] integerValue] ?: 20);
+    NSString *generatedPw = [gen[@"generated_password"] isKindOfClass:[NSString class]] ? gen[@"generated_password"] : @"";
+    NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
+
+    NSSize rootSz = self.rootView.bounds.size;
+    CGFloat cardW = MIN(540.0, rootSz.width - 32.0);
+    CGFloat cardH = MIN(492.0, rootSz.height - 32.0);
+    NSRect cardRect = NSMakeRect(
+        floor((rootSz.width - cardW) * 0.5),
+        MAX(16.0, floor((rootSz.height - cardH) * 0.5)),
+        cardW,
+        cardH
+    );
+
+    SSSurfaceBandView *card = [[SSSurfaceBandView alloc] initWithFrame:cardRect];
+    card.fillColor = p.surfaceRaised;
+    card.boxBorderColor = p.borderSubtle;
+    card.cornerRadius = 12.0;
+    card.castsFloatingShadow = YES;
+    self.overlayBackdrop.cardView = card;
+    [self.overlayBackdrop addSubview:card];
+
+    CGFloat pad = 20.0;
+    CGFloat innerW = cardW - pad * 2.0;
+    __weak SSBrowserWindowController *weakSelf = self;
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, 16.0, innerW - 116.0, 22.0), @"パスワード生成", 16.0, NSFontWeightSemibold, p.onSurface)];
+    if (unlocked) {
+        SSButton *backBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 108.0, 14.0, 108.0, 28.0)];
+        backBtn.tier = SSButtonTierQuiet;
+        backBtn.leadingIcon = SSIconBack;
+        backBtn.title = @"一覧へ戻る";
+        backBtn.palette = p;
+        backBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_vault_open_list(s.windowId);
+        };
+        [card addSubview:backBtn];
+        [loopViews addObject:backBtn];
+    }
+
+    CGFloat bodyY = 50.0;
+    CGFloat footerH = 56.0;
+    CGFloat bodyH = MAX(160.0, cardH - bodyY - footerH);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(pad, bodyY, innerW, bodyH)];
+    scroll.drawsBackground = NO;
+    scroll.borderType = NSNoBorder;
+    scroll.hasVerticalScroller = YES;
+    scroll.hasHorizontalScroller = NO;
+    scroll.autohidesScrollers = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
+    CGFloat docW = innerW - 8.0;
+    SSFlippedView *doc = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, innerW, bodyH)];
+    scroll.documentView = doc;
+    [card addSubview:scroll];
+
+    CGFloat y = 0.0;
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 16.0), @"生成されたパスワード", 12.0, NSFontWeightMedium, p.muted)];
+    y += 20.0;
+
+    NSTextField *pwLbl = ssMakeWrappingLabel(NSMakeRect(12.0, 10.0, docW - 24.0, 24.0), generatedPw, 14.5, NSFontWeightMedium, p.onSurface);
+    pwLbl.font = [NSFont monospacedSystemFontOfSize:14.5 weight:NSFontWeightMedium];
+    pwLbl.selectable = YES;
+    pwLbl.lineBreakMode = NSLineBreakByCharWrapping;
+    pwLbl.accessibilityLabel = @"生成されたパスワード";
+    CGFloat pwTextH = MAX(24.0, ceil([pwLbl.cell cellSizeForBounds:NSMakeRect(0.0, 0.0, docW - 24.0, 140.0)].height) + 4.0);
+    pwLbl.frame = NSMakeRect(12.0, 10.0, docW - 24.0, pwTextH);
+    CGFloat pwBoxH = pwTextH + 20.0;
+    SSSurfaceBandView *pwBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, y, docW, pwBoxH)];
+    pwBox.fillColor = p.surfaceSunken;
+    pwBox.boxBorderColor = p.borderSubtle;
+    pwBox.cornerRadius = 8.0;
+    [pwBox addSubview:pwLbl];
+    [doc addSubview:pwBox];
+    self.vaultGenDisplayLabel = pwLbl;
+    y += pwBoxH + 14.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW - 90.0, 16.0), @"文字数（8〜128）", 12.0, NSFontWeightMedium, p.muted)];
+    y += 20.0;
+
+    SSInputBoxView *lenBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, 76.0, 30.0) secure:NO];
+    lenBox.textField.accessibilityLabel = @"パスワード文字数";
+    lenBox.textField.stringValue = [NSString stringWithFormat:@"%ld", (long)length];
+    [lenBox applyPalette:p];
+    lenBox.onSubmit = ^(NSString *val) {
+        (void)val;
+        SSBrowserWindowController *s = weakSelf;
+        if (s) [s emitVaultGenOptionsFromControls];
+    };
+    lenBox.onEscape = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_overlay_dismiss(s.windowId);
+    };
+    [doc addSubview:lenBox];
+    self.vaultGenLengthInput = lenBox;
+    [loopViews addObject:lenBox.textField];
+
+    NSSlider *slider = [NSSlider sliderWithValue:(double)length minValue:8.0 maxValue:128.0 target:self action:@selector(vaultGenSliderChanged:)];
+    slider.frame = NSMakeRect(88.0, y + 4.0, docW - 92.0, 22.0);
+    slider.continuous = NO;
+    slider.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    slider.accessibilityLabel = @"文字数スライダー";
+    [doc addSubview:slider];
+    self.vaultGenLengthSlider = slider;
+    [loopViews addObject:slider];
+    y += 42.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 16.0), @"文字種", 12.0, NSFontWeightMedium, p.muted)];
+    y += 20.0;
+
+    NSArray<NSString *> *cbTitles = @[
+        @"大文字 (A-Z)",
+        @"小文字 (a-z)",
+        @"数字 (0-9)",
+        @"記号 (!@#$%^&*)",
+        @"紛らわしい文字を除外 (0, O, o, 1, l, I)"
+    ];
+    NSArray<NSString *> *cbKeys = @[@"uppercase", @"lowercase", @"digits", @"symbols", @"avoid_ambiguous"];
+    NSMutableArray<NSButton *> *cbs = [NSMutableArray arrayWithCapacity:5];
+    CGFloat colW = floor((docW - 12.0) * 0.5);
+    for (NSUInteger i = 0; i < 5; i++) {
+        NSRect cbFrame = (i < 4)
+            ? NSMakeRect((i % 2) * (colW + 12.0), y + (i / 2) * 26.0, colW, 22.0)
+            : NSMakeRect(0.0, y + 54.0, docW, 22.0);
+        NSButton *cb = [NSButton checkboxWithTitle:cbTitles[i] target:self action:@selector(vaultGenCheckboxToggled:)];
+        cb.frame = cbFrame;
+        cb.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        cb.state = [gen[cbKeys[i]] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        [doc addSubview:cb];
+        [cbs addObject:cb];
+        [loopViews addObject:cb];
+    }
+    self.vaultGenCheckboxes = cbs;
+    y += 88.0;
+
+    if (errText.length > 0) {
+        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 28.0)];
+        errBox.fillColor = p.dangerSubtle;
+        errBox.boxBorderColor = p.danger;
+        errBox.cornerRadius = 6.0;
+        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 5.0, docW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
+        [doc addSubview:errBox];
+        y += 36.0;
+    }
+
+    // Action row: max 3 bordered buttons, exactly 1 Primary button.
+    SSButton *regenBtn = [[SSButton alloc] initWithFrame:NSMakeRect(0.0, y, 96.0, 32.0)];
+    regenBtn.tier = SSButtonTierSecondary;
+    regenBtn.leadingIcon = SSIconReload;
+    regenBtn.title = @"再生成";
+    regenBtn.palette = p;
+    regenBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_gen_regenerate(s.windowId);
+    };
+    [doc addSubview:regenBtn];
+    [loopViews addObject:regenBtn];
+
+    SSButton *copyBtn = [[SSButton alloc] initWithFrame:NSMakeRect(104.0, y, 96.0, 32.0)];
+    copyBtn.tier = canFillPage ? SSButtonTierSecondary : SSButtonTierPrimary;
+    copyBtn.leadingIcon = SSIconCopy;
+    copyBtn.title = @"コピー";
+    copyBtn.enabled = (generatedPw.length > 0);
+    copyBtn.palette = p;
+    copyBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_gen_copy(s.windowId);
+    };
+    [doc addSubview:copyBtn];
+    [loopViews addObject:copyBtn];
+
+    if (canFillPage) {
+        SSButton *fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect(208.0, y, MIN(220.0, docW - 208.0), 32.0)];
+        fillBtn.tier = SSButtonTierPrimary;
+        fillBtn.title = @"ページのパスワード欄に入力";
+        fillBtn.enabled = (generatedPw.length > 0);
+        fillBtn.palette = p;
+        fillBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_vault_gen_fill_page(s.windowId);
+        };
+        [doc addSubview:fillBtn];
+        [loopViews addObject:fillBtn];
+        self.vaultGenPrimaryButton = fillBtn;
+    } else {
+        self.vaultGenPrimaryButton = copyBtn;
+    }
+    y += 42.0;
+    doc.frame = NSMakeRect(0.0, 0.0, innerW, MAX(bodyH, y));
+
+    CGFloat footY = cardH - 44.0;
+    if (unlocked) {
+        SSButton *saveNewBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, footY, 212.0, 32.0)];
+        saveNewBtn.tier = SSButtonTierSecondary;
+        saveNewBtn.leadingIcon = SSIconPlus;
+        saveNewBtn.title = @"このパスワードで新規登録…";
+        saveNewBtn.enabled = (generatedPw.length > 0);
+        saveNewBtn.palette = p;
+        saveNewBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_vault_open_create(s.windowId, true);
+        };
+        [card addSubview:saveNewBtn];
+        [loopViews addObject:saveNewBtn];
+    } else {
+        SSButton *unlockBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, footY, 168.0, 32.0)];
+        unlockBtn.tier = SSButtonTierSecondary;
+        unlockBtn.leadingIcon = SSIconKey;
+        unlockBtn.title = @"Bitwarden を解錠…";
+        unlockBtn.palette = p;
+        unlockBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultPrimary);
+        };
+        [card addSubview:unlockBtn];
+        [loopViews addObject:unlockBtn];
+    }
+
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 88.0, footY, 88.0, 32.0)];
+    closeBtn.tier = SSButtonTierSecondary;
+    closeBtn.title = @"閉じる";
+    closeBtn.palette = p;
+    closeBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_overlay_dismiss(s.windowId);
+    };
+    [card addSubview:closeBtn];
+    [loopViews addObject:closeBtn];
+
+    self.vaultManageKeyLoopViews = loopViews;
+    ssWireClosedKeyViewLoop(loopViews);
+    if (priorFocusKey.length > 0) {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
+    } else if (self.vaultGenPrimaryButton) {
+        [self.window makeFirstResponder:self.vaultGenPrimaryButton];
+    }
+}
+
+- (void)buildVaultEditorSheetWithVm:(NSDictionary *)vm
+                   savedEditorDraft:(NSDictionary *)savedEditorDraft
+                      priorFocusKey:(NSString *)priorFocusKey {
+    SSPalette *p = self.palette;
+    NSDictionary *md = [vm[@"vault_manage"] isKindOfClass:[NSDictionary class]] ? vm[@"vault_manage"] : @{};
+    NSDictionary *ed = [md[@"editor"] isKindOfClass:[NSDictionary class]] ? md[@"editor"] : @{};
+    NSArray<NSDictionary *> *folders = [md[@"folders"] isKindOfClass:[NSArray class]] ? md[@"folders"] : @[];
+    BOOL busy = [md[@"busy"] boolValue];
+    BOOL isEdit = [ed[@"is_edit"] boolValue];
+    BOOL showPw = [ed[@"show_password"] boolValue];
+    uint64_t rev = [ed[@"revision"] unsignedLongLongValue];
+    BOOL useSaved = (savedEditorDraft != nil && rev == self.vaultEditorLastRevision);
+    self.vaultEditorLastRevision = rev;
+    self.vaultEditorCipherId = [ed[@"cipher_id"] isKindOfClass:[NSString class]] ? ed[@"cipher_id"] : nil;
+    NSString *errText = [vm[@"overlay_error"] isKindOfClass:[NSString class]] ? vm[@"overlay_error"] : nil;
+
+    NSString *valName = useSaved ? savedEditorDraft[@"name"] : ([ed[@"name"] isKindOfClass:[NSString class]] ? ed[@"name"] : @"");
+    NSString *valUser = useSaved ? savedEditorDraft[@"username"] : ([ed[@"username"] isKindOfClass:[NSString class]] ? ed[@"username"] : @"");
+    NSString *valPw = useSaved ? savedEditorDraft[@"password"] : ([ed[@"password"] isKindOfClass:[NSString class]] ? ed[@"password"] : @"");
+    NSString *valTotp = useSaved ? savedEditorDraft[@"totp"] : ([ed[@"totp"] isKindOfClass:[NSString class]] ? ed[@"totp"] : @"");
+    NSString *valUris = useSaved ? savedEditorDraft[@"uris_text"] : ([ed[@"uris_text"] isKindOfClass:[NSString class]] ? ed[@"uris_text"] : @"");
+    NSString *valFolderId = useSaved ? savedEditorDraft[@"folder_id"] : ([ed[@"folder_id"] isKindOfClass:[NSString class]] ? ed[@"folder_id"] : @"");
+
+    NSSize rootSz = self.rootView.bounds.size;
+    CGFloat cardW = MIN(540.0, rootSz.width - 32.0);
+    CGFloat cardH = MIN(520.0, rootSz.height - 32.0);
+    NSRect cardRect = NSMakeRect(
+        floor((rootSz.width - cardW) * 0.5),
+        MAX(16.0, floor((rootSz.height - cardH) * 0.5)),
+        cardW,
+        cardH
+    );
+
+    SSSurfaceBandView *card = [[SSSurfaceBandView alloc] initWithFrame:cardRect];
+    card.fillColor = p.surfaceRaised;
+    card.boxBorderColor = p.borderSubtle;
+    card.cornerRadius = 12.0;
+    card.castsFloatingShadow = YES;
+    self.overlayBackdrop.cardView = card;
+    [self.overlayBackdrop addSubview:card];
+
+    CGFloat pad = 20.0;
+    CGFloat innerW = cardW - pad * 2.0;
+    __weak SSBrowserWindowController *weakSelf = self;
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+
+    [card addSubview:ssMakeLabel(NSMakeRect(pad, 16.0, innerW - 116.0, 22.0),
+                                 isEdit ? @"ログイン情報を編集" : @"新規ログインを登録",
+                                 16.0, NSFontWeightSemibold, p.onSurface)];
+    SSButton *backBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 108.0, 14.0, 108.0, 28.0)];
+    backBtn.tier = SSButtonTierQuiet;
+    backBtn.leadingIcon = SSIconBack;
+    backBtn.title = @"一覧へ戻る";
+    backBtn.enabled = !busy;
+    backBtn.palette = p;
+    backBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_list(s.windowId);
+    };
+    [card addSubview:backBtn];
+    [loopViews addObject:backBtn];
+
+    CGFloat bodyY = 50.0;
+    CGFloat footerH = 56.0;
+    CGFloat bodyH = MAX(160.0, cardH - bodyY - footerH);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(pad, bodyY, innerW, bodyH)];
+    scroll.drawsBackground = NO;
+    scroll.borderType = NSNoBorder;
+    scroll.hasVerticalScroller = YES;
+    scroll.hasHorizontalScroller = NO;
+    scroll.autohidesScrollers = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
+    CGFloat docW = innerW - 10.0;
+    SSFlippedView *doc = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, innerW, 440.0)];
+    scroll.documentView = doc;
+    [card addSubview:scroll];
+
+    void (^dismissEscape)(void) = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_overlay_dismiss(s.windowId);
+    };
+    void (^submitSave)(void) = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (!s || busy) return;
+        NSString *json = [s currentVaultEditorFormJson];
+        ss_rust_on_vault_editor_save(s.windowId, json.UTF8String);
+    };
+
+    CGFloat y = 0.0;
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"項目名", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *nameBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 30.0) secure:NO];
+    nameBox.placeholderText = @"例: Example Portal";
+    nameBox.textField.accessibilityLabel = @"項目名";
+    nameBox.textField.stringValue = valName;
+    nameBox.textField.editable = !busy;
+    [nameBox applyPalette:p];
+    nameBox.onSubmit = ^(NSString *v) { (void)v; submitSave(); };
+    nameBox.onEscape = dismissEscape;
+    [doc addSubview:nameBox];
+    self.vaultEditorNameInput = nameBox;
+    [loopViews addObject:nameBox.textField];
+    y += 40.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"ユーザー名", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *userBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 30.0) secure:NO];
+    userBox.placeholderText = @"user@example.com";
+    userBox.textField.accessibilityLabel = @"ユーザー名";
+    userBox.textField.stringValue = valUser;
+    userBox.textField.editable = !busy;
+    [userBox applyPalette:p];
+    userBox.onSubmit = ^(NSString *v) { (void)v; submitSave(); };
+    userBox.onEscape = dismissEscape;
+    [doc addSubview:userBox];
+    self.vaultEditorUserInput = userBox;
+    [loopViews addObject:userBox.textField];
+    y += 40.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"パスワード", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    CGFloat toggleW = 54.0;
+    CGFloat genBtnW = 72.0;
+    CGFloat pwInputW = MAX(140.0, docW - toggleW - genBtnW - 12.0);
+    SSInputBoxView *pwBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, pwInputW, 30.0) secure:!showPw];
+    pwBox.placeholderText = @"パスワードを入力または生成";
+    pwBox.textField.accessibilityLabel = @"パスワード";
+    pwBox.textField.stringValue = valPw;
+    pwBox.textField.editable = !busy;
+    [pwBox applyPalette:p];
+    pwBox.onSubmit = ^(NSString *v) { (void)v; submitSave(); };
+    pwBox.onEscape = dismissEscape;
+    [doc addSubview:pwBox];
+    self.vaultEditorPasswordInput = pwBox;
+    [loopViews addObject:pwBox.textField];
+
+    SSButton *togglePwBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pwInputW + 6.0, y, toggleW, 30.0)];
+    togglePwBtn.tier = SSButtonTierQuiet;
+    togglePwBtn.title = showPw ? @"隠す" : @"表示";
+    togglePwBtn.enabled = !busy;
+    togglePwBtn.palette = p;
+    togglePwBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (!s) return;
+        NSString *json = [s currentVaultEditorFormJson];
+        ss_rust_on_vault_editor_toggle_pw_visible(s.windowId, json.UTF8String);
+    };
+    [doc addSubview:togglePwBtn];
+    [loopViews addObject:togglePwBtn];
+
+    SSButton *inlineGenBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pwInputW + toggleW + 12.0, y, genBtnW, 30.0)];
+    inlineGenBtn.tier = SSButtonTierSecondary;
+    inlineGenBtn.title = @"生成";
+    inlineGenBtn.enabled = !busy;
+    inlineGenBtn.palette = p;
+    inlineGenBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (!s) return;
+        NSString *json = [s currentVaultEditorFormJson];
+        ss_rust_on_vault_editor_generate_password(s.windowId, json.UTF8String);
+    };
+    [doc addSubview:inlineGenBtn];
+    self.vaultEditorGenButton = inlineGenBtn;
+    [loopViews addObject:inlineGenBtn];
+    y += 40.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"ワンタイムコード (TOTP シード・任意)", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSInputBoxView *totpBox = [[SSInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 30.0) secure:NO];
+    totpBox.placeholderText = @"otpauth://totp/... または Base32 シード";
+    totpBox.textField.accessibilityLabel = @"ワンタイムコード (TOTP シード)";
+    totpBox.textField.stringValue = valTotp;
+    totpBox.textField.editable = !busy;
+    [totpBox applyPalette:p];
+    totpBox.onSubmit = ^(NSString *v) { (void)v; submitSave(); };
+    totpBox.onEscape = dismissEscape;
+    [doc addSubview:totpBox];
+    self.vaultEditorTotpInput = totpBox;
+    [loopViews addObject:totpBox.textField];
+    y += 40.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"URI（改行またはカンマ区切りで複数可）", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    SSMultilineInputBoxView *urisBox = [[SSMultilineInputBoxView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 64.0)];
+    urisBox.textView.string = valUris;
+    urisBox.textView.editable = !busy;
+    urisBox.textView.accessibilityLabel = @"URI";
+    urisBox.onEscape = dismissEscape;
+    [urisBox applyPalette:p];
+    [doc addSubview:urisBox];
+    self.vaultEditorUrisInput = urisBox;
+    [loopViews addObject:urisBox.textView];
+    y += 74.0;
+
+    [doc addSubview:ssMakeLabel(NSMakeRect(0.0, y, docW, 15.0), @"フォルダ", 12.0, NSFontWeightMedium, p.muted)];
+    y += 17.0;
+    NSPopUpButton *folderPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, y, docW, 28.0) pullsDown:NO];
+    folderPop.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    folderPop.enabled = !busy;
+    folderPop.accessibilityLabel = @"フォルダ";
+    NSMutableArray<NSString *> *fIds = [NSMutableArray arrayWithObject:@""];
+    [folderPop addItemWithTitle:@"なし"];
+    NSInteger selectedIdx = 0;
+    for (NSDictionary *f in folders) {
+        NSString *fid = [f[@"id"] isKindOfClass:[NSString class]] ? f[@"id"] : @"";
+        NSString *fname = [f[@"name"] isKindOfClass:[NSString class]] ? f[@"name"] : @"";
+        if (fid.length > 0 && fname.length > 0) {
+            [fIds addObject:fid];
+            [folderPop addItemWithTitle:fname];
+            if ([fid isEqualToString:valFolderId]) {
+                selectedIdx = (NSInteger)(fIds.count - 1);
+            }
+        }
+    }
+    [folderPop selectItemAtIndex:selectedIdx];
+    [doc addSubview:folderPop];
+    self.vaultEditorFolderPopup = folderPop;
+    self.vaultEditorFolderIds = fIds;
+    [loopViews addObject:folderPop];
+    y += 38.0;
+
+    if (errText.length > 0) {
+        SSSurfaceBandView *errBox = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, y, docW, 30.0)];
+        errBox.fillColor = p.dangerSubtle;
+        errBox.boxBorderColor = p.danger;
+        errBox.cornerRadius = 6.0;
+        [errBox addSubview:ssMakeLabel(NSMakeRect(10.0, 6.0, docW - 20.0, 18.0), errText, 12.0, NSFontWeightMedium, p.danger)];
+        [doc addSubview:errBox];
+        y += 38.0;
+    }
+    doc.frame = NSMakeRect(0.0, 0.0, innerW, MAX(bodyH, y + 8.0));
+
+    CGFloat footY = cardH - 44.0;
+    if (isEdit && self.vaultEditorCipherId.length > 0) {
+        NSString *delId = self.vaultEditorCipherId;
+        SSButton *delBtn = [[SSButton alloc] initWithFrame:NSMakeRect(pad, footY, 124.0, 32.0)];
+        delBtn.tier = SSButtonTierDestructive;
+        delBtn.leadingIcon = SSIconTrash;
+        delBtn.title = @"ごみ箱へ削除";
+        delBtn.enabled = !busy;
+        delBtn.palette = p;
+        delBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s && !busy) ss_rust_on_vault_editor_delete(s.windowId, delId.UTF8String);
+        };
+        [card addSubview:delBtn];
+        self.vaultEditorDeleteButton = delBtn;
+        [loopViews addObject:delBtn];
+    }
+
+    SSButton *cancelBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 104.0 - 10.0 - 96.0, footY, 96.0, 32.0)];
+    cancelBtn.tier = SSButtonTierSecondary;
+    cancelBtn.title = @"キャンセル";
+    cancelBtn.enabled = !busy;
+    cancelBtn.palette = p;
+    cancelBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_list(s.windowId);
+    };
+    [card addSubview:cancelBtn];
+    [loopViews addObject:cancelBtn];
+
+    SSButton *saveBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - pad - 104.0, footY, 104.0, 32.0)];
+    saveBtn.tier = SSButtonTierPrimary;
+    saveBtn.title = busy ? @"保存中…" : @"保存";
+    saveBtn.enabled = !busy;
+    saveBtn.palette = p;
+    saveBtn.onClick = submitSave;
+    [card addSubview:saveBtn];
+    self.vaultEditorSaveButton = saveBtn;
+    [loopViews addObject:saveBtn];
+
+    self.vaultManageKeyLoopViews = loopViews;
+    ssWireClosedKeyViewLoop(loopViews);
+    if (priorFocusKey.length > 0) {
+        [self restoreOverlayFocusWithKey:priorFocusKey isInitialOpen:NO];
+    } else {
+        [self.window makeFirstResponder:nameBox.textField];
+    }
 }
 
 - (void)buildCandidatePopoverInBackdropWithVm:(NSDictionary *)vm {
@@ -6263,14 +7469,16 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     NSSize rootSz = self.rootView.bounds.size;
 
     NSUInteger count = MAX((NSUInteger)1, candidates.count);
-    CGFloat cardW = 388.0;
-    CGFloat rowH = 74.0;
+    CGFloat cardW = 424.0;
+    CGFloat rowH = 82.0;
     CGFloat rowGap = 8.0;
+    CGFloat headerH = 44.0;
+    CGFloat footerH = 48.0;
     CGFloat contentH = (CGFloat)count * rowH + (CGFloat)(count > 1 ? (count - 1) : 0) * rowGap;
-    CGFloat maxCardH = MAX(180.0, rootSz.height - 64.0);
-    CGFloat maxScrollH = MIN(360.0, MAX(rowH, maxCardH - 60.0));
+    CGFloat maxCardH = MAX(200.0, rootSz.height - 60.0);
+    CGFloat maxScrollH = MIN(310.0, MAX(rowH, maxCardH - headerH - footerH - 12.0));
     CGFloat scrollH = MIN(contentH, maxScrollH);
-    CGFloat cardH = 46.0 + scrollH + 14.0;
+    CGFloat cardH = headerH + scrollH + 8.0 + footerH;
 
     CGFloat cardX = MAX(12.0, MIN(rootSz.width - cardW - 12.0,
                                   NSMaxX(vaultRect) - cardW));
@@ -6284,11 +7492,11 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.overlayBackdrop.cardView = card;
     [self.overlayBackdrop addSubview:card];
 
-    [card addSubview:ssMakeLabel(NSMakeRect(16.0, 14.0, cardW - 56.0, 20.0),
+    [card addSubview:ssMakeLabel(NSMakeRect(16.0, 12.0, cardW - 56.0, 20.0),
                                  @"ログイン候補を選択", 14.0, NSFontWeightSemibold, p.onSurface)];
 
     __weak SSBrowserWindowController *weakSelf = self;
-    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - 38.0, 11.0, 26.0, 26.0)];
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - 38.0, 9.0, 26.0, 26.0)];
     closeBtn.tier = SSButtonTierQuiet;
     closeBtn.leadingIcon = SSIconClose;
     closeBtn.palette = p;
@@ -6299,7 +7507,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     [card addSubview:closeBtn];
 
     BOOL needsScroll = (contentH > scrollH + 0.5);
-    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(12.0, 46.0, cardW - 24.0, scrollH)];
+    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(12.0, headerH, cardW - 24.0, scrollH)];
     scrollView.drawsBackground = NO;
     scrollView.borderType = NSNoBorder;
     scrollView.hasVerticalScroller = needsScroll;
@@ -6321,6 +7529,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         NSString *userHint = c[@"username_hint"] ?: @"";
         NSString *folder = [c[@"folder_name"] isKindOfClass:[NSString class]] ? c[@"folder_name"] : nil;
         BOOL prefMatched = [c[@"preferred_folder_matched"] boolValue];
+        BOOL hasPw = [c[@"has_password"] boolValue];
         BOOL hasTotp = [c[@"has_totp"] boolValue];
         BOOL isPrimaryRow = [c[@"is_recommended_primary"] boolValue];
 
@@ -6330,8 +7539,10 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         rowCard.cornerRadius = 8.0;
         [docView addSubview:rowCard];
 
-        CGFloat btnW = isPrimaryRow ? 88.0 : 72.0;
-        CGFloat textMaxW = MAX(120.0, rowW - btnW - 34.0);
+        CGFloat editW = 52.0;
+        CGFloat copyW = 78.0;
+        CGFloat actionColW = editW + copyW + 14.0;
+        CGFloat textMaxW = MAX(120.0, rowW - actionColW - 24.0);
 
         [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 8.0, textMaxW, 18.0),
                                         name, 14.0, NSFontWeightMedium, p.onSurface)];
@@ -6343,7 +7554,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         CGFloat badgeX = 12.0;
         if (folder.length > 0) {
             CGFloat fbW = ssMeasureBadgeWidth(folder, 48.0, MAX(68.0, textMaxW - 58.0));
-            SSBadgeView *fb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 51.0, fbW, 18.0)];
+            SSBadgeView *fb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 54.0, fbW, 18.0)];
             fb.text = folder;
             fb.fillColor = p.surfaceSunken;
             fb.borderColor = prefMatched ? p.primary : p.borderSubtle;
@@ -6353,7 +7564,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         }
         if (hasTotp) {
             CGFloat tbW = ssMeasureBadgeWidth(@"TOTP", 48.0, 80.0);
-            SSBadgeView *tb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 51.0, tbW, 18.0)];
+            SSBadgeView *tb = [[SSBadgeView alloc] initWithFrame:NSMakeRect(badgeX, 54.0, tbW, 18.0)];
             tb.text = @"TOTP";
             tb.fillColor = p.surfaceSunken;
             tb.borderColor = p.borderSubtle;
@@ -6361,7 +7572,8 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
             [rowCard addSubview:tb];
         }
 
-        SSButton *fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - btnW - 12.0, 22.0, btnW, 30.0)];
+        CGFloat btnW = isPrimaryRow ? 92.0 : 76.0;
+        SSButton *fillBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - btnW - 10.0, 10.0, btnW, 28.0)];
         fillBtn.tier = isPrimaryRow ? SSButtonTierPrimary : SSButtonTierSecondary;
         fillBtn.title = isPrimaryRow ? @"自動入力" : @"選択";
         fillBtn.palette = p;
@@ -6372,8 +7584,78 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [rowCard addSubview:fillBtn];
         [loopViews addObject:fillBtn];
 
+        SSButton *copyBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - actionColW, 44.0, copyW, 26.0)];
+        copyBtn.tier = SSButtonTierQuiet;
+        copyBtn.title = @"コピー";
+        copyBtn.trailingIcon = SSIconChevronDown;
+        copyBtn.palette = p;
+        __weak SSButton *weakCopyBtn = copyBtn;
+        copyBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            SSButton *b = weakCopyBtn;
+            if (!s || !b) return;
+            NSMenu *m = [s buildVaultCopyMenuForCipherId:cipherId
+                                             hasUsername:(userHint.length > 0)
+                                             hasPassword:hasPw
+                                                 hasTotp:hasTotp];
+            [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0.0, b.bounds.size.height + 2.0) inView:b];
+        };
+        [rowCard addSubview:copyBtn];
+        [loopViews addObject:copyBtn];
+
+        SSButton *editBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - editW - 10.0, 44.0, editW, 26.0)];
+        editBtn.tier = SSButtonTierQuiet;
+        editBtn.title = @"編集";
+        editBtn.palette = p;
+        editBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_vault_open_edit(s.windowId, cipherId.UTF8String);
+        };
+        [rowCard addSubview:editBtn];
+        [loopViews addObject:editBtn];
+
         y += rowH + rowGap;
     }
+
+    // Footer bar: max 2 bordered Secondary buttons + 1 Quiet button.
+    CGFloat footTop = cardH - footerH;
+    SSSurfaceBandView *footDiv = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(12.0, footTop, cardW - 24.0, 1.0)];
+    footDiv.fillColor = p.borderSubtle;
+    [card addSubview:footDiv];
+
+    SSButton *addBtn = [[SSButton alloc] initWithFrame:NSMakeRect(12.0, footTop + 10.0, 108.0, 28.0)];
+    addBtn.tier = SSButtonTierSecondary;
+    addBtn.leadingIcon = SSIconPlus;
+    addBtn.title = @"新規登録";
+    addBtn.palette = p;
+    addBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_create(s.windowId, false);
+    };
+    [card addSubview:addBtn];
+    [loopViews addObject:addBtn];
+
+    SSButton *genBtn = [[SSButton alloc] initWithFrame:NSMakeRect(128.0, footTop + 10.0, 126.0, 28.0)];
+    genBtn.tier = SSButtonTierSecondary;
+    genBtn.title = @"パスワード生成";
+    genBtn.palette = p;
+    genBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_generator(s.windowId, false);
+    };
+    [card addSubview:genBtn];
+    [loopViews addObject:genBtn];
+
+    SSButton *openVaultBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - 118.0, footTop + 10.0, 106.0, 28.0)];
+    openVaultBtn.tier = SSButtonTierQuiet;
+    openVaultBtn.title = @"保管庫を開く";
+    openVaultBtn.palette = p;
+    openVaultBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_vault_open_list(s.windowId);
+    };
+    [card addSubview:openVaultBtn];
+    [loopViews addObject:openVaultBtn];
 
     [loopViews addObject:closeBtn];
     ssWireClosedKeyViewLoop(loopViews);
@@ -6718,6 +8000,18 @@ void ss_macos_request_set_default_browser(void) {
     if (wid) ss_rust_on_toolbar_action(wid, SSToolbarActionVaultManage);
 }
 
+- (void)menuVaultCreateLogin:(id)sender {
+    (void)sender;
+    uint64_t wid = ssCurrentTargetWindowId();
+    if (wid) ss_rust_on_vault_open_create(wid, false);
+}
+
+- (void)menuVaultGenerator:(id)sender {
+    (void)sender;
+    uint64_t wid = ssCurrentTargetWindowId();
+    if (wid) ss_rust_on_vault_open_generator(wid, false);
+}
+
 - (void)menuVaultLockNow:(id)sender {
     (void)sender;
     ss_rust_on_menu_lock_vault();
@@ -6823,8 +8117,12 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     NSMenuItem *vPrimary = [vaultMenu addItemWithTitle:@"Bitwarden 解錠 / 自動入力" action:@selector(menuVaultPrimary:) keyEquivalent:@"L"];
     vPrimary.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     vPrimary.target = target;
-    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Bitwarden 管理シートを開く…" action:@selector(menuVaultSheet:) keyEquivalent:@""];
+    NSMenuItem *vSheet = [vaultMenu addItemWithTitle:@"Bitwarden 保管庫・検索…" action:@selector(menuVaultSheet:) keyEquivalent:@""];
     vSheet.target = target;
+    NSMenuItem *vCreate = [vaultMenu addItemWithTitle:@"新規ログインを登録…" action:@selector(menuVaultCreateLogin:) keyEquivalent:@""];
+    vCreate.target = target;
+    NSMenuItem *vGen = [vaultMenu addItemWithTitle:@"パスワードを生成…" action:@selector(menuVaultGenerator:) keyEquivalent:@""];
+    vGen.target = target;
     [vaultMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *vLock = [vaultMenu addItemWithTitle:@"今すぐ施錠" action:@selector(menuVaultLockNow:) keyEquivalent:@"l"];
     vLock.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
@@ -6950,6 +8248,12 @@ void ss_macos_schedule_state_flush(uint32_t delay_ms) {
 void ss_macos_dispatch_vault_unlock_ready(uint64_t job_id) {
     dispatch_async(dispatch_get_main_queue(), ^{
         ss_rust_on_vault_unlock_job_ready(job_id);
+    });
+}
+
+void ss_macos_dispatch_vault_crud_ready(uint64_t job_id) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ss_rust_on_vault_crud_job_ready(job_id);
     });
 }
 
@@ -7516,6 +8820,163 @@ void ss_macos_webview_autofill_async(
             NSString *jsonRes = (NSString *)result;
             ss_rust_on_autofill_finished(win_id, jsonRes.UTF8String, copied_totp, totp_remaining_secs);
         }];
+    }
+}
+
+void ss_macos_webview_fill_generated_password_async(
+    uint64_t win_id,
+    const char *tab_uuid,
+    const char *js_body,
+    const char *expected_origin,
+    const char *password_utf8,
+    bool use_context_target,
+    bool copied_to_clipboard
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid || !js_body || !expected_origin || !password_utf8) return;
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry.webView) return;
+
+        NSString *bodyStr = [NSString stringWithUTF8String:js_body];
+        NSDictionary<NSString *, id> *args = @{
+            @"expectedOrigin": [NSString stringWithUTF8String:expected_origin],
+            @"password": [NSString stringWithUTF8String:password_utf8],
+            @"useContextTarget": @(use_context_target ? YES : NO),
+        };
+        [entry.webView callAsyncJavaScript:bodyStr
+                                 arguments:args
+                                   inFrame:nil
+                            inContentWorld:WKContentWorld.defaultClientWorld
+                         completionHandler:^(id result, NSError *error) {
+            if (error || ![result isKindOfClass:[NSString class]]) {
+                const char *fallback =
+                    "{\"applied\":false,\"filled_count\":0,\"rejection_reason\":\"js_eval_error\"}";
+                ss_rust_on_generated_password_fill_finished(win_id, fallback, copied_to_clipboard);
+                return;
+            }
+            NSString *jsonRes = (NSString *)result;
+            ss_rust_on_generated_password_fill_finished(win_id, jsonRes.UTF8String, copied_to_clipboard);
+        }];
+    }
+}
+
+void ss_macos_webview_read_page_login_context_async(
+    uint64_t win_id,
+    const char *tab_uuid,
+    const char *js_body,
+    bool from_generator
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid || !js_body) {
+            ss_rust_on_page_login_context_ready(win_id, NULL, from_generator);
+            return;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry.webView || entry.isProvisionalNavigation) {
+            ss_rust_on_page_login_context_ready(win_id, NULL, from_generator);
+            return;
+        }
+        NSString *bodyStr = [NSString stringWithUTF8String:js_body];
+        [entry.webView callAsyncJavaScript:bodyStr
+                                 arguments:@{}
+                                   inFrame:nil
+                            inContentWorld:WKContentWorld.defaultClientWorld
+                         completionHandler:^(id result, NSError *error) {
+            if (error || ![result isKindOfClass:[NSString class]]) {
+                ss_rust_on_page_login_context_ready(win_id, NULL, from_generator);
+                return;
+            }
+            NSString *jsonRes = (NSString *)result;
+            ss_rust_on_page_login_context_ready(win_id, jsonRes.UTF8String, from_generator);
+        }];
+    }
+}
+
+static NSUInteger ssCountPrimaryButtonsInTree(NSView *root) {
+    if (!root || root.hidden) return 0;
+    NSUInteger count = 0;
+    if ([root isKindOfClass:[SSButton class]] && ((SSButton *)root).tier == SSButtonTierPrimary) {
+        count += 1;
+    }
+    for (NSView *sub in root.subviews) {
+        count += ssCountPrimaryButtonsInTree(sub);
+    }
+    return count;
+}
+
+static BOOL ssCheckClosedKeyLoopForViews(NSArray<NSView *> *views) {
+    NSMutableArray<NSView *> *ring = [NSMutableArray array];
+    for (NSView *v in views) {
+        if (ssIsKeyView(v)) [ring addObject:v];
+    }
+    if (ring.count < 2) return ring.count > 0;
+    for (NSUInteger i = 0; i < ring.count; i++) {
+        NSView *cur = ring[i];
+        NSView *expectedNext = ring[(i + 1) % ring.count];
+        if (cur.nextKeyView != expectedNext) return NO;
+    }
+    return YES;
+}
+
+bool ss_macos_vault_manage_probe(
+    uint64_t win_id,
+    uint32_t action,
+    const char *arg1_or_null,
+    const char *arg2_or_null
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) return false;
+        NSString *arg1 = arg1_or_null ? [NSString stringWithUTF8String:arg1_or_null] : @"";
+        NSString *arg2 = arg2_or_null ? [NSString stringWithUTF8String:arg2_or_null] : @"";
+        switch (action) {
+            case 1: {
+                // Verify overlay fits within root bounds, <= 1 Primary button, and closed Tab key loop.
+                NSView *card = ctrl.overlayBackdrop.cardView;
+                if (ctrl.overlayBackdrop.hidden || !card) return false;
+                if (!NSContainsRect(ctrl.rootView.bounds, card.frame)) return false;
+                if (ssCountPrimaryButtonsInTree(card) > 1) return false;
+                return ssCheckClosedKeyLoopForViews(ctrl.vaultManageKeyLoopViews);
+            }
+            case 2: {
+                // Trigger generator primary button (fill page / copy).
+                if (!ctrl.vaultGenPrimaryButton || !ctrl.vaultGenPrimaryButton.enabled) return false;
+                if (ctrl.vaultGenPrimaryButton.onClick) ctrl.vaultGenPrimaryButton.onClick();
+                return true;
+            }
+            case 3: {
+                // Fill editor name & username, click inline Generate password button.
+                if (!ctrl.vaultEditorNameInput || !ctrl.vaultEditorUserInput || !ctrl.vaultEditorGenButton) return false;
+                if (arg1.length > 0) ctrl.vaultEditorNameInput.textField.stringValue = arg1;
+                if (arg2.length > 0) ctrl.vaultEditorUserInput.textField.stringValue = arg2;
+                if (ctrl.vaultEditorGenButton.onClick) ctrl.vaultEditorGenButton.onClick();
+                return true;
+            }
+            case 4: {
+                // Click editor Save button.
+                if (!ctrl.vaultEditorSaveButton || !ctrl.vaultEditorSaveButton.enabled) return false;
+                if (ctrl.vaultEditorSaveButton.onClick) ctrl.vaultEditorSaveButton.onClick();
+                return true;
+            }
+            case 5: {
+                // Update editor name and password, then save.
+                if (!ctrl.vaultEditorNameInput || !ctrl.vaultEditorPasswordInput || !ctrl.vaultEditorSaveButton) return false;
+                if (arg1.length > 0) ctrl.vaultEditorNameInput.textField.stringValue = arg1;
+                if (arg2.length > 0) ctrl.vaultEditorPasswordInput.textField.stringValue = arg2;
+                if (ctrl.vaultEditorSaveButton.onClick) ctrl.vaultEditorSaveButton.onClick();
+                return true;
+            }
+            case 6: {
+                // Click editor Delete (trash) button.
+                if (!ctrl.vaultEditorDeleteButton || !ctrl.vaultEditorDeleteButton.enabled) return false;
+                if (ctrl.vaultEditorDeleteButton.onClick) ctrl.vaultEditorDeleteButton.onClick();
+                return true;
+            }
+            default:
+                return false;
+        }
     }
 }
 

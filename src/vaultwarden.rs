@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use aes::{Aes256, cipher::BlockCipherEncrypt};
@@ -34,6 +34,7 @@ use coset::{
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use rand::Rng;
 use rsa::{Oaep, PrivateKey, pkcs8::DecodePrivateKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -889,6 +890,32 @@ pub fn encrypt_cose_type7_utf8(
     encrypt_cose_type7_with_header(&padded, header, nonce, key)
 }
 
+/// Encrypts a UTF-8 string using an authenticated V1 Type 2 or V2 COSE Type 7 cipher string
+/// with a fresh CSPRNG IV/nonce matching `key`'s algorithm.
+pub fn encrypt_cipher_utf8(plaintext: &str, key: &SymmetricKey) -> Result<String, VaultError> {
+    let mut rng = rand::rng();
+    match &key.inner {
+        SymmetricKeyInner::Aes256CbcHmac { .. } => {
+            let mut iv = [0_u8; 16];
+            rng.fill_bytes(&mut iv);
+            encrypt_type2(plaintext.as_bytes(), &iv, key)
+        }
+        SymmetricKeyInner::Aes256Gcm { .. } => {
+            let mut nonce = [0_u8; 12];
+            rng.fill_bytes(&mut nonce);
+            encrypt_cose_type7_utf8(plaintext, &nonce, key)
+        }
+        SymmetricKeyInner::XChaCha20Poly1305 { .. } | SymmetricKeyInner::XAes256Gcm { .. } => {
+            let mut nonce = [0_u8; 24];
+            rng.fill_bytes(&mut nonce);
+            encrypt_cose_type7_utf8(plaintext, &nonce, key)
+        }
+        SymmetricKeyInner::Aes256Cbc { .. } => Err(VaultError::Crypto(
+            "legacy unauthenticated AES-256-CBC key cannot encrypt cipher strings".into(),
+        )),
+    }
+}
+
 pub fn encrypt_cose_type7_bytes(
     plaintext: &[u8],
     as_cose_key: bool,
@@ -1281,17 +1308,204 @@ pub struct VaultLoginUri {
     pub match_mode: UriMatchMode,
 }
 
+/// Decrypted Bitwarden folder entry.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct VaultFolder {
+    pub id: String,
+    pub name: String,
+}
+
 /// Decrypted in-memory Bitwarden Login item.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct VaultLoginItem {
     pub cipher_id: String,
     pub name: String,
+    pub folder_id: Option<String>,
     pub folder_name: Option<String>,
     pub organization_id: Option<String>,
     pub uris: Vec<VaultLoginUri>,
     pub username: Option<SecretString>,
     pub password: Option<SecretString>,
     pub totp_seed: Option<SecretString>,
+}
+
+/// Input payload for creating or updating a Bitwarden Login item.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct LoginCipherInput {
+    pub name: String,
+    pub folder_id: Option<String>,
+    pub username: Option<SecretString>,
+    pub password: Option<SecretString>,
+    pub totp: Option<SecretString>,
+    pub uris: Vec<String>,
+}
+
+impl fmt::Debug for LoginCipherInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginCipherInput")
+            .field("name", &self.name)
+            .field("folder_id", &self.folder_id)
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("has_totp", &self.totp.is_some())
+            .field("uri_count", &self.uris.len())
+            .finish()
+    }
+}
+
+/// Thread-transferable snapshot of active session keys and tokens for background API requests.
+#[derive(Clone)]
+pub struct VaultSessionContext {
+    pub server_url: String,
+    pub email: String,
+    pub access_token: SecretString,
+    pub user_key: SymmetricKey,
+    pub org_keys: HashMap<String, SymmetricKey>,
+    pub folder_names: HashMap<String, String>,
+    pub resume: Option<VaultSessionResumeMaterial>,
+}
+
+impl Zeroize for VaultSessionContext {
+    fn zeroize(&mut self) {
+        self.server_url.zeroize();
+        self.email.zeroize();
+        self.access_token.zeroize();
+        self.user_key.zeroize();
+        for (mut k, mut v) in self.org_keys.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        for (mut k, mut v) in self.folder_names.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.resume = None;
+    }
+}
+
+impl Drop for VaultSessionContext {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for VaultSessionContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSessionContext")
+            .field("server_url", &self.server_url)
+            .field("email", &self.email)
+            .field("org_key_count", &self.org_keys.len())
+            .field("has_resume", &self.resume.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of a single Login cipher create or update operation.
+pub struct VaultCipherMutation {
+    pub item: VaultLoginItem,
+    pub raw_cipher: serde_json::Value,
+}
+
+impl Zeroize for VaultCipherMutation {
+    fn zeroize(&mut self) {
+        self.item.zeroize();
+        zeroize_json_value(&mut self.raw_cipher);
+    }
+}
+
+impl Drop for VaultCipherMutation {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for VaultCipherMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultCipherMutation")
+            .field("item", &self.item)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Full decrypted vault snapshot returned by manual resync.
+pub struct VaultSyncSnapshot {
+    pub org_keys: HashMap<String, SymmetricKey>,
+    pub folders: Vec<VaultFolder>,
+    pub items: Vec<VaultLoginItem>,
+    pub raw_ciphers: HashMap<String, serde_json::Value>,
+}
+
+impl Zeroize for VaultSyncSnapshot {
+    fn zeroize(&mut self) {
+        for (mut k, mut v) in self.org_keys.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.folders.zeroize();
+        self.items.zeroize();
+        for (mut k, mut v) in self.raw_ciphers.drain() {
+            k.zeroize();
+            zeroize_json_value(&mut v);
+        }
+    }
+}
+
+impl Drop for VaultSyncSnapshot {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Outcome of an authenticated Bitwarden API request that may have refreshed tokens on HTTP 401.
+pub struct VaultApiOutcome<T> {
+    pub result: Result<T, VaultError>,
+    pub updated_access_token: Option<SecretString>,
+    pub updated_resume: Option<VaultSessionResumeMaterial>,
+}
+
+fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+}
+
+fn current_rfc3339_utc_timestamp() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = i64::try_from(total_secs / 86_400).unwrap_or(0);
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z.rem_euclid(146_097)).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 impl fmt::Debug for VaultLoginItem {
@@ -1878,10 +2092,15 @@ fn decrypt_single_login_cipher(
         return None;
     }
 
-    let folder_name = cipher
+    let folder_id = cipher
         .folder_id
         .as_deref()
-        .and_then(|fid| folder_names.get(fid.trim()).cloned());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let folder_name = folder_id
+        .as_deref()
+        .and_then(|fid| folder_names.get(fid).cloned());
 
     let (username, password, totp_seed, uris) = match &cipher.login {
         Some(login) => {
@@ -1918,6 +2137,7 @@ fn decrypt_single_login_cipher(
     Some(VaultLoginItem {
         cipher_id: cipher_id.to_owned(),
         name,
+        folder_id,
         folder_name,
         organization_id: cipher.organization_id.clone(),
         uris,
@@ -1979,23 +2199,75 @@ fn unlock_user_key<'a>(
         })
 }
 
-fn verify_and_decrypt_with_user_key(
-    payload: &SyncPayload,
-    user_key: &SymmetricKey,
-) -> Result<Vec<VaultLoginItem>, VaultError> {
-    for private_key in profile_private_keys(&payload.profile) {
-        decrypt_cipher_string(private_key, user_key).map_err(|_| {
-            VaultError::Crypto("resume user key failed private key verification".into())
-        })?;
-    }
-    decrypt_with_user_key(payload, user_key, DecryptionMode::VerifyResume)
+fn sorted_vault_folders(folder_names: &HashMap<String, String>) -> Vec<VaultFolder> {
+    let mut folders: Vec<VaultFolder> = folder_names
+        .iter()
+        .map(|(id, name)| VaultFolder {
+            id: id.clone(),
+            name: name.clone(),
+        })
+        .collect();
+    folders.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    folders
 }
 
-fn decrypt_with_user_key(
+fn extract_raw_ciphers_from_sync_value(
+    sync_val: &serde_json::Value,
+) -> HashMap<String, serde_json::Value> {
+    let mut map = HashMap::new();
+    let Some(obj) = sync_val.as_object() else {
+        return map;
+    };
+    let ciphers_val = obj.get("ciphers").or_else(|| obj.get("Ciphers"));
+    if let Some(serde_json::Value::Array(arr)) = ciphers_val {
+        for entry in arr {
+            if let Some(id) = entry
+                .get("id")
+                .or_else(|| entry.get("Id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert(id.to_owned(), entry.clone());
+            }
+        }
+    }
+    map
+}
+
+fn build_raw_ciphers_from_sync_payload(
+    payload: &SyncPayload,
+) -> HashMap<String, serde_json::Value> {
+    let mut map = HashMap::with_capacity(payload.ciphers.len());
+    for cipher in &payload.ciphers {
+        let id = cipher.id.trim();
+        if !id.is_empty()
+            && let Ok(val) = serde_json::to_value(cipher)
+        {
+            map.insert(id.to_owned(), val);
+        }
+    }
+    map
+}
+
+fn decrypt_full_sync_snapshot(
     payload: &SyncPayload,
     user_key: &SymmetricKey,
+    raw_ciphers: HashMap<String, serde_json::Value>,
     mode: DecryptionMode,
-) -> Result<Vec<VaultLoginItem>, VaultError> {
+) -> Result<VaultSyncSnapshot, VaultError> {
+    if mode == DecryptionMode::VerifyResume {
+        for private_key in profile_private_keys(&payload.profile) {
+            decrypt_cipher_string(private_key, user_key).map_err(|_| {
+                VaultError::Crypto("resume user key failed private key verification".into())
+            })?;
+        }
+    }
     let org_keys = decrypt_org_keys(&payload.profile, user_key);
     let folder_names = decrypt_folder_names(&payload.folders, user_key, mode)?;
     let mut items = Vec::new();
@@ -2018,7 +2290,36 @@ fn decrypt_with_user_key(
             ));
         }
     }
-    Ok(items)
+    let folders = sorted_vault_folders(&folder_names);
+    Ok(VaultSyncSnapshot {
+        org_keys,
+        folders,
+        items,
+        raw_ciphers,
+    })
+}
+
+#[cfg(test)]
+fn verify_and_decrypt_with_user_key(
+    payload: &SyncPayload,
+    user_key: &SymmetricKey,
+) -> Result<Vec<VaultLoginItem>, VaultError> {
+    let mut snapshot = decrypt_full_sync_snapshot(
+        payload,
+        user_key,
+        HashMap::new(),
+        DecryptionMode::VerifyResume,
+    )?;
+    Ok(std::mem::take(&mut snapshot.items))
+}
+
+fn decrypt_with_user_key(
+    payload: &SyncPayload,
+    user_key: &SymmetricKey,
+    mode: DecryptionMode,
+) -> Result<Vec<VaultLoginItem>, VaultError> {
+    let mut snapshot = decrypt_full_sync_snapshot(payload, user_key, HashMap::new(), mode)?;
+    Ok(std::mem::take(&mut snapshot.items))
 }
 
 pub fn decrypt_sync_payload(
@@ -2418,12 +2719,12 @@ impl VaultwardenClient {
         resume: &VaultSessionResumeMaterial,
         token: &mut TokenResponse,
     ) -> Result<VaultwardenVault, VaultError> {
-        let payload = self
-            .fetch_sync(&token.access_token)
-            .map_err(|err| match err {
-                VaultError::Unauthorized(_) => VaultError::SessionExpired,
-                other => other,
-            })?;
+        let (payload, raw_ciphers) =
+            self.fetch_sync_with_raw(&token.access_token)
+                .map_err(|err| match err {
+                    VaultError::Unauthorized(_) => VaultError::SessionExpired,
+                    other => other,
+                })?;
         if payload.profile.email.trim().to_lowercase() != resume.email_lower {
             return Err(VaultError::SessionExpired);
         }
@@ -2434,26 +2735,156 @@ impl VaultwardenClient {
         {
             return Err(VaultError::SessionExpired);
         }
+        let mut snapshot = decrypt_full_sync_snapshot(
+            &payload,
+            &resume.user_key,
+            raw_ciphers,
+            DecryptionMode::VerifyResume,
+        )?;
         Ok(VaultwardenVault {
             resume: None,
             unlocked: Some(UnlockedVault {
                 server_url: self.server_url.clone(),
                 email: resume.email_lower.clone(),
                 access_token: SecretString::new(std::mem::take(&mut token.access_token)),
-                items: verify_and_decrypt_with_user_key(&payload, &resume.user_key)?,
+                user_key: resume.user_key.clone(),
+                org_keys: std::mem::take(&mut snapshot.org_keys),
+                folders: std::mem::take(&mut snapshot.folders),
+                items: std::mem::take(&mut snapshot.items),
+                raw_ciphers: std::mem::take(&mut snapshot.raw_ciphers),
             }),
         })
     }
 
-    fn fetch_sync(&self, access_token: &str) -> Result<SyncPayload, VaultError> {
-        let url = format!("{}/api/sync", self.server_url);
+    fn execute_authenticated_request<F>(
+        &self,
+        access_token: &str,
+        resume: Option<&VaultSessionResumeMaterial>,
+        mut send: F,
+    ) -> VaultApiOutcome<(u16, Zeroizing<Vec<u8>>)>
+    where
+        F: FnMut(&str) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError>,
+    {
+        let first = match send(access_token) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        if first.0 != 401 {
+            return VaultApiOutcome {
+                result: Ok(first),
+                updated_access_token: None,
+                updated_resume: None,
+            };
+        }
+        let Some(resume_mat) = resume else {
+            return VaultApiOutcome {
+                result: Err(VaultError::Unauthorized(
+                    "Bitwarden rejected access token".into(),
+                )),
+                updated_access_token: None,
+                updated_resume: None,
+            };
+        };
+
+        let mut token = match resume_mat
+            .verify_user_key()
+            .and_then(|()| self.refresh_token(resume_mat))
+        {
+            Ok(tok) => tok,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let rotated = token
+            .refresh_token
+            .take_if(|v| !v.is_empty() && v != resume_mat.refresh_token.expose_secret());
+        let updated_resume = rotated.map(|value| {
+            let mut updated = resume_mat.clone();
+            updated.refresh_token = SecretString::new(value);
+            updated
+        });
+        let new_access = SecretString::new(std::mem::take(&mut token.access_token));
+        let retry = send(new_access.expose_secret());
+        let final_res = match retry {
+            Ok((401 | 403, _)) => Err(VaultError::SessionExpired),
+            other => other,
+        };
+        VaultApiOutcome {
+            result: final_res,
+            updated_access_token: Some(new_access),
+            updated_resume,
+        }
+    }
+
+    fn send_authorized_get(
+        &self,
+        url: &str,
+        access_token: &str,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError> {
         let auth_value = Zeroizing::new(format!("Bearer {access_token}"));
-        let mut resp = apply_bitwarden_client_headers(self.agent.get(&url))
+        let mut resp = apply_bitwarden_client_headers(self.agent.get(url))
             .header("Authorization", auth_value.as_str())
             .call()
-            .map_err(|e| VaultError::Network(format!("sync request failed: {e}")))?;
-
+            .map_err(|e| VaultError::Network(format!("GET request failed: {e}")))?;
         let status = resp.status().as_u16();
+        let data = Zeroizing::new(
+            resp.body_mut()
+                .read_to_vec()
+                .map_err(|e| VaultError::Network(format!("failed reading GET response: {e}")))?,
+        );
+        Ok((status, data))
+    }
+
+    fn send_authorized_json(
+        &self,
+        is_put: bool,
+        url: &str,
+        access_token: &str,
+        body_bytes: &[u8],
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError> {
+        let auth_value = Zeroizing::new(format!("Bearer {access_token}"));
+        let req = if is_put {
+            apply_bitwarden_client_headers(self.agent.put(url))
+        } else {
+            apply_bitwarden_client_headers(self.agent.post(url))
+        };
+        let mut resp = req
+            .header("Authorization", auth_value.as_str())
+            .header("Content-Type", "application/json")
+            .send(body_bytes)
+            .map_err(|e| VaultError::Network(format!("API request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let data = Zeroizing::new(
+            resp.body_mut()
+                .read_to_vec()
+                .map_err(|e| VaultError::Network(format!("failed reading API response: {e}")))?,
+        );
+        Ok((status, data))
+    }
+
+    fn fetch_sync_with_raw(
+        &self,
+        access_token: &str,
+    ) -> Result<(SyncPayload, HashMap<String, serde_json::Value>), VaultError> {
+        let url = format!("{}/api/sync", self.server_url);
+        let (status, bytes) = self.send_authorized_get(&url, access_token)?;
+        Self::parse_sync_response(status, &bytes)
+    }
+
+    fn parse_sync_response(
+        status: u16,
+        bytes: &[u8],
+    ) -> Result<(SyncPayload, HashMap<String, serde_json::Value>), VaultError> {
         if status == 429 {
             return Err(VaultError::RateLimited(
                 "sync endpoint returned HTTP 429".into(),
@@ -2469,10 +2900,587 @@ impl VaultwardenClient {
                 "sync endpoint returned HTTP {status}"
             )));
         }
+        let mut raw_val: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| VaultError::Network(format!("invalid sync JSON: {e}")))?;
+        let raw_ciphers = extract_raw_ciphers_from_sync_value(&raw_val);
+        let payload_res = serde_json::from_value::<SyncPayload>(raw_val.clone())
+            .map_err(|e| VaultError::Network(format!("invalid sync JSON: {e}")));
+        zeroize_json_value(&mut raw_val);
+        Ok((payload_res?, raw_ciphers))
+    }
 
-        resp.body_mut()
-            .read_json::<SyncPayload>()
-            .map_err(|e| VaultError::Network(format!("invalid sync JSON: {e}")))
+    fn validate_cipher_id(cipher_id: &str) -> Result<&str, VaultError> {
+        let id = cipher_id.trim();
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains('?')
+            || id.contains('#')
+            || id.contains("..")
+            || id.chars().any(char::is_whitespace)
+        {
+            return Err(VaultError::InvalidInput("invalid cipher ID".into()));
+        }
+        Ok(id)
+    }
+
+    fn sanitize_login_input_uris(raw_uris: &[String]) -> Result<Vec<String>, VaultError> {
+        let mut clean = Vec::new();
+        for raw in raw_uris {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sanitized = sanitize_vault_login_uri(trimmed)
+                .map_err(|e| VaultError::InvalidInput(format!("URI が無効です ({e})")))?;
+            clean.push(sanitized);
+        }
+        Ok(clean)
+    }
+
+    fn encrypt_optional_secret(
+        val: Option<&SecretString>,
+        key: &SymmetricKey,
+    ) -> Result<serde_json::Value, VaultError> {
+        match val
+            .map(SecretString::expose_secret)
+            .filter(|s| !s.is_empty())
+        {
+            Some(plain) => Ok(serde_json::Value::String(encrypt_cipher_utf8(plain, key)?)),
+            None => Ok(serde_json::Value::Null),
+        }
+    }
+
+    fn parse_cipher_mutation_response(
+        status: u16,
+        bytes: &[u8],
+        fallback_sent: Option<serde_json::Value>,
+        ctx: &VaultSessionContext,
+    ) -> Result<VaultCipherMutation, VaultError> {
+        if status == 429 {
+            return Err(VaultError::RateLimited(
+                "cipher API returned HTTP 429".into(),
+            ));
+        }
+        if status == 401 || status == 403 {
+            return Err(VaultError::Unauthorized(
+                "Bitwarden rejected access token".into(),
+            ));
+        }
+        if status == 404 {
+            return Err(VaultError::ItemNotFound("cipher not found".into()));
+        }
+        if !(200..300).contains(&status) {
+            return Err(VaultError::Network(format!(
+                "cipher API returned HTTP {status}"
+            )));
+        }
+        let raw_cipher: serde_json::Value = if bytes.is_empty() {
+            fallback_sent.ok_or_else(|| VaultError::Network("empty cipher API response".into()))?
+        } else {
+            serde_json::from_slice(bytes)
+                .map_err(|e| VaultError::Network(format!("invalid cipher JSON: {e}")))?
+        };
+        let sync_cipher: SyncCipher = serde_json::from_value(raw_cipher.clone())
+            .map_err(|e| VaultError::Network(format!("invalid cipher structure: {e}")))?;
+        let item = decrypt_single_login_cipher(
+            &sync_cipher,
+            &ctx.user_key,
+            &ctx.org_keys,
+            &ctx.folder_names,
+            DecryptionMode::BestEffort,
+        )
+        .ok_or_else(|| VaultError::Crypto("failed to decrypt saved cipher response".into()))?;
+        Ok(VaultCipherMutation { item, raw_cipher })
+    }
+
+    /// Creates a new Login cipher (`POST /api/ciphers`) encrypted with the user's symmetric key.
+    pub fn create_login_cipher(
+        &self,
+        ctx: &VaultSessionContext,
+        input: &LoginCipherInput,
+    ) -> VaultApiOutcome<VaultCipherMutation> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return VaultApiOutcome {
+                result: Err(VaultError::InvalidInput("項目名を入力してください".into())),
+                updated_access_token: None,
+                updated_resume: None,
+            };
+        }
+        let clean_uris = match Self::sanitize_login_input_uris(&input.uris) {
+            Ok(uris) => uris,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let body_res = (|| -> Result<Zeroizing<Vec<u8>>, VaultError> {
+            let enc_name = encrypt_cipher_utf8(name, &ctx.user_key)?;
+            let enc_user = Self::encrypt_optional_secret(input.username.as_ref(), &ctx.user_key)?;
+            let enc_pw = Self::encrypt_optional_secret(input.password.as_ref(), &ctx.user_key)?;
+            let enc_totp = Self::encrypt_optional_secret(input.totp.as_ref(), &ctx.user_key)?;
+            let mut enc_uris = Vec::with_capacity(clean_uris.len());
+            for u in &clean_uris {
+                enc_uris.push(json!({
+                    "uri": encrypt_cipher_utf8(u, &ctx.user_key)?,
+                    "match": serde_json::Value::Null,
+                }));
+            }
+            let folder_val = input
+                .folder_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or(serde_json::Value::Null, |s| {
+                    serde_json::Value::String(s.to_owned())
+                });
+            let payload = json!({
+                "type": 1,
+                "name": enc_name,
+                "folderId": folder_val,
+                "favorite": false,
+                "reprompt": 0,
+                "notes": serde_json::Value::Null,
+                "login": {
+                    "username": enc_user,
+                    "password": enc_pw,
+                    "totp": enc_totp,
+                    "uris": enc_uris,
+                }
+            });
+            serde_json::to_vec(&payload)
+                .map(Zeroizing::new)
+                .map_err(|e| VaultError::Crypto(format!("cipher JSON serialize failed: {e}")))
+        })();
+        let body_bytes = match body_res {
+            Ok(b) => b,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let url = format!("{}/api/ciphers", self.server_url);
+        let outcome = self.execute_authenticated_request(
+            ctx.access_token.expose_secret(),
+            ctx.resume.as_ref(),
+            |tok| self.send_authorized_json(false, &url, tok, &body_bytes),
+        );
+        let result = outcome.result.and_then(|(status, resp_bytes)| {
+            Self::parse_cipher_mutation_response(status, &resp_bytes, None, ctx)
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: outcome.updated_access_token,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
+    fn resolve_cipher_active_key<'a>(
+        raw_obj: &serde_json::Map<String, serde_json::Value>,
+        ctx: &'a VaultSessionContext,
+    ) -> Result<(&'a SymmetricKey, Option<SymmetricKey>), VaultError> {
+        let org_id = raw_obj
+            .get("organizationId")
+            .or_else(|| raw_obj.get("OrganizationId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let base_key = match org_id {
+            Some(oid) => ctx
+                .org_keys
+                .get(oid)
+                .ok_or_else(|| VaultError::Crypto("missing organization key for cipher".into()))?,
+            None => &ctx.user_key,
+        };
+        let enc_cipher_key = raw_obj
+            .get("key")
+            .or_else(|| raw_obj.get("Key"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let per_cipher_key = match enc_cipher_key {
+            Some(enc) => Some(decrypt_symmetric_key_cipher_string(enc, base_key)?),
+            None => None,
+        };
+        Ok((base_key, per_cipher_key))
+    }
+
+    fn extract_existing_uri_match_modes(
+        login_obj: &serde_json::Map<String, serde_json::Value>,
+        active_key: &SymmetricKey,
+    ) -> HashMap<String, serde_json::Value> {
+        let mut match_modes = HashMap::new();
+        let uris_val = login_obj.get("uris").or_else(|| login_obj.get("Uris"));
+        if let Some(serde_json::Value::Array(arr)) = uris_val {
+            for entry in arr {
+                if let Some(enc_uri) = entry
+                    .get("uri")
+                    .or_else(|| entry.get("Uri"))
+                    .and_then(serde_json::Value::as_str)
+                    && let Ok(plain) = decrypt_cipher_string(enc_uri, active_key)
+                    && let Ok(text) = std::str::from_utf8(&plain)
+                    && let Ok(sanitized) = sanitize_vault_login_uri(text)
+                {
+                    let m = entry
+                        .get("match")
+                        .or_else(|| entry.get("Match"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    match_modes.entry(sanitized).or_insert(m);
+                }
+            }
+        }
+        match_modes
+    }
+
+    fn append_password_history_if_changed(
+        obj: &mut serde_json::Map<String, serde_json::Value>,
+        input: &LoginCipherInput,
+        active_key: &SymmetricKey,
+    ) {
+        let old_enc_password = obj
+            .get("login")
+            .or_else(|| obj.get("Login"))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|l| l.get("password").or_else(|| l.get("Password")))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(old_enc) = old_enc_password else {
+            return;
+        };
+        let old_plain = decrypt_cipher_string(&old_enc, active_key).ok();
+        let old_str = old_plain
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .filter(|s| !s.is_empty());
+        let new_str = input
+            .password
+            .as_ref()
+            .map(SecretString::expose_secret)
+            .filter(|s| !s.is_empty());
+        if old_str.is_none() || old_str == new_str {
+            return;
+        }
+        let hist_entry = json!({
+            "lastUsedDate": current_rfc3339_utc_timestamp(),
+            "password": old_enc,
+        });
+        let existing = obj
+            .remove("PasswordHistory")
+            .or_else(|| obj.remove("passwordHistory"));
+        let mut history = match existing {
+            Some(serde_json::Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        };
+        history.push(hist_entry);
+        obj.insert("passwordHistory".into(), serde_json::Value::Array(history));
+    }
+
+    fn json_case_key<'a>(
+        map: &serde_json::Map<String, serde_json::Value>,
+        pascal: &'a str,
+        camel: &'a str,
+    ) -> &'a str {
+        if map.contains_key(pascal) && !map.contains_key(camel) {
+            pascal
+        } else {
+            camel
+        }
+    }
+
+    fn apply_login_edit_to_raw_cipher(
+        raw_val: &mut serde_json::Value,
+        input: &LoginCipherInput,
+        clean_uris: &[String],
+        ctx: &VaultSessionContext,
+    ) -> Result<(), VaultError> {
+        let obj = raw_val
+            .as_object_mut()
+            .ok_or_else(|| VaultError::Crypto("cipher JSON is not an object".into()))?;
+        let (base_key, per_cipher_key) = Self::resolve_cipher_active_key(obj, ctx)?;
+        let active_key = per_cipher_key.as_ref().unwrap_or(base_key);
+
+        Self::append_password_history_if_changed(obj, input, active_key);
+
+        let name_key = Self::json_case_key(obj, "Name", "name");
+        obj.insert(
+            name_key.into(),
+            serde_json::Value::String(encrypt_cipher_utf8(input.name.trim(), active_key)?),
+        );
+        let folder_key = Self::json_case_key(obj, "FolderId", "folderId");
+        let folder_val = input
+            .folder_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.to_owned())
+            });
+        obj.insert(folder_key.into(), folder_val);
+        if !obj.contains_key("type") && !obj.contains_key("Type") {
+            obj.insert("type".into(), json!(1));
+        }
+
+        let login_key = Self::json_case_key(obj, "Login", "login");
+        if !obj.get(login_key).is_some_and(serde_json::Value::is_object) {
+            obj.insert(login_key.into(), json!({}));
+        }
+        let login_obj = obj
+            .get_mut(login_key)
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| VaultError::Crypto("missing login object in cipher".into()))?;
+
+        let existing_match_modes = Self::extract_existing_uri_match_modes(login_obj, active_key);
+        let user_key_name = Self::json_case_key(login_obj, "Username", "username");
+        let pw_key_name = Self::json_case_key(login_obj, "Password", "password");
+        let totp_key_name = Self::json_case_key(login_obj, "Totp", "totp");
+        let uris_key_name = Self::json_case_key(login_obj, "Uris", "uris");
+
+        login_obj.insert(
+            user_key_name.into(),
+            Self::encrypt_optional_secret(input.username.as_ref(), active_key)?,
+        );
+        login_obj.insert(
+            pw_key_name.into(),
+            Self::encrypt_optional_secret(input.password.as_ref(), active_key)?,
+        );
+        login_obj.insert(
+            totp_key_name.into(),
+            Self::encrypt_optional_secret(input.totp.as_ref(), active_key)?,
+        );
+
+        let mut enc_uris = Vec::with_capacity(clean_uris.len());
+        for u in clean_uris {
+            let match_mode = existing_match_modes
+                .get(u)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            enc_uris.push(json!({
+                "uri": encrypt_cipher_utf8(u, active_key)?,
+                "match": match_mode,
+            }));
+        }
+        login_obj.insert(uris_key_name.into(), serde_json::Value::Array(enc_uris));
+        Ok(())
+    }
+
+    fn fetch_raw_cipher_for_edit(
+        &self,
+        url: &str,
+        valid_id: &str,
+        ctx: &VaultSessionContext,
+        fallback_raw_cipher: Option<&serde_json::Value>,
+    ) -> VaultApiOutcome<serde_json::Value> {
+        let get_outcome = self.execute_authenticated_request(
+            ctx.access_token.expose_secret(),
+            ctx.resume.as_ref(),
+            |tok| self.send_authorized_get(url, tok),
+        );
+        let result = match get_outcome.result {
+            Ok((status, bytes)) if (200..300).contains(&status) => serde_json::from_slice(&bytes)
+                .map_err(|e| VaultError::Network(format!("invalid GET cipher JSON: {e}"))),
+            Ok((404 | 405, _)) => fallback_raw_cipher
+                .cloned()
+                .ok_or_else(|| VaultError::ItemNotFound(valid_id.to_owned())),
+            Ok((429, _)) => Err(VaultError::RateLimited(
+                "cipher GET returned HTTP 429".into(),
+            )),
+            Ok((401 | 403, _)) => Err(VaultError::Unauthorized(
+                "Bitwarden rejected access token".into(),
+            )),
+            Ok((status, _)) => Err(VaultError::Network(format!(
+                "cipher GET returned HTTP {status}"
+            ))),
+            Err(err) => Err(err),
+        };
+        VaultApiOutcome {
+            result,
+            updated_access_token: get_outcome.updated_access_token,
+            updated_resume: get_outcome.updated_resume,
+        }
+    }
+
+    /// Updates an existing Login cipher (`GET /api/ciphers/{id}` + `PUT /api/ciphers/{id}`),
+    /// preserving all unedited fields, per-cipher/org keys, and appending `passwordHistory`.
+    pub fn update_login_cipher(
+        &self,
+        ctx: &VaultSessionContext,
+        cipher_id: &str,
+        input: &LoginCipherInput,
+        fallback_raw_cipher: Option<&serde_json::Value>,
+    ) -> VaultApiOutcome<VaultCipherMutation> {
+        let valid_id = match Self::validate_cipher_id(cipher_id) {
+            Ok(id) => id,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        if input.name.trim().is_empty() {
+            return VaultApiOutcome {
+                result: Err(VaultError::InvalidInput("項目名を入力してください".into())),
+                updated_access_token: None,
+                updated_resume: None,
+            };
+        }
+        let clean_uris = match Self::sanitize_login_input_uris(&input.uris) {
+            Ok(uris) => uris,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+
+        let url = format!("{}/api/ciphers/{valid_id}", self.server_url);
+        let fetched = self.fetch_raw_cipher_for_edit(&url, valid_id, ctx, fallback_raw_cipher);
+        let mut updated_access = fetched.updated_access_token;
+        let mut updated_resume = fetched.updated_resume;
+        let mut base_cipher = match fetched.result {
+            Ok(val) => val,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: updated_access,
+                    updated_resume,
+                };
+            }
+        };
+
+        let body_bytes =
+            match Self::apply_login_edit_to_raw_cipher(&mut base_cipher, input, &clean_uris, ctx)
+                .and_then(|()| {
+                    serde_json::to_vec(&base_cipher)
+                        .map(Zeroizing::new)
+                        .map_err(|e| {
+                            VaultError::Crypto(format!("cipher JSON serialize failed: {e}"))
+                        })
+                }) {
+                Ok(b) => b,
+                Err(err) => {
+                    zeroize_json_value(&mut base_cipher);
+                    return VaultApiOutcome {
+                        result: Err(err),
+                        updated_access_token: updated_access,
+                        updated_resume,
+                    };
+                }
+            };
+
+        let active_token = updated_access.as_ref().map_or(
+            ctx.access_token.expose_secret(),
+            SecretString::expose_secret,
+        );
+        let active_resume = updated_resume.as_ref().or(ctx.resume.as_ref());
+        let put_outcome = self.execute_authenticated_request(active_token, active_resume, |tok| {
+            self.send_authorized_json(true, &url, tok, &body_bytes)
+        });
+        if put_outcome.updated_access_token.is_some() {
+            updated_access = put_outcome.updated_access_token;
+        }
+        if put_outcome.updated_resume.is_some() {
+            updated_resume = put_outcome.updated_resume;
+        }
+
+        let result = put_outcome.result.and_then(|(status, resp_bytes)| {
+            Self::parse_cipher_mutation_response(
+                status,
+                &resp_bytes,
+                Some(base_cipher.clone()),
+                ctx,
+            )
+        });
+        zeroize_json_value(&mut base_cipher);
+        VaultApiOutcome {
+            result,
+            updated_access_token: updated_access,
+            updated_resume,
+        }
+    }
+
+    /// Moves a cipher to the server trash (`PUT /api/ciphers/{id}/delete`).
+    pub fn delete_cipher_to_trash(
+        &self,
+        ctx: &VaultSessionContext,
+        cipher_id: &str,
+    ) -> VaultApiOutcome<String> {
+        let valid_id = match Self::validate_cipher_id(cipher_id) {
+            Ok(id) => id,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let url = format!("{}/api/ciphers/{valid_id}/delete", self.server_url);
+        let outcome = self.execute_authenticated_request(
+            ctx.access_token.expose_secret(),
+            ctx.resume.as_ref(),
+            |tok| self.send_authorized_json(true, &url, tok, b""),
+        );
+        let result = outcome.result.and_then(|(status, _)| {
+            if status == 429 {
+                Err(VaultError::RateLimited(
+                    "cipher delete returned HTTP 429".into(),
+                ))
+            } else if status == 401 || status == 403 {
+                Err(VaultError::Unauthorized(
+                    "Bitwarden rejected access token".into(),
+                ))
+            } else if status == 404 {
+                Err(VaultError::ItemNotFound(valid_id.to_owned()))
+            } else if (200..300).contains(&status) {
+                Ok(valid_id.to_owned())
+            } else {
+                Err(VaultError::Network(format!(
+                    "cipher delete returned HTTP {status}"
+                )))
+            }
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: outcome.updated_access_token,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
+    /// Manually resyncs folders, org keys, ciphers, and raw cipher JSON (`GET /api/sync`).
+    pub fn resync_vault(&self, ctx: &VaultSessionContext) -> VaultApiOutcome<VaultSyncSnapshot> {
+        let url = format!("{}/api/sync", self.server_url);
+        let outcome = self.execute_authenticated_request(
+            ctx.access_token.expose_secret(),
+            ctx.resume.as_ref(),
+            |tok| self.send_authorized_get(&url, tok),
+        );
+        let result = outcome.result.and_then(|(status, bytes)| {
+            let (payload, raw_ciphers) = Self::parse_sync_response(status, &bytes)?;
+            decrypt_full_sync_snapshot(
+                &payload,
+                &ctx.user_key,
+                raw_ciphers,
+                DecryptionMode::BestEffort,
+            )
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: outcome.updated_access_token,
+            updated_resume: outcome.updated_resume,
+        }
     }
 }
 
@@ -2631,7 +3639,11 @@ struct UnlockedVault {
     server_url: String,
     email: String,
     access_token: SecretString,
+    user_key: SymmetricKey,
+    org_keys: HashMap<String, SymmetricKey>,
+    folders: Vec<VaultFolder>,
     items: Vec<VaultLoginItem>,
+    raw_ciphers: HashMap<String, serde_json::Value>,
 }
 
 impl Zeroize for UnlockedVault {
@@ -2639,7 +3651,17 @@ impl Zeroize for UnlockedVault {
         self.server_url.zeroize();
         self.email.zeroize();
         self.access_token.zeroize();
+        self.user_key.zeroize();
+        for (mut k, mut v) in self.org_keys.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.folders.zeroize();
         self.items.zeroize();
+        for (mut k, mut v) in self.raw_ciphers.drain() {
+            k.zeroize();
+            zeroize_json_value(&mut v);
+        }
     }
 }
 
@@ -2657,6 +3679,10 @@ impl fmt::Debug for VaultwardenVault {
             .field(
                 "item_count",
                 &self.unlocked.as_ref().map_or(0, |u| u.items.len()),
+            )
+            .field(
+                "folder_count",
+                &self.unlocked.as_ref().map_or(0, |u| u.folders.len()),
             )
             .finish()
     }
@@ -2683,6 +3709,245 @@ impl VaultwardenVault {
         self.unlocked.as_ref().map_or(0, |u| u.items.len())
     }
 
+    pub fn folders(&self) -> &[VaultFolder] {
+        self.unlocked.as_ref().map_or(&[], |u| u.folders.as_slice())
+    }
+
+    pub fn items(&self) -> &[VaultLoginItem] {
+        self.unlocked.as_ref().map_or(&[], |u| u.items.as_slice())
+    }
+
+    pub fn item_by_id(&self, cipher_id: &str) -> Option<&VaultLoginItem> {
+        self.unlocked
+            .as_ref()?
+            .items
+            .iter()
+            .find(|i| i.cipher_id == cipher_id)
+    }
+
+    pub fn raw_cipher_clone(&self, cipher_id: &str) -> Option<serde_json::Value> {
+        self.unlocked.as_ref()?.raw_ciphers.get(cipher_id).cloned()
+    }
+
+    pub fn session_context(
+        &self,
+        resume: Option<&VaultSessionResumeMaterial>,
+    ) -> Result<VaultSessionContext, VaultError> {
+        let inner = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        let folder_names = inner
+            .folders
+            .iter()
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect();
+        Ok(VaultSessionContext {
+            server_url: inner.server_url.clone(),
+            email: inner.email.clone(),
+            access_token: inner.access_token.clone(),
+            user_key: inner.user_key.clone(),
+            org_keys: inner.org_keys.clone(),
+            folder_names,
+            resume: resume.cloned(),
+        })
+    }
+
+    pub fn apply_token_update(&mut self, updated_access_token: Option<SecretString>) {
+        if let (Some(inner), Some(token)) = (self.unlocked.as_mut(), updated_access_token) {
+            inner.access_token = token;
+        }
+    }
+
+    pub fn apply_upserted_cipher(
+        &mut self,
+        mut mutation: VaultCipherMutation,
+        updated_access_token: Option<SecretString>,
+    ) -> Option<VaultLoginItem> {
+        let inner = self.unlocked.as_mut()?;
+        if let Some(token) = updated_access_token {
+            inner.access_token = token;
+        }
+        let item = mutation.item.clone();
+        let raw = std::mem::replace(&mut mutation.raw_cipher, serde_json::Value::Null);
+        if let Some(existing_raw) = inner.raw_ciphers.insert(item.cipher_id.clone(), raw) {
+            let mut old = existing_raw;
+            zeroize_json_value(&mut old);
+        }
+        if let Some(slot) = inner
+            .items
+            .iter_mut()
+            .find(|existing| existing.cipher_id == item.cipher_id)
+        {
+            *slot = item.clone();
+        } else {
+            inner.items.push(item.clone());
+        }
+        Some(item)
+    }
+
+    pub fn apply_deleted_cipher(
+        &mut self,
+        cipher_id: &str,
+        updated_access_token: Option<SecretString>,
+    ) -> bool {
+        let Some(inner) = self.unlocked.as_mut() else {
+            return false;
+        };
+        if let Some(token) = updated_access_token {
+            inner.access_token = token;
+        }
+        let before = inner.items.len();
+        inner.items.retain(|i| i.cipher_id != cipher_id);
+        if let Some(mut raw) = inner.raw_ciphers.remove(cipher_id) {
+            zeroize_json_value(&mut raw);
+        }
+        inner.items.len() != before
+    }
+
+    pub fn apply_resync_snapshot(
+        &mut self,
+        mut snapshot: VaultSyncSnapshot,
+        updated_access_token: Option<SecretString>,
+    ) -> Option<usize> {
+        let inner = self.unlocked.as_mut()?;
+        if let Some(token) = updated_access_token {
+            inner.access_token = token;
+        }
+        for (mut k, mut v) in inner.org_keys.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        inner.folders.zeroize();
+        inner.items.zeroize();
+        for (mut k, mut v) in inner.raw_ciphers.drain() {
+            k.zeroize();
+            zeroize_json_value(&mut v);
+        }
+        inner.org_keys = std::mem::take(&mut snapshot.org_keys);
+        inner.folders = std::mem::take(&mut snapshot.folders);
+        inner.items = std::mem::take(&mut snapshot.items);
+        inner.raw_ciphers = std::mem::take(&mut snapshot.raw_ciphers);
+        Some(inner.items.len())
+    }
+
+    pub fn create_login_cipher(
+        &mut self,
+        client: &VaultwardenClient,
+        input: &LoginCipherInput,
+        resume: Option<&VaultSessionResumeMaterial>,
+    ) -> VaultApiOutcome<VaultLoginItem> {
+        let ctx = match self.session_context(resume) {
+            Ok(c) => c,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let outcome = client.create_login_cipher(&ctx, input);
+        let updated_token_clone = outcome.updated_access_token.clone();
+        self.apply_token_update(outcome.updated_access_token);
+        let result = outcome.result.map(|mutation| {
+            self.apply_upserted_cipher(mutation, None)
+                .expect("vault remained unlocked during synchronous create")
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: updated_token_clone,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
+    pub fn update_login_cipher(
+        &mut self,
+        client: &VaultwardenClient,
+        cipher_id: &str,
+        input: &LoginCipherInput,
+        resume: Option<&VaultSessionResumeMaterial>,
+    ) -> VaultApiOutcome<VaultLoginItem> {
+        let ctx = match self.session_context(resume) {
+            Ok(c) => c,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let fallback = self.raw_cipher_clone(cipher_id);
+        let outcome = client.update_login_cipher(&ctx, cipher_id, input, fallback.as_ref());
+        let updated_token_clone = outcome.updated_access_token.clone();
+        self.apply_token_update(outcome.updated_access_token);
+        let result = outcome.result.map(|mutation| {
+            self.apply_upserted_cipher(mutation, None)
+                .expect("vault remained unlocked during synchronous update")
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: updated_token_clone,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
+    pub fn delete_cipher_to_trash(
+        &mut self,
+        client: &VaultwardenClient,
+        cipher_id: &str,
+        resume: Option<&VaultSessionResumeMaterial>,
+    ) -> VaultApiOutcome<()> {
+        let ctx = match self.session_context(resume) {
+            Ok(c) => c,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let outcome = client.delete_cipher_to_trash(&ctx, cipher_id);
+        let updated_token_clone = outcome.updated_access_token.clone();
+        self.apply_token_update(outcome.updated_access_token);
+        let result = outcome.result.map(|id| {
+            self.apply_deleted_cipher(&id, None);
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: updated_token_clone,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
+    pub fn resync(
+        &mut self,
+        client: &VaultwardenClient,
+        resume: Option<&VaultSessionResumeMaterial>,
+    ) -> VaultApiOutcome<usize> {
+        let ctx = match self.session_context(resume) {
+            Ok(c) => c,
+            Err(err) => {
+                return VaultApiOutcome {
+                    result: Err(err),
+                    updated_access_token: None,
+                    updated_resume: None,
+                };
+            }
+        };
+        let outcome = client.resync_vault(&ctx);
+        let updated_token_clone = outcome.updated_access_token.clone();
+        self.apply_token_update(outcome.updated_access_token);
+        let result = outcome.result.map(|snapshot| {
+            self.apply_resync_snapshot(snapshot, None)
+                .expect("vault remained unlocked during synchronous resync")
+        });
+        VaultApiOutcome {
+            result,
+            updated_access_token: updated_token_clone,
+            updated_resume: outcome.updated_resume,
+        }
+    }
+
     pub fn unlock(
         &mut self,
         client: &VaultwardenClient,
@@ -2703,7 +3968,7 @@ impl VaultwardenVault {
         let pw_hash = derive_master_password_hash(&master_key, &master_password);
 
         let mut token = client.authenticate_token(&email_lower, &pw_hash, two_factor_code)?;
-        let payload = client.fetch_sync(&token.access_token)?;
+        let (payload, raw_ciphers) = client.fetch_sync_with_raw(&token.access_token)?;
 
         let effective_kdf = resolve_effective_kdf(prelogin_kdf, &token, &payload.profile)?;
         let profile_email_lower = payload.profile.email.trim().to_lowercase();
@@ -2716,8 +3981,13 @@ impl VaultwardenVault {
             };
         let (user_key, encrypted_key) =
             unlock_user_key(&payload, token.key.as_deref(), &effective_master)?;
-        let items = decrypt_with_user_key(&payload, &user_key, DecryptionMode::BestEffort)?;
-        let count = items.len();
+        let mut snapshot = decrypt_full_sync_snapshot(
+            &payload,
+            &user_key,
+            raw_ciphers,
+            DecryptionMode::BestEffort,
+        )?;
+        let count = snapshot.items.len();
         self.lock();
         self.resume = token
             .refresh_token
@@ -2730,13 +4000,17 @@ impl VaultwardenVault {
                 refresh_token: SecretString::new(value),
                 encrypted_key_sha256: Some(hex_sha256(encrypted_key.as_bytes())),
                 user_key_sha256: hex_sha256(&user_key.to_encoded_bytes()),
-                user_key,
+                user_key: user_key.clone(),
             });
         self.unlocked = Some(UnlockedVault {
             server_url: client.server_url().to_owned(),
             email: email_lower,
             access_token: SecretString::new(std::mem::take(&mut token.access_token)),
-            items,
+            user_key,
+            org_keys: std::mem::take(&mut snapshot.org_keys),
+            folders: std::mem::take(&mut snapshot.folders),
+            items: std::mem::take(&mut snapshot.items),
+            raw_ciphers: std::mem::take(&mut snapshot.raw_ciphers),
         });
         Ok(count)
     }
@@ -2751,14 +4025,26 @@ impl VaultwardenVault {
     ) -> Result<usize, VaultError> {
         let master_password = master_password.into();
         let clean_server = VaultwardenClient::validate_server_url(server_url)?;
-        let items = decrypt_sync_payload(payload, fallback_key, &master_password, kdf)?;
-        let count = items.len();
+        let master_key = derive_master_key(&master_password, &payload.profile.email, kdf)?;
+        let (user_key, _) = unlock_user_key(payload, fallback_key, &master_key)?;
+        let raw_ciphers = build_raw_ciphers_from_sync_payload(payload);
+        let mut snapshot = decrypt_full_sync_snapshot(
+            payload,
+            &user_key,
+            raw_ciphers,
+            DecryptionMode::BestEffort,
+        )?;
+        let count = snapshot.items.len();
         self.lock();
         self.unlocked = Some(UnlockedVault {
             server_url: clean_server,
             email: payload.profile.email.trim().to_lowercase(),
             access_token: SecretString::new(String::new()),
-            items,
+            user_key,
+            org_keys: std::mem::take(&mut snapshot.org_keys),
+            folders: std::mem::take(&mut snapshot.folders),
+            items: std::mem::take(&mut snapshot.items),
+            raw_ciphers: std::mem::take(&mut snapshot.raw_ciphers),
         });
         Ok(count)
     }
@@ -3777,6 +5063,57 @@ mod tests {
             &*decrypt_cipher_string(&ct, &round_trip).unwrap(),
             b"cose-zeroize-check",
             "serialized COSE_Key bytes remain valid after temporary CoseKey is zeroized"
+        );
+    }
+
+    #[test]
+    fn encrypt_cipher_utf8_round_trips_all_authenticated_symmetric_key_algorithms() {
+        let keys = [
+            (
+                "V1 Aes256CbcHmac",
+                SymmetricKey::aes256_cbc_hmac([0x12; 32], [0x34; 32]),
+                "2.",
+            ),
+            (
+                "V2 Aes256Gcm",
+                SymmetricKey::aes256_gcm([0xaa; 16], [0x55; 32]),
+                "7.",
+            ),
+            (
+                "V2 XChaCha20Poly1305",
+                SymmetricKey::xchacha20_poly1305([0xbb; 16], [0x66; 32]),
+                "7.",
+            ),
+            (
+                "V2 XAes256Gcm",
+                SymmetricKey::xaes256_gcm([0xcc; 16], [0x77; 32]),
+                "7.",
+            ),
+        ];
+        for (label, key, prefix) in keys {
+            for sample in ["", "simple-pass", "P@ssw0rd!日本語🔑", &"a".repeat(96)] {
+                let ct1 = encrypt_cipher_utf8(sample, &key).unwrap();
+                let ct2 = encrypt_cipher_utf8(sample, &key).unwrap();
+                assert!(
+                    ct1.starts_with(prefix),
+                    "{label}: expected prefix {prefix}, got {ct1}"
+                );
+                assert_ne!(
+                    ct1, ct2,
+                    "{label}: fresh CSPRNG IV/nonce must produce distinct ciphertexts"
+                );
+                let dec = decrypt_cipher_string(&ct1, &key).unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&dec).unwrap(),
+                    sample,
+                    "{label}: round-trip plaintext mismatch"
+                );
+            }
+        }
+        let legacy = SymmetricKey::aes256_cbc([0x99; 32]);
+        assert!(
+            encrypt_cipher_utf8("legacy", &legacy).is_err(),
+            "legacy unauthenticated AES-256-CBC key must be rejected for encryption"
         );
     }
 }

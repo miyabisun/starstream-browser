@@ -1323,3 +1323,586 @@ fn restore_skips_deleted_non_login_and_inaccessible_organization_ciphers() {
     c.finish_async_vault_restore(id, client.refresh_and_sync(&resume));
     assert_eq!(c.vault().item_count(), 1);
 }
+
+struct CrudServerState {
+    email_lower: String,
+    expected_hash: String,
+    token_key: String,
+    ciphers: std::collections::HashMap<String, serde_json::Value>,
+    folders: Vec<serde_json::Value>,
+    profile: serde_json::Value,
+    expected_access_token: String,
+    expected_refresh_token: String,
+    next_access_token: String,
+    next_refresh_token: String,
+    force_next_401: bool,
+    return_404_on_get_cipher: bool,
+    last_put_payload: Option<serde_json::Value>,
+    created_seq: usize,
+    refresh_count: usize,
+}
+
+struct CrudFixtureBundle {
+    email: String,
+    password: String,
+    user_key: SymmetricKey,
+    wrapped_cipher_key: String,
+    old_personal_pw_enc: String,
+    state: Arc<std::sync::Mutex<CrudServerState>>,
+}
+
+fn build_crud_initial_ciphers(
+    is_v2: bool,
+    user_key: &SymmetricKey,
+    org_key: &SymmetricKey,
+) -> (
+    std::collections::HashMap<String, serde_json::Value>,
+    String,
+    String,
+) {
+    use starstream_browser::vaultwarden::encrypt_cipher_utf8;
+
+    let per_cipher_key = if is_v2 {
+        SymmetricKey::aes256_gcm([0x77; 16], [0x88; 32])
+    } else {
+        SymmetricKey::aes256_cbc_hmac([0x77; 32], [0x88; 32])
+    };
+    let wrapped_cipher_key = if is_v2 {
+        encrypt_cose_type7_bytes(
+            &per_cipher_key.to_cose_bytes().unwrap(),
+            true,
+            &[0x03; 24],
+            user_key,
+        )
+        .unwrap()
+    } else {
+        encrypt_type2(&per_cipher_key.to_encoded_bytes(), &[0x03; 16], user_key).unwrap()
+    };
+
+    let old_personal_pw_enc = encrypt_cipher_utf8("old-pass-1!", &per_cipher_key).unwrap();
+    let mut ciphers = std::collections::HashMap::new();
+    ciphers.insert(
+        "cipher-personal-rich".to_owned(),
+        serde_json::json!({
+            "id": "cipher-personal-rich",
+            "type": 1,
+            "folderId": "folder-work",
+            "organizationId": null,
+            "key": wrapped_cipher_key,
+            "name": encrypt_cipher_utf8("Personal Portal", &per_cipher_key).unwrap(),
+            "notes": encrypt_cipher_utf8("Keep this secret note intact", &per_cipher_key).unwrap(),
+            "favorite": true,
+            "reprompt": 1,
+            "collectionIds": ["col-1"],
+            "fields": [{"name": "field-enc", "value": "val-enc", "type": 0}],
+            "passwordHistory": [{"lastUsedDate": "2026-01-01T00:00:00.000Z", "password": "prev-enc"}],
+            "login": {
+                "username": encrypt_cipher_utf8("alice@personal.example", &per_cipher_key).unwrap(),
+                "password": old_personal_pw_enc,
+                "totp": null,
+                "fido2Credentials": [{"credentialId": "cred-keep"}],
+                "uris": [{"uri": encrypt_cipher_utf8("https://portal.example.com/login", &per_cipher_key).unwrap(), "match": 1}]
+            }
+        }),
+    );
+    ciphers.insert(
+        "cipher-org-1".to_owned(),
+        serde_json::json!({
+            "id": "cipher-org-1",
+            "type": 1,
+            "folderId": null,
+            "organizationId": "org-crud",
+            "key": null,
+            "name": encrypt_cipher_utf8("Org Admin", org_key).unwrap(),
+            "favorite": false,
+            "reprompt": 0,
+            "collectionIds": ["col-org"],
+            "login": {
+                "username": encrypt_cipher_utf8("admin@org.example", org_key).unwrap(),
+                "password": encrypt_cipher_utf8("org-old-pw!", org_key).unwrap(),
+                "totp": null,
+                "uris": [{"uri": encrypt_cipher_utf8("https://admin.example.com/", org_key).unwrap(), "match": null}]
+            }
+        }),
+    );
+    (ciphers, wrapped_cipher_key, old_personal_pw_enc)
+}
+
+fn build_crud_fixture(is_v2: bool) -> CrudFixtureBundle {
+    use starstream_browser::vaultwarden::encrypt_cose_type7_utf8;
+
+    let email = if is_v2 {
+        "crud-v2@example.com"
+    } else {
+        "crud-v1@example.com"
+    };
+    let password = "crud-master-password";
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let master_key = derive_master_key(password, email, kdf).unwrap();
+    let pw_hash = (*derive_master_password_hash(&master_key, password)).clone();
+    let stretched = stretch_master_key(&master_key);
+
+    let user_key = if is_v2 {
+        SymmetricKey::xaes256_gcm([0xab; 16], [0xcd; 32])
+    } else {
+        SymmetricKey::aes256_cbc_hmac([0x21; 32], [0x42; 32])
+    };
+    let enc_user_key =
+        encrypt_type2(&user_key.to_encoded_bytes(), &[0x01; 16], &stretched).unwrap();
+
+    let mut rng = rand::rng();
+    let rsa_priv = PrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa_pub = rsa_priv.to_public_key();
+    let rsa_der = rsa_priv.to_pkcs8_der().unwrap();
+    let enc_priv_key = if is_v2 {
+        encrypt_cose_type7_bytes(rsa_der.as_bytes(), false, &[0x02; 24], &user_key).unwrap()
+    } else {
+        encrypt_type2(rsa_der.as_bytes(), &[0x02; 16], &user_key).unwrap()
+    };
+
+    let org_key = if is_v2 {
+        SymmetricKey::xaes256_gcm([0x33; 16], [0x44; 32])
+    } else {
+        SymmetricKey::aes256_cbc_hmac([0x55; 32], [0x66; 32])
+    };
+    let enc_org_bytes = rsa_pub
+        .encrypt(&mut rng, Oaep::<Sha1>::new(), &org_key.to_encoded_bytes())
+        .unwrap();
+    let enc_org_key = format!("4.{}", B64.encode(enc_org_bytes));
+
+    let (initial_ciphers, wrapped_cipher_key, old_personal_pw_enc) =
+        build_crud_initial_ciphers(is_v2, &user_key, &org_key);
+
+    let folder_work_name = if is_v2 {
+        encrypt_cose_type7_utf8("Work", &[0x04; 24], &user_key).unwrap()
+    } else {
+        encrypt_type2(b"Work", &[0x04; 16], &user_key).unwrap()
+    };
+    let state = Arc::new(std::sync::Mutex::new(CrudServerState {
+        email_lower: email.to_owned(),
+        expected_hash: pw_hash,
+        token_key: enc_user_key.clone(),
+        ciphers: initial_ciphers,
+        folders: vec![serde_json::json!({"id": "folder-work", "name": folder_work_name})],
+        profile: serde_json::json!({
+            "id": "user-crud",
+            "email": email,
+            "key": enc_user_key,
+            "privateKey": enc_priv_key,
+            "organizations": [{"id": "org-crud", "key": enc_org_key}],
+            "kdf": 0,
+            "kdfIterations": 2000
+        }),
+        expected_access_token: "tok-1".into(),
+        expected_refresh_token: "ref-1".into(),
+        next_access_token: "tok-2".into(),
+        next_refresh_token: "ref-2".into(),
+        force_next_401: false,
+        return_404_on_get_cipher: false,
+        last_put_payload: None,
+        created_seq: 0,
+        refresh_count: 0,
+    }));
+
+    CrudFixtureBundle {
+        email: email.to_owned(),
+        password: password.to_owned(),
+        user_key,
+        wrapped_cipher_key,
+        old_personal_pw_enc,
+        state,
+    }
+}
+
+fn handle_crud_token_request(st: &mut CrudServerState, body_str: &str) -> (&'static str, String) {
+    let form: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes())
+            .into_owned()
+            .collect();
+    if form.get("grant_type").map(String::as_str) == Some("refresh_token")
+        && form.get("refresh_token").map(String::as_str) == Some(st.expected_refresh_token.as_str())
+    {
+        st.refresh_count += 1;
+        st.expected_access_token = st.next_access_token.clone();
+        st.expected_refresh_token = st.next_refresh_token.clone();
+        return (
+            "200 OK",
+            serde_json::json!({
+                "access_token": st.expected_access_token,
+                "refresh_token": st.expected_refresh_token,
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })
+            .to_string(),
+        );
+    }
+    if form.get("username").map(String::as_str) == Some(st.email_lower.as_str())
+        && form.get("password").map(String::as_str) == Some(st.expected_hash.as_str())
+    {
+        return (
+            "200 OK",
+            serde_json::json!({
+                "access_token": st.expected_access_token,
+                "refresh_token": st.expected_refresh_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "Key": st.token_key,
+                "Kdf": 0,
+                "KdfIterations": 2000
+            })
+            .to_string(),
+        );
+    }
+    ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+}
+
+fn handle_crud_http_request(
+    st: &mut CrudServerState,
+    method: &str,
+    path: &str,
+    auth_header: &str,
+    body_str: &str,
+) -> (&'static str, String) {
+    if method == "POST" && path == "/identity/accounts/prelogin" {
+        return ("200 OK", r#"{"kdf":0,"kdfIterations":2000}"#.to_owned());
+    }
+    if method == "POST" && path == "/identity/connect/token" {
+        return handle_crud_token_request(st, body_str);
+    }
+    let expected_auth = format!("Bearer {}", st.expected_access_token);
+    if st.force_next_401 || auth_header != expected_auth {
+        st.force_next_401 = false;
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned());
+    }
+    if method == "GET" && path == "/api/sync" {
+        let ciphers_list: Vec<serde_json::Value> = st.ciphers.values().cloned().collect();
+        return (
+            "200 OK",
+            serde_json::json!({
+                "profile": st.profile,
+                "folders": st.folders,
+                "ciphers": ciphers_list
+            })
+            .to_string(),
+        );
+    }
+    if method == "POST" && path == "/api/ciphers" {
+        let mut payload: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        st.created_seq += 1;
+        let id = format!("cipher-created-{}", st.created_seq);
+        payload["id"] = serde_json::Value::String(id.clone());
+        st.ciphers.insert(id, payload.clone());
+        return ("200 OK", payload.to_string());
+    }
+    if method == "GET" && path.starts_with("/api/ciphers/") {
+        let id = path.trim_start_matches("/api/ciphers/");
+        if !st.return_404_on_get_cipher
+            && let Some(c) = st.ciphers.get(id)
+        {
+            return ("200 OK", c.to_string());
+        }
+        return ("404 Not Found", r#"{"error":"not_found"}"#.to_owned());
+    }
+    if method == "PUT" && path.starts_with("/api/ciphers/") && path.ends_with("/delete") {
+        let id = path
+            .trim_start_matches("/api/ciphers/")
+            .trim_end_matches("/delete");
+        st.ciphers.remove(id);
+        return ("200 OK", "{}".to_owned());
+    }
+    if method == "PUT" && path.starts_with("/api/ciphers/") {
+        let id = path.trim_start_matches("/api/ciphers/");
+        let mut payload: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        payload["id"] = serde_json::Value::String(id.to_owned());
+        st.last_put_payload = Some(payload.clone());
+        st.ciphers.insert(id.to_owned(), payload.clone());
+        return ("200 OK", payload.to_string());
+    }
+    ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+}
+
+fn spawn_crud_mock_server(bundle: &CrudFixtureBundle) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind crud mock");
+    let addr = listener.local_addr().expect("crud mock addr");
+    let state_bg = Arc::clone(&bundle.state);
+
+    thread::spawn(move || {
+        for _ in 0..32 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let (method, path) = (parts[0].to_owned(), parts[1].to_owned());
+            let mut content_len = 0_usize;
+            let mut auth_header = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("authorization") {
+                        auth_header = v.trim().to_owned();
+                    }
+                }
+            }
+            let mut body = vec![0_u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let body_str = String::from_utf8_lossy(&body);
+            let (status, resp_body) = {
+                let mut st = state_bg.lock().unwrap();
+                handle_crud_http_request(&mut st, &method, &path, &auth_header, &body_str)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn assert_preserved_fields_on_put(bundle: &CrudFixtureBundle, is_v2: bool) {
+    let st = bundle.state.lock().unwrap();
+    let put = st.last_put_payload.as_ref().expect("PUT recorded");
+    assert_eq!(
+        put["key"], bundle.wrapped_cipher_key,
+        "v2={is_v2}: per-cipher key field must be preserved untouched"
+    );
+    assert!(
+        put["notes"].as_str().is_some(),
+        "v2={is_v2}: unedited notes must be preserved"
+    );
+    assert_eq!(
+        put["favorite"],
+        serde_json::json!(true),
+        "v2={is_v2}: unedited favorite must be preserved"
+    );
+    assert_eq!(
+        put["reprompt"],
+        serde_json::json!(1),
+        "v2={is_v2}: unedited reprompt must be preserved"
+    );
+    assert_eq!(
+        put["collectionIds"],
+        serde_json::json!(["col-1"]),
+        "v2={is_v2}: unedited collectionIds must be preserved"
+    );
+    assert_eq!(
+        put["fields"],
+        serde_json::json!([{"name": "field-enc", "value": "val-enc", "type": 0}]),
+        "v2={is_v2}: unedited custom fields must be preserved"
+    );
+    assert_eq!(
+        put["login"]["fido2Credentials"],
+        serde_json::json!([{"credentialId": "cred-keep"}]),
+        "v2={is_v2}: unedited fido2Credentials must be preserved"
+    );
+    assert_eq!(
+        put["login"]["uris"][0]["match"],
+        serde_json::json!(1),
+        "v2={is_v2}: existing URI match mode preserved"
+    );
+    let hist = put["passwordHistory"]
+        .as_array()
+        .expect("passwordHistory array");
+    assert_eq!(
+        hist.len(),
+        2,
+        "v2={is_v2}: previous passwordHistory preserved and old password appended"
+    );
+    assert_eq!(
+        hist[1]["password"].as_str(),
+        Some(bundle.old_personal_pw_enc.as_str()),
+        "v2={is_v2}: appended passwordHistory carries encrypted old password"
+    );
+    assert!(
+        hist[1]["lastUsedDate"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
+        "v2={is_v2}: passwordHistory lastUsedDate is RFC3339 UTC"
+    );
+}
+
+fn verify_crud_refresh_delete_resync_and_lock(
+    vault: &mut VaultwardenVault,
+    client: &VaultwardenClient,
+    bundle: &CrudFixtureBundle,
+    created_cipher_id: &str,
+    mut resume: VaultSessionResumeMaterial,
+    is_v2: bool,
+) {
+    use starstream_browser::vaultwarden::{LoginCipherInput, encrypt_cipher_utf8};
+
+    {
+        let mut st = bundle.state.lock().unwrap();
+        st.return_404_on_get_cipher = true;
+        st.force_next_401 = true;
+    }
+    let org_edit = vault.update_login_cipher(
+        client,
+        "cipher-org-1",
+        &LoginCipherInput {
+            name: "Org Admin Renamed".into(),
+            folder_id: None,
+            username: Some(SecretString::new("admin@org.example")),
+            password: Some(SecretString::new("org-new-pw-777!")),
+            totp: None,
+            uris: vec!["https://admin.example.com/".into()],
+        },
+        Some(&resume),
+    );
+    assert_eq!(
+        org_edit.result.expect("org edit succeeded").name,
+        "Org Admin Renamed",
+        "v2={is_v2}: org item renamed via org_key"
+    );
+    assert!(
+        org_edit.updated_access_token.is_some(),
+        "v2={is_v2}: 401 refresh returned new access_token"
+    );
+    resume = org_edit
+        .updated_resume
+        .expect("v2={is_v2}: 401 refresh returned rotated resume");
+    assert_eq!(
+        bundle.state.lock().unwrap().refresh_count,
+        1,
+        "v2={is_v2}: exactly 1 refresh_token request executed"
+    );
+
+    let del = vault.delete_cipher_to_trash(client, created_cipher_id, Some(&resume));
+    assert!(del.result.is_ok(), "v2={is_v2}: trash delete succeeded");
+    assert_eq!(vault.item_count(), 2, "v2={is_v2}: deleted item removed");
+
+    {
+        let mut st = bundle.state.lock().unwrap();
+        let extra_folder = encrypt_cipher_utf8("Finance", &bundle.user_key).unwrap();
+        st.folders
+            .push(serde_json::json!({"id": "folder-finance", "name": extra_folder}));
+    }
+    assert_eq!(
+        vault.resync(client, Some(&resume)).result.unwrap(),
+        2,
+        "v2={is_v2}: manual resync succeeded"
+    );
+    assert_eq!(
+        vault.folders().len(),
+        2,
+        "v2={is_v2}: resync refreshed folders"
+    );
+
+    vault.lock();
+    assert!(!vault.is_unlocked(), "v2={is_v2}: vault locked");
+    assert!(
+        vault.folders().is_empty() && vault.items().is_empty(),
+        "v2={is_v2}: folders and items cleared after lock"
+    );
+    assert!(
+        vault.raw_cipher_clone("cipher-personal-rich").is_none(),
+        "v2={is_v2}: raw_ciphers cleared after lock"
+    );
+    assert_eq!(
+        vault.session_context(None).unwrap_err(),
+        VaultError::Locked,
+        "v2={is_v2}: session_context rejected after lock"
+    );
+}
+
+fn verify_crud_lifecycle_for_account(is_v2: bool) {
+    use starstream_browser::vaultwarden::LoginCipherInput;
+
+    let bundle = build_crud_fixture(is_v2);
+    let base_url = spawn_crud_mock_server(&bundle);
+    let client = VaultwardenClient::new(&base_url).unwrap();
+    let mut vault = VaultwardenVault::new();
+    let count = vault
+        .unlock(
+            &client,
+            &bundle.email,
+            Zeroizing::new(bundle.password.clone()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(count, 2, "v2={is_v2}: expected 2 initial items");
+    assert_eq!(
+        vault.folders().len(),
+        1,
+        "v2={is_v2}: decrypted folder list populated"
+    );
+    let resume = vault.take_resume_material().unwrap();
+
+    let created_item = vault
+        .create_login_cipher(
+            &client,
+            &LoginCipherInput {
+                name: "New Signup".into(),
+                folder_id: Some("folder-work".into()),
+                username: Some(SecretString::new("newuser@example.com")),
+                password: Some(SecretString::new("Gen-Pass-9876!")),
+                totp: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
+                uris: vec!["https://signup.example.org/register".into()],
+            },
+            Some(&resume),
+        )
+        .result
+        .expect("create login succeeded");
+    assert_eq!(vault.item_count(), 3, "v2={is_v2}: created item reflected");
+    let matches = vault
+        .candidates_for_url("https://signup.example.org/login", Some("Work"))
+        .unwrap();
+    assert_eq!(
+        matches.len(),
+        1,
+        "v2={is_v2}: created login matches page URL immediately"
+    );
+
+    let updated_item = vault
+        .update_login_cipher(
+            &client,
+            "cipher-personal-rich",
+            &LoginCipherInput {
+                name: "Personal Portal Updated".into(),
+                folder_id: Some("folder-work".into()),
+                username: Some(SecretString::new("alice+v2@personal.example")),
+                password: Some(SecretString::new("New-Rotated-Pass-2!")),
+                totp: None,
+                uris: vec!["https://portal.example.com/login".into()],
+            },
+            Some(&resume),
+        )
+        .result
+        .expect("edit personal cipher succeeded");
+    assert_eq!(
+        updated_item.name, "Personal Portal Updated",
+        "v2={is_v2}: updated name reflected"
+    );
+    assert_preserved_fields_on_put(&bundle, is_v2);
+    verify_crud_refresh_delete_resync_and_lock(
+        &mut vault,
+        &client,
+        &bundle,
+        &created_item.cipher_id,
+        resume,
+        is_v2,
+    );
+}
+
+#[test]
+fn crud_resync_401_refresh_and_lock_zeroize_across_v1_and_v2_accounts() {
+    verify_crud_lifecycle_for_account(false);
+    verify_crud_lifecycle_for_account(true);
+}

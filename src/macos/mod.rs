@@ -15,18 +15,24 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    autofill::{autofill_function_body, parse_autofill_report_json},
+    autofill::{
+        autofill_function_body, generated_password_fill_function_body,
+        page_login_context_function_body, parse_autofill_report_json,
+        parse_generated_password_fill_report_json, parse_page_login_context_json,
+    },
     controller::{
         AppController, DefaultBrowserState, PlatformEffect, StatusTone, VaultConnectionMode,
-        VaultSessionStore, WebViewStateUpdate,
+        VaultCrudWorkOutcome, VaultEditorFormValues, VaultSessionStore, WebViewStateUpdate,
     },
+    password_gen::{PasswordCharFlags, PasswordGeneratorOptions},
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{
-        ActiveOverlay, KeyModifiers, LinkClickAction, resolve_link_click_action, resolve_shortcut,
+        ActiveOverlay, KeyModifiers, LinkClickAction, VaultCopyField, resolve_link_click_action,
+        resolve_shortcut,
     },
     updater::{BASE, Release, Staged, Updater, UpdaterError},
-    url_input::{SearchEnginePreset, sanitize_navigable_url},
+    url_input::{SearchEnginePreset, WebOrigin, sanitize_navigable_url},
     vaultwarden::{SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault},
     workspace::{WindowId, WindowRect},
 };
@@ -97,6 +103,28 @@ unsafe extern "C" {
     pub(crate) fn ss_macos_system_is_dark() -> bool;
     pub(crate) fn ss_macos_schedule_state_flush(delay_ms: u32);
     pub(crate) fn ss_macos_dispatch_vault_unlock_ready(job_id: u64);
+    pub(crate) fn ss_macos_dispatch_vault_crud_ready(job_id: u64);
+    pub(crate) fn ss_macos_webview_fill_generated_password_async(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        js_body: *const c_char,
+        expected_origin: *const c_char,
+        password_utf8: *const c_char,
+        use_context_target: bool,
+        copied_to_clipboard: bool,
+    );
+    pub(crate) fn ss_macos_webview_read_page_login_context_async(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        js_body: *const c_char,
+        from_generator: bool,
+    );
+    pub(crate) fn ss_macos_vault_manage_probe(
+        win_id: u64,
+        action: u32,
+        arg1_or_null: *const c_char,
+        arg2_or_null: *const c_char,
+    ) -> bool;
     fn ss_macos_window_switch_workspace(win_id: u64, workspace_uuid: *const c_char);
     fn ss_macos_windows_cascaded(first: u64, second: u64) -> bool;
     pub(crate) fn ss_macos_open_window_count() -> u32;
@@ -378,6 +406,8 @@ struct CompletedVaultUnlockJob {
 }
 
 static COMPLETED_VAULT_JOBS: Mutex<BTreeMap<u64, CompletedVaultJob>> = Mutex::new(BTreeMap::new());
+static COMPLETED_VAULT_CRUD_JOBS: Mutex<BTreeMap<u64, VaultCrudWorkOutcome>> =
+    Mutex::new(BTreeMap::new());
 
 struct MacosRuntime {
     controller: AppController,
@@ -397,6 +427,9 @@ pub(crate) fn install_runtime(
     if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
         jobs.clear();
     }
+    if let Ok(mut jobs) = COMPLETED_VAULT_CRUD_JOBS.lock() {
+        jobs.clear();
+    }
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(MacosRuntime {
             controller,
@@ -408,6 +441,9 @@ pub(crate) fn install_runtime(
 
 pub(crate) fn clear_runtime() {
     if let Ok(mut jobs) = COMPLETED_VAULT_JOBS.lock() {
+        jobs.clear();
+    }
+    if let Ok(mut jobs) = COMPLETED_VAULT_CRUD_JOBS.lock() {
         jobs.clear();
     }
     RUNTIME.with(|cell| {
@@ -609,6 +645,38 @@ fn execute_single_effect(effect: PlatformEffect) -> Result<(), String> {
             cipher_id,
         } => {
             perform_live_verified_autofill(window_id, tab_id, &cipher_id);
+        }
+        PlatformEffect::FillGeneratedPassword {
+            window_id,
+            tab_id,
+            password,
+            use_context_target,
+            copy_to_clipboard,
+        } => {
+            perform_generated_password_fill(
+                window_id,
+                tab_id,
+                &password,
+                use_context_target,
+                copy_to_clipboard,
+            );
+        }
+        PlatformEffect::CopySecretToClipboard {
+            window_id,
+            secret,
+            notice,
+        } => {
+            let (custom_pb, _) = runtime_options();
+            let pb_ptr = custom_pb.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            let secret_c = to_zeroizing_cbytes(secret.expose_secret());
+            // SAFETY: Main-thread pasteboard write of NUL-terminated concealed secret string.
+            unsafe {
+                ss_macos_copy_concealed_totp(secret_c.as_ptr().cast::<c_char>(), pb_ptr);
+            }
+            let _ = with_controller_mut(|ctrl| {
+                ctrl.set_window_notice(window_id, StatusTone::Success, notice);
+            });
+            sync_window_ui_now(window_id);
         }
         PlatformEffect::SyncWindowUi { window_id } => sync_window_ui_now(window_id),
         other => execute_webview_effect(other),
@@ -840,6 +908,115 @@ pub(crate) fn perform_live_verified_autofill(
         );
     }
     true
+}
+
+fn perform_generated_password_fill(
+    window_id: WindowId,
+    tab_id: TabId,
+    password: &SecretString,
+    use_context_target: bool,
+    copy_to_clipboard: bool,
+) {
+    let tab_c = to_cstring_lossy(&tab_id.to_string());
+    // SAFETY: Reads committed live URL from main-thread `SSTabWebViewEntry`.
+    let Some(live_url) =
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(window_id.0, tab_c.as_ptr()) })
+    else {
+        let _ = with_controller_mut(|ctrl| {
+            ctrl.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "遷移未確定のページにはパスワードを入力できません".into(),
+            );
+        });
+        sync_window_ui_now(window_id);
+        return;
+    };
+    let Some(origin) = WebOrigin::from_url_str(&live_url) else {
+        let _ = with_controller_mut(|ctrl| {
+            ctrl.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "HTTP / HTTPS のページでのみパスワードを入力できます".into(),
+            );
+        });
+        sync_window_ui_now(window_id);
+        return;
+    };
+
+    let pw_c = to_zeroizing_cbytes(password.expose_secret());
+    if copy_to_clipboard {
+        let (custom_pb, _) = runtime_options();
+        let pb_ptr = custom_pb.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        // SAFETY: Main-thread concealed pasteboard write.
+        unsafe {
+            ss_macos_copy_concealed_totp(pw_c.as_ptr().cast::<c_char>(), pb_ptr);
+        }
+    }
+
+    let js_c = to_cstring_lossy(generated_password_fill_function_body());
+    let origin_c = to_cstring_lossy(&origin.to_string());
+    // SAFETY: All NUL-terminated buffers stay alive across the synchronous `callAsyncJavaScript` call.
+    unsafe {
+        ss_macos_webview_fill_generated_password_async(
+            window_id.0,
+            tab_c.as_ptr(),
+            js_c.as_ptr(),
+            origin_c.as_ptr(),
+            pw_c.as_ptr().cast::<c_char>(),
+            use_context_target,
+            copy_to_clipboard,
+        );
+    }
+}
+
+fn spawn_vault_crud_job(
+    job_id: u64,
+    client: crate::vaultwarden::VaultwardenClient,
+    ctx: crate::vaultwarden::VaultSessionContext,
+    work: crate::controller::VaultCrudWork,
+) {
+    thread::spawn(move || {
+        let outcome = AppController::execute_vault_crud_work(&client, &ctx, work);
+        if let Ok(mut jobs) = COMPLETED_VAULT_CRUD_JOBS.lock() {
+            jobs.insert(job_id, outcome);
+        }
+        // SAFETY: Thread-safe `dispatch_async(dispatch_get_main_queue(), ...)` wakeup.
+        unsafe {
+            ss_macos_dispatch_vault_crud_ready(job_id);
+        }
+    });
+}
+
+fn parse_editor_form_json(form_json: *const c_char) -> Option<VaultEditorFormValues> {
+    #[derive(serde::Deserialize)]
+    struct RawForm {
+        #[serde(default)]
+        cipher_id: Option<String>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        totp: String,
+        #[serde(default)]
+        uris_text: String,
+        #[serde(default)]
+        folder_id: Option<String>,
+    }
+    let raw = cstr_to_str(form_json)?;
+    let parsed: RawForm = serde_json::from_str(raw).ok()?;
+    Some(VaultEditorFormValues {
+        cipher_id: parsed.cipher_id.filter(|s| !s.trim().is_empty()),
+        name: parsed.name,
+        username: parsed.username,
+        password: parsed.password,
+        totp: parsed.totp,
+        uris_text: parsed.uris_text,
+        folder_id: parsed.folder_id.filter(|s| !s.trim().is_empty()),
+    })
 }
 
 fn parse_uuid_cstr(ptr: *const c_char) -> Option<Uuid> {
@@ -1223,6 +1400,272 @@ pub extern "C" fn ss_rust_on_candidate_selected(win_id: u64, cipher_id: *const c
         return;
     };
     let effects = with_controller_mut(|ctrl| ctrl.select_autofill_candidate(WindowId(win_id), cid))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_is_vault_unlocked() -> bool {
+    with_controller(|ctrl| ctrl.vault().is_unlocked()).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_first_matching_cipher_id_copy(win_id: u64) -> *mut c_char {
+    with_controller(|ctrl| ctrl.first_matching_cipher_id(WindowId(win_id)))
+        .flatten()
+        .and_then(|id| CString::new(id).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_open_list(win_id: u64) {
+    let effects = with_controller_mut(|ctrl| ctrl.open_vault_list_sheet(WindowId(win_id)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_open_generator(win_id: u64, use_context_target: bool) {
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.open_vault_generator_sheet(WindowId(win_id), use_context_target)
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_open_create(win_id: u64, from_generator: bool) {
+    let wid = WindowId(win_id);
+    let unlocked = with_controller(|ctrl| ctrl.vault().is_unlocked()).unwrap_or(false);
+    if !unlocked {
+        let effects =
+            with_controller_mut(|ctrl| ctrl.open_overlay(wid, ActiveOverlay::VaultUnlockSheet))
+                .unwrap_or_default();
+        execute_effects(effects);
+        return;
+    }
+    let active_tab = with_controller(|ctrl| ctrl.active_tab_id(wid)).flatten();
+    if let Some(tab_id) = active_tab {
+        let tab_c = to_cstring_lossy(&tab_id.to_string());
+        let js_c = to_cstring_lossy(page_login_context_function_body());
+        // SAFETY: Reads main-frame login form context asynchronously on the main thread.
+        unsafe {
+            ss_macos_webview_read_page_login_context_async(
+                win_id,
+                tab_c.as_ptr(),
+                js_c.as_ptr(),
+                from_generator,
+            );
+        }
+        return;
+    }
+    let effects = with_controller_mut(|ctrl| {
+        if from_generator {
+            ctrl.open_vault_create_from_generator(wid, None)
+        } else {
+            ctrl.open_vault_create_editor(wid, None, None)
+        }
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_page_login_context_ready(
+    win_id: u64,
+    context_json: *const c_char,
+    from_generator: bool,
+) {
+    let wid = WindowId(win_id);
+    let ctx = cstr_to_str(context_json).and_then(|raw| parse_page_login_context_json(raw).ok());
+    let effects = with_controller_mut(|ctrl| {
+        if from_generator {
+            ctrl.open_vault_create_from_generator(wid, ctx.as_ref())
+        } else {
+            ctrl.open_vault_create_editor(wid, ctx.as_ref(), None)
+        }
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_open_edit(win_id: u64, cipher_id: *const c_char) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.open_vault_edit_editor(WindowId(win_id), cid))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_search_changed(win_id: u64, query: *const c_char) {
+    let text = cstr_to_str(query).unwrap_or("");
+    let effects = with_controller_mut(|ctrl| ctrl.set_vault_search_query(WindowId(win_id), text))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_gen_options_changed(win_id: u64, length: usize, flags_bits: u8) {
+    let opts =
+        PasswordGeneratorOptions::new(length, PasswordCharFlags::from_bits_truncate(flags_bits));
+    let effects =
+        with_controller_mut(|ctrl| ctrl.update_password_generator_options(WindowId(win_id), opts))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_gen_regenerate(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.regenerate_password(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_gen_copy(win_id: u64) {
+    let effects = with_controller_mut(|ctrl| ctrl.copy_generated_password(WindowId(win_id)))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_gen_fill_page(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.fill_generated_password_into_page(WindowId(win_id), true))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_context_generate_and_fill(win_id: u64) {
+    let effects =
+        with_controller_mut(|ctrl| ctrl.generate_and_fill_context_password(WindowId(win_id)))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_generated_password_fill_finished(
+    win_id: u64,
+    report_json: *const c_char,
+    copied_to_clipboard: bool,
+) {
+    let raw = cstr_to_str(report_json).unwrap_or("{}");
+    let Ok(report) = parse_generated_password_fill_report_json(raw) else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| {
+        ctrl.record_generated_password_fill_report(WindowId(win_id), &report, copied_to_clipboard)
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_copy_field(
+    win_id: u64,
+    cipher_id: *const c_char,
+    field_code: u32,
+) {
+    let (Some(cid), Some(field)) = (
+        cstr_to_str(cipher_id),
+        VaultCopyField::from_code(field_code),
+    ) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.copy_vault_item_field(WindowId(win_id), cid, field))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_editor_generate_password(win_id: u64, form_json: *const c_char) {
+    let Some(form) = parse_editor_form_json(form_json) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.generate_password_for_editor(WindowId(win_id), &form))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_editor_toggle_pw_visible(win_id: u64, form_json: *const c_char) {
+    let Some(form) = parse_editor_form_json(form_json) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|ctrl| ctrl.toggle_editor_password_visibility(WindowId(win_id), &form))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_editor_save(win_id: u64, form_json: *const c_char) {
+    let Some(form) = parse_editor_form_json(form_json) else {
+        return;
+    };
+    let Some(res) =
+        with_controller_mut(|ctrl| ctrl.begin_vault_save_cipher(WindowId(win_id), &form))
+    else {
+        return;
+    };
+    match res {
+        Ok((job_id, client, ctx, work, fx)) => {
+            execute_effects(fx);
+            spawn_vault_crud_job(job_id, client, ctx, work);
+        }
+        Err(fx) => execute_effects(fx),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_editor_delete(win_id: u64, cipher_id: *const c_char) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    let Some(res) =
+        with_controller_mut(|ctrl| ctrl.begin_vault_delete_cipher(WindowId(win_id), cid))
+    else {
+        return;
+    };
+    match res {
+        Ok((job_id, client, ctx, work, fx)) => {
+            execute_effects(fx);
+            spawn_vault_crud_job(job_id, client, ctx, work);
+        }
+        Err(fx) => execute_effects(fx),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_resync(win_id: u64) {
+    let Some(res) = with_controller_mut(|ctrl| ctrl.begin_vault_resync(WindowId(win_id))) else {
+        return;
+    };
+    match res {
+        Ok((job_id, client, ctx, work, fx)) => {
+            execute_effects(fx);
+            spawn_vault_crud_job(job_id, client, ctx, work);
+        }
+        Err(fx) => execute_effects(fx),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_vault_crud_job_ready(job_id: u64) {
+    let completed = COMPLETED_VAULT_CRUD_JOBS
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.remove(&job_id));
+    let Some(outcome) = completed else {
+        return;
+    };
+    let effects = with_controller_mut(|ctrl| ctrl.complete_vault_crud_job(job_id, outcome))
         .unwrap_or_default();
     execute_effects(effects);
 }

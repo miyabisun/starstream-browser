@@ -4,13 +4,15 @@ use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     autofill::{
-        AutofillError, AutofillExecutionReport, AutofillPayload, format_autofill_status_badge,
-        prepare_autofill_for_webview,
+        AutofillError, AutofillExecutionReport, AutofillPayload, GeneratedPasswordFillReport,
+        PageLoginContext, default_item_name_from_page, format_autofill_status_badge,
+        format_generated_password_fill_notice, prepare_autofill_for_webview,
     },
+    password_gen::{PasswordGeneratorOptions, generate_password},
     storage::{
         PersistedBrowserState, PersistedWindowState, load_state_or_recover, save_state_atomic,
     },
@@ -21,15 +23,18 @@ use crate::{
     theme::{Rgba, SystemAppearance, ThemeMode, ThemePalette, ThemeVariant},
     ui_state::{
         ActiveOverlay, ButtonTier, ChromeLayout, RectF, ReloadStopSlot, ShortcutCommand,
-        SidebarEntrySpec, resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
+        SidebarEntrySpec, VaultCopyField, VaultManageMode, resolve_tab_index_for_shortcut,
+        resolve_vault_toolbar_control,
     },
     url_input::{
-        SearchEnginePreset, normalize_user_input_with_search, validate_custom_search_template,
+        SearchEnginePreset, normalize_user_input_with_search, sanitize_external_http_url,
+        sanitize_vault_login_uri, validate_custom_search_template,
     },
     vaultwarden::{
-        BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, MatchedVaultItem,
-        VaultError, VaultRestoreOutcome, VaultSessionResumeMaterial, VaultwardenClient,
-        VaultwardenVault,
+        BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, LoginCipherInput,
+        MatchedVaultItem, SecretString, VaultApiOutcome, VaultCipherMutation, VaultError,
+        VaultRestoreOutcome, VaultSessionContext, VaultSessionResumeMaterial, VaultSyncSnapshot,
+        VaultwardenClient, VaultwardenVault,
     },
     workspace::{WindowId, WindowRect, WorkspaceRegistry},
 };
@@ -138,6 +143,18 @@ pub enum PlatformEffect {
         tab_id: TabId,
         cipher_id: String,
     },
+    FillGeneratedPassword {
+        window_id: WindowId,
+        tab_id: TabId,
+        password: SecretString,
+        use_context_target: bool,
+        copy_to_clipboard: bool,
+    },
+    CopySecretToClipboard {
+        window_id: WindowId,
+        secret: SecretString,
+        notice: String,
+    },
     SyncWindowUi {
         window_id: WindowId,
     },
@@ -203,6 +220,95 @@ enum SearchEdit {
     Invalid,
 }
 
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct VaultEditorDraft {
+    cipher_id: Option<String>,
+    name: String,
+    username: String,
+    password: SecretString,
+    totp: SecretString,
+    uris_text: String,
+    folder_id: Option<String>,
+    organization_id: Option<String>,
+    show_password: bool,
+}
+
+/// Form values submitted from the native UI when editing or saving a Bitwarden Login item.
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
+pub struct VaultEditorFormValues {
+    pub cipher_id: Option<String>,
+    pub name: String,
+    pub username: String,
+    pub password: String,
+    pub totp: String,
+    pub uris_text: String,
+    pub folder_id: Option<String>,
+}
+
+/// Work unit dispatched to a background thread for Bitwarden cipher CRUD or resync.
+pub enum VaultCrudWork {
+    Create(LoginCipherInput),
+    Update {
+        cipher_id: String,
+        input: LoginCipherInput,
+        fallback_raw: Option<serde_json::Value>,
+    },
+    Delete(String),
+    Resync,
+}
+
+/// Background-thread result for a Bitwarden cipher CRUD or resync operation.
+pub enum VaultCrudWorkOutcome {
+    Upserted(VaultApiOutcome<VaultCipherMutation>),
+    Deleted(VaultApiOutcome<String>),
+    Resynced(VaultApiOutcome<VaultSyncSnapshot>),
+}
+
+/// Outcome returned when starting an asynchronous Bitwarden CRUD or resync job.
+pub type BeginVaultCrudOutcome = Result<
+    (
+        u64,
+        VaultwardenClient,
+        VaultSessionContext,
+        VaultCrudWork,
+        Vec<PlatformEffect>,
+    ),
+    Vec<PlatformEffect>,
+>;
+
+struct ActiveVaultCrudJob {
+    job_id: u64,
+    window_id: WindowId,
+}
+
+#[derive(Default)]
+struct VaultManageSession {
+    mode: VaultManageMode,
+    search_query: String,
+    generator_options: PasswordGeneratorOptions,
+    generated_password: Option<SecretString>,
+    generator_use_context_target: bool,
+    editor_draft: Option<VaultEditorDraft>,
+    editor_revision: u64,
+}
+
+impl VaultManageSession {
+    fn clear_drafts(&mut self, clear_generated: bool) {
+        self.editor_draft = None;
+        self.search_query.zeroize();
+        self.generator_use_context_target = false;
+        if clear_generated {
+            self.generated_password = None;
+        }
+    }
+}
+
+impl Drop for VaultManageSession {
+    fn drop(&mut self) {
+        self.clear_drafts(true);
+    }
+}
+
 #[derive(Default)]
 struct WindowSession {
     live: Option<WindowLiveState>,
@@ -220,6 +326,7 @@ struct WindowSession {
     pending_two_factor_mode: Option<VaultConnectionMode>,
     pending_two_factor_server_url: Option<String>,
     pending_two_factor_provider: Option<String>,
+    vault_manage: VaultManageSession,
     status_notice: Option<SessionNotice>,
 }
 
@@ -257,11 +364,16 @@ impl WindowSession {
             prov.zeroize();
         }
     }
+
+    fn clear_vault_manage_drafts(&mut self, clear_generated: bool) {
+        self.vault_manage.clear_drafts(clear_generated);
+    }
 }
 
 impl Drop for WindowSession {
     fn drop(&mut self) {
         self.clear_pending_two_factor();
+        self.clear_vault_manage_drafts(true);
     }
 }
 
@@ -471,6 +583,12 @@ pub struct WorkspaceItemViewModel {
     pub is_open_elsewhere: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItemCapabilities {
+    pub has_password: bool,
+    pub has_totp: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultCandidateViewModel {
     pub cipher_id: String,
@@ -478,8 +596,61 @@ pub struct VaultCandidateViewModel {
     pub username_hint: String,
     pub folder_name: Option<String>,
     pub preferred_folder_matched: bool,
-    pub has_totp: bool,
+    #[serde(flatten)]
+    pub capabilities: VaultItemCapabilities,
     pub is_recommended_primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFolderViewModel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultListItemViewModel {
+    pub cipher_id: String,
+    pub name: String,
+    pub username_hint: String,
+    pub folder_name: Option<String>,
+    #[serde(flatten)]
+    pub capabilities: VaultItemCapabilities,
+    pub matches_current_page: bool,
+    pub preferred_folder_matched: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGeneratorViewModel {
+    #[serde(flatten)]
+    pub options: PasswordGeneratorOptions,
+    pub generated_password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEditorViewModel {
+    pub revision: u64,
+    pub cipher_id: Option<String>,
+    pub is_edit: bool,
+    pub name: String,
+    pub username: String,
+    pub password: String,
+    pub totp: String,
+    pub uris_text: String,
+    pub folder_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub show_password: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultManageViewModel {
+    pub mode: String,
+    pub busy: bool,
+    pub search_query: String,
+    pub can_fill_page_password: bool,
+    pub folders: Vec<VaultFolderViewModel>,
+    pub items: Vec<VaultListItemViewModel>,
+    pub generator: VaultGeneratorViewModel,
+    pub editor: Option<VaultEditorViewModel>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +740,7 @@ pub struct WindowViewModel {
     pub navigation: NavStateViewModel,
     pub address_text: String,
     pub vault: VaultStatusViewModel,
+    pub vault_manage: VaultManageViewModel,
     pub active_overlay: String,
     pub workspace_sheet_focus_create: bool,
     pub pending_delete_workspace_id: Option<String>,
@@ -625,6 +797,8 @@ pub struct AppController {
     restore_job: Option<u64>,
     vault_unlock_seq: u64,
     active_vault_unlock_job: Option<ActiveUnlockJob>,
+    vault_crud_seq: u64,
+    active_vault_crud_job: Option<ActiveVaultCrudJob>,
     next_window_seq: u64,
     focused_window: Option<WindowId>,
     last_workspace: Option<Uuid>,
@@ -787,6 +961,8 @@ impl AppController {
             restore_job: None,
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
+            vault_crud_seq: 0,
+            active_vault_crud_job: None,
             next_window_seq: 0,
             focused_window: None,
             last_workspace: None,
@@ -810,6 +986,8 @@ impl AppController {
             restore_job: None,
             vault_unlock_seq: 0,
             active_vault_unlock_job: None,
+            vault_crud_seq: 0,
+            active_vault_crud_job: None,
             next_window_seq: 0,
             focused_window: None,
             last_workspace: None,
@@ -2542,6 +2720,15 @@ impl AppController {
         if overlay == ActiveOverlay::WorkspaceSheet {
             session.workspace_sheet_focus_create = true;
         }
+        if overlay == ActiveOverlay::VaultManageSheet
+            && session.overlay != ActiveOverlay::VaultManageSheet
+        {
+            session.vault_manage.mode = if self.vault.is_unlocked() {
+                VaultManageMode::List
+            } else {
+                VaultManageMode::Generator
+            };
+        }
         session.overlay = overlay;
         session.pending_delete_workspace_id = None;
         session.overlay_error = None;
@@ -2590,8 +2777,12 @@ impl AppController {
                 session.pending_delete_workspace_id = None;
             } else {
                 let was_unlock_sheet = session.overlay == ActiveOverlay::VaultUnlockSheet;
+                let was_manage_sheet = session.overlay == ActiveOverlay::VaultManageSheet;
                 session.overlay = ActiveOverlay::None;
                 session.overlay_error = None;
+                if was_manage_sheet {
+                    session.clear_vault_manage_drafts(false);
+                }
                 if was_unlock_sheet {
                     return self.cancel_unlock_and_sync(window_id);
                 }
@@ -3180,13 +3371,16 @@ impl AppController {
 
     pub fn lock_vault(&mut self, caller_window_id: Option<WindowId>) -> Vec<PlatformEffect> {
         self.active_vault_unlock_job = None;
+        self.active_vault_crud_job = None;
         self.restore_job = None;
         self.resume_material = None;
         self.vault.lock();
         self.clear_saved_session();
         for session in self.sessions.values_mut() {
             session.clear_pending_two_factor();
+            session.clear_vault_manage_drafts(true);
             session.vault_needs_two_factor = false;
+            session.vault_manage.mode = VaultManageMode::List;
             if matches!(
                 session.overlay,
                 ActiveOverlay::VaultManageSheet | ActiveOverlay::VaultCandidatePopover
@@ -3266,6 +3460,867 @@ impl AppController {
         let badge = format_autofill_status_badge(report);
         self.set_window_notice(window_id, tone, badge);
         vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub const fn is_vault_crud_in_progress(&self) -> bool {
+        self.active_vault_crud_job.is_some()
+    }
+
+    pub fn first_matching_cipher_id(&self, window_id: WindowId) -> Option<String> {
+        self.matching_cipher_ids_for_window(window_id)
+            .into_iter()
+            .next()
+    }
+
+    fn active_tab_url_and_title(&self, window_id: WindowId) -> Option<(String, String)> {
+        let live = self.sessions.get(&window_id)?.live.as_ref()?;
+        let view = live.views.get(&live.active)?;
+        Some((view.url.clone(), view.title.clone()))
+    }
+
+    fn preferred_folder_id_for_window(&self, window_id: WindowId) -> Option<String> {
+        let ws_id = self.persisted.registry.workspace_for_window(window_id)?;
+        let pref_name = self
+            .persisted
+            .registry
+            .workspace(ws_id)?
+            .preferred_vault_folder()?;
+        self.vault
+            .folders()
+            .iter()
+            .find(|f| f.name == pref_name)
+            .map(|f| f.id.clone())
+    }
+
+    pub fn open_vault_list_sheet(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if !self.vault.is_unlocked() {
+            return self.open_overlay(window_id, ActiveOverlay::VaultUnlockSheet);
+        }
+        let session = self.sessions.entry(window_id).or_default();
+        session.vault_manage.mode = VaultManageMode::List;
+        session.vault_manage.editor_draft = None;
+        session.overlay = ActiveOverlay::VaultManageSheet;
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn open_vault_generator_sheet(
+        &mut self,
+        window_id: WindowId,
+        use_context_target: bool,
+    ) -> Vec<PlatformEffect> {
+        let session = self.sessions.entry(window_id).or_default();
+        if session.vault_manage.generated_password.is_none() {
+            if let Ok(secret) = generate_password(&session.vault_manage.generator_options) {
+                session.vault_manage.generated_password = Some(secret);
+            } else {
+                session.vault_manage.generator_options = PasswordGeneratorOptions::default();
+                session.vault_manage.generated_password =
+                    generate_password(&session.vault_manage.generator_options).ok();
+            }
+        }
+        session.vault_manage.mode = VaultManageMode::Generator;
+        session.vault_manage.generator_use_context_target = use_context_target;
+        session.overlay = ActiveOverlay::VaultManageSheet;
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn update_password_generator_options(
+        &mut self,
+        window_id: WindowId,
+        options: PasswordGeneratorOptions,
+    ) -> Vec<PlatformEffect> {
+        let session = self.sessions.entry(window_id).or_default();
+        session.vault_manage.generator_options = options;
+        match generate_password(&options) {
+            Ok(secret) => {
+                session.vault_manage.generated_password = Some(secret);
+                session.overlay_error = None;
+            }
+            Err(err) => {
+                session.overlay_error = Some(err.user_facing_message());
+            }
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn regenerate_password(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let options = self
+            .sessions
+            .entry(window_id)
+            .or_default()
+            .vault_manage
+            .generator_options;
+        self.update_password_generator_options(window_id, options)
+    }
+
+    pub fn copy_generated_password(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let Some(secret) = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.vault_manage.generated_password.clone())
+        else {
+            return Vec::new();
+        };
+        vec![PlatformEffect::CopySecretToClipboard {
+            window_id,
+            secret,
+            notice: "生成パスワードをコピーしました".into(),
+        }]
+    }
+
+    pub fn fill_generated_password_into_page(
+        &mut self,
+        window_id: WindowId,
+        copy_to_clipboard: bool,
+    ) -> Vec<PlatformEffect> {
+        let Some((tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+            return Vec::new();
+        };
+        let has_http = self
+            .active_tab_url_and_title(window_id)
+            .is_some_and(|(u, _)| sanitize_external_http_url(&u).is_ok());
+        if !has_http {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "HTTP / HTTPS のページでのみパスワード欄へ入力できます".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        let (password, use_context_target) = {
+            let Some(session) = self.sessions.get_mut(&window_id) else {
+                return Vec::new();
+            };
+            let Some(pw) = session.vault_manage.generated_password.clone() else {
+                return Vec::new();
+            };
+            let use_ctx = session.vault_manage.generator_use_context_target;
+            session.overlay = ActiveOverlay::None;
+            session.overlay_error = None;
+            session.vault_manage.generator_use_context_target = false;
+            (pw, use_ctx)
+        };
+        vec![
+            PlatformEffect::SyncWindowUi { window_id },
+            PlatformEffect::FillGeneratedPassword {
+                window_id,
+                tab_id,
+                password,
+                use_context_target,
+                copy_to_clipboard,
+            },
+        ]
+    }
+
+    pub fn generate_and_fill_context_password(
+        &mut self,
+        window_id: WindowId,
+    ) -> Vec<PlatformEffect> {
+        let Some((tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
+            return Vec::new();
+        };
+        let has_http = self
+            .active_tab_url_and_title(window_id)
+            .is_some_and(|(u, _)| sanitize_external_http_url(&u).is_ok());
+        if !has_http {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "HTTP / HTTPS のページでのみパスワード欄へ入力できます".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        }
+        let session = self.sessions.entry(window_id).or_default();
+        let password =
+            generate_password(&session.vault_manage.generator_options).unwrap_or_else(|_| {
+                let defaults = PasswordGeneratorOptions::default();
+                session.vault_manage.generator_options = defaults;
+                generate_password(&defaults)
+                    .expect("default password generator options are always valid")
+            });
+        session.vault_manage.generated_password = Some(password.clone());
+        vec![PlatformEffect::FillGeneratedPassword {
+            window_id,
+            tab_id,
+            password,
+            use_context_target: true,
+            copy_to_clipboard: true,
+        }]
+    }
+
+    pub fn record_generated_password_fill_report(
+        &mut self,
+        window_id: WindowId,
+        report: &GeneratedPasswordFillReport,
+        copied_to_clipboard: bool,
+    ) -> Vec<PlatformEffect> {
+        let (ok, msg) = format_generated_password_fill_notice(report, copied_to_clipboard);
+        let tone = if ok {
+            StatusTone::Success
+        } else {
+            StatusTone::Danger
+        };
+        self.set_window_notice(window_id, tone, msg);
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn set_vault_search_query(
+        &mut self,
+        window_id: WindowId,
+        query: &str,
+    ) -> Vec<PlatformEffect> {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            query.clone_into(&mut session.vault_manage.search_query);
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn open_vault_create_editor(
+        &mut self,
+        window_id: WindowId,
+        page_context: Option<&PageLoginContext>,
+        initial_password: Option<SecretString>,
+    ) -> Vec<PlatformEffect> {
+        if !self.vault.is_unlocked() {
+            return self.open_overlay(window_id, ActiveOverlay::VaultUnlockSheet);
+        }
+        let tab_info = self.active_tab_url_and_title(window_id);
+        let fallback_url = tab_info
+            .as_ref()
+            .and_then(|(u, _)| sanitize_external_http_url(u).ok());
+        let fallback_title = tab_info.as_ref().map_or("", |(_, t)| t.as_str()).to_owned();
+        let page_url = page_context.and_then(|c| c.url.clone()).or(fallback_url);
+        let page_title = page_context
+            .map(|c| c.title.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&fallback_title);
+        let default_name = default_item_name_from_page(page_url.as_deref(), page_title);
+        let default_username = page_context
+            .and_then(|c| c.username.clone())
+            .unwrap_or_default();
+        let default_folder_id = self.preferred_folder_id_for_window(window_id);
+
+        let session = self.sessions.entry(window_id).or_default();
+        let initial_pw = initial_password
+            .or_else(|| session.vault_manage.generated_password.clone())
+            .unwrap_or_else(|| SecretString::new(String::new()));
+        let show_pw = !initial_pw.expose_secret().is_empty();
+        session.vault_manage.editor_revision =
+            session.vault_manage.editor_revision.saturating_add(1);
+        session.vault_manage.editor_draft = Some(VaultEditorDraft {
+            cipher_id: None,
+            name: default_name,
+            username: default_username,
+            password: initial_pw,
+            totp: SecretString::new(String::new()),
+            uris_text: page_url.unwrap_or_default(),
+            folder_id: default_folder_id,
+            organization_id: None,
+            show_password: show_pw,
+        });
+        session.vault_manage.mode = VaultManageMode::Editor;
+        session.overlay = ActiveOverlay::VaultManageSheet;
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn open_vault_create_from_generator(
+        &mut self,
+        window_id: WindowId,
+        page_context: Option<&PageLoginContext>,
+    ) -> Vec<PlatformEffect> {
+        let generated = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.vault_manage.generated_password.clone());
+        self.open_vault_create_editor(window_id, page_context, generated)
+    }
+
+    pub fn open_vault_edit_editor(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> Vec<PlatformEffect> {
+        if !self.vault.is_unlocked() {
+            return self.open_overlay(window_id, ActiveOverlay::VaultUnlockSheet);
+        }
+        let Some(item) = self.vault.item_by_id(cipher_id).cloned() else {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "対象のログイン項目が見つかりません".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        };
+        let uris_text = item
+            .uris
+            .iter()
+            .map(|u| u.raw_url.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session = self.sessions.entry(window_id).or_default();
+        session.vault_manage.editor_revision =
+            session.vault_manage.editor_revision.saturating_add(1);
+        session.vault_manage.editor_draft = Some(VaultEditorDraft {
+            cipher_id: Some(item.cipher_id.clone()),
+            name: item.name.clone(),
+            username: item
+                .username
+                .as_ref()
+                .map_or_default(|u| u.expose_secret().to_owned()),
+            password: item
+                .password
+                .clone()
+                .unwrap_or_else(|| SecretString::new(String::new())),
+            totp: item
+                .totp_seed
+                .clone()
+                .unwrap_or_else(|| SecretString::new(String::new())),
+            uris_text,
+            folder_id: item.folder_id.clone(),
+            organization_id: item.organization_id.clone(),
+            show_password: false,
+        });
+        session.vault_manage.mode = VaultManageMode::Editor;
+        session.overlay = ActiveOverlay::VaultManageSheet;
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn generate_password_for_editor(
+        &mut self,
+        window_id: WindowId,
+        form: &VaultEditorFormValues,
+    ) -> Vec<PlatformEffect> {
+        let session = self.sessions.entry(window_id).or_default();
+        let generated =
+            generate_password(&session.vault_manage.generator_options).unwrap_or_else(|_| {
+                let defaults = PasswordGeneratorOptions::default();
+                session.vault_manage.generator_options = defaults;
+                generate_password(&defaults)
+                    .expect("default password generator options are always valid")
+            });
+        session.vault_manage.generated_password = Some(generated.clone());
+        let org_id = session
+            .vault_manage
+            .editor_draft
+            .as_ref()
+            .and_then(|d| d.organization_id.clone());
+        session.vault_manage.editor_revision =
+            session.vault_manage.editor_revision.saturating_add(1);
+        session.vault_manage.editor_draft = Some(VaultEditorDraft {
+            cipher_id: form.cipher_id.clone(),
+            name: form.name.clone(),
+            username: form.username.clone(),
+            password: generated,
+            totp: SecretString::new(form.totp.clone()),
+            uris_text: form.uris_text.clone(),
+            folder_id: form.folder_id.clone(),
+            organization_id: org_id,
+            show_password: true,
+        });
+        session.overlay_error = None;
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn toggle_editor_password_visibility(
+        &mut self,
+        window_id: WindowId,
+        form: &VaultEditorFormValues,
+    ) -> Vec<PlatformEffect> {
+        let session = self.sessions.entry(window_id).or_default();
+        let (prev_show, org_id) = session
+            .vault_manage
+            .editor_draft
+            .as_ref()
+            .map_or((false, None), |d| {
+                (d.show_password, d.organization_id.clone())
+            });
+        session.vault_manage.editor_revision =
+            session.vault_manage.editor_revision.saturating_add(1);
+        session.vault_manage.editor_draft = Some(VaultEditorDraft {
+            cipher_id: form.cipher_id.clone(),
+            name: form.name.clone(),
+            username: form.username.clone(),
+            password: SecretString::new(form.password.clone()),
+            totp: SecretString::new(form.totp.clone()),
+            uris_text: form.uris_text.clone(),
+            folder_id: form.folder_id.clone(),
+            organization_id: org_id,
+            show_password: !prev_show,
+        });
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn copy_vault_item_field(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+        field: VaultCopyField,
+    ) -> Vec<PlatformEffect> {
+        let Some(item) = self.vault.item_by_id(cipher_id) else {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Danger,
+                "対象のログイン項目が見つかりません".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        };
+        match field {
+            VaultCopyField::Username => {
+                let Some(secret) = item
+                    .username
+                    .as_ref()
+                    .filter(|u| !u.expose_secret().is_empty())
+                    .cloned()
+                else {
+                    self.set_window_notice(
+                        window_id,
+                        StatusTone::Warning,
+                        "この項目にはユーザー名が登録されていません".into(),
+                    );
+                    return vec![PlatformEffect::SyncWindowUi { window_id }];
+                };
+                vec![PlatformEffect::CopySecretToClipboard {
+                    window_id,
+                    secret,
+                    notice: "ユーザー名をコピーしました".into(),
+                }]
+            }
+            VaultCopyField::Password => {
+                let Some(secret) = item
+                    .password
+                    .as_ref()
+                    .filter(|p| !p.expose_secret().is_empty())
+                    .cloned()
+                else {
+                    self.set_window_notice(
+                        window_id,
+                        StatusTone::Warning,
+                        "この項目にはパスワードが登録されていません".into(),
+                    );
+                    return vec![PlatformEffect::SyncWindowUi { window_id }];
+                };
+                vec![PlatformEffect::CopySecretToClipboard {
+                    window_id,
+                    secret,
+                    notice: "パスワードをコピーしました".into(),
+                }]
+            }
+            VaultCopyField::Totp => match item.generate_totp_now() {
+                Ok(Some(code)) => vec![PlatformEffect::CopySecretToClipboard {
+                    window_id,
+                    secret: SecretString::new(code.code.clone()),
+                    notice: format!("TOTP をコピーしました (残り {}s)", code.remaining_seconds),
+                }],
+                Ok(None) => {
+                    self.set_window_notice(
+                        window_id,
+                        StatusTone::Warning,
+                        "この項目には TOTP が登録されていません".into(),
+                    );
+                    vec![PlatformEffect::SyncWindowUi { window_id }]
+                }
+                Err(err) => {
+                    self.set_window_notice(
+                        window_id,
+                        StatusTone::Danger,
+                        format!("TOTP の生成に失敗しました ({err})"),
+                    );
+                    vec![PlatformEffect::SyncWindowUi { window_id }]
+                }
+            },
+        }
+    }
+
+    fn parse_editor_uris(raw_text: &str) -> Result<Vec<String>, String> {
+        let mut uris = Vec::new();
+        for token in raw_text.split(['\n', '\r', ',']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sanitized = sanitize_vault_login_uri(trimmed)
+                .map_err(|_| format!("URI「{trimmed}」は有効な HTTP(S) URL ではありません"))?;
+            uris.push(sanitized);
+        }
+        Ok(uris)
+    }
+
+    pub fn begin_vault_save_cipher(
+        &mut self,
+        window_id: WindowId,
+        form: &VaultEditorFormValues,
+    ) -> BeginVaultCrudOutcome {
+        if self.active_vault_crud_job.is_some() {
+            return Err(Vec::new());
+        }
+        let existing_show_pw = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.vault_manage.editor_draft.as_ref())
+            .is_some_and(|d| d.show_password);
+        let existing_org = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.vault_manage.editor_draft.as_ref())
+            .and_then(|d| d.organization_id.clone());
+
+        let name = form.name.trim().to_owned();
+        if name.is_empty() {
+            let session = self.sessions.entry(window_id).or_default();
+            session.overlay_error = Some("項目名を入力してください".into());
+            return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+        }
+        let uris = match Self::parse_editor_uris(&form.uris_text) {
+            Ok(list) => list,
+            Err(msg) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(msg);
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+
+        let ctx = match self.vault.session_context(self.resume_material.as_ref()) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        let client = match VaultwardenClient::new_with_device_id(
+            &ctx.server_url,
+            self.persisted.vault_device_id,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+
+        let folder_id = form
+            .folder_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let input = LoginCipherInput {
+            name: name.clone(),
+            folder_id: folder_id.clone(),
+            username: (!form.username.trim().is_empty())
+                .then(|| SecretString::new(form.username.trim())),
+            password: (!form.password.is_empty()).then(|| SecretString::new(form.password.clone())),
+            totp: (!form.totp.trim().is_empty()).then(|| SecretString::new(form.totp.trim())),
+            uris,
+        };
+
+        let work = match form
+            .cipher_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cid) => VaultCrudWork::Update {
+                cipher_id: cid.to_owned(),
+                input,
+                fallback_raw: self.vault.raw_cipher_clone(cid),
+            },
+            None => VaultCrudWork::Create(input),
+        };
+
+        self.vault_crud_seq = self.vault_crud_seq.saturating_add(1);
+        let job_id = self.vault_crud_seq;
+        self.active_vault_crud_job = Some(ActiveVaultCrudJob { job_id, window_id });
+
+        let session = self.sessions.entry(window_id).or_default();
+        session.vault_manage.editor_draft = Some(VaultEditorDraft {
+            cipher_id: form.cipher_id.clone(),
+            name,
+            username: form.username.clone(),
+            password: SecretString::new(form.password.clone()),
+            totp: SecretString::new(form.totp.clone()),
+            uris_text: form.uris_text.clone(),
+            folder_id,
+            organization_id: existing_org,
+            show_password: existing_show_pw,
+        });
+        session.overlay_error = None;
+        Ok((job_id, client, ctx, work, self.sync_all_windows_effects()))
+    }
+
+    pub fn begin_vault_delete_cipher(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> BeginVaultCrudOutcome {
+        if self.active_vault_crud_job.is_some() {
+            return Err(Vec::new());
+        }
+        let cid = cipher_id.trim();
+        if cid.is_empty() {
+            return Err(Vec::new());
+        }
+        let ctx = match self.vault.session_context(self.resume_material.as_ref()) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        let client = match VaultwardenClient::new_with_device_id(
+            &ctx.server_url,
+            self.persisted.vault_device_id,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        self.vault_crud_seq = self.vault_crud_seq.saturating_add(1);
+        let job_id = self.vault_crud_seq;
+        self.active_vault_crud_job = Some(ActiveVaultCrudJob { job_id, window_id });
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.overlay_error = None;
+        }
+        Ok((
+            job_id,
+            client,
+            ctx,
+            VaultCrudWork::Delete(cid.to_owned()),
+            self.sync_all_windows_effects(),
+        ))
+    }
+
+    pub fn begin_vault_resync(&mut self, window_id: WindowId) -> BeginVaultCrudOutcome {
+        if self.active_vault_crud_job.is_some() {
+            return Err(Vec::new());
+        }
+        let ctx = match self.vault.session_context(self.resume_material.as_ref()) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        let client = match VaultwardenClient::new_with_device_id(
+            &ctx.server_url,
+            self.persisted.vault_device_id,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let session = self.sessions.entry(window_id).or_default();
+                session.overlay_error = Some(err.user_facing_message());
+                return Err(vec![PlatformEffect::SyncWindowUi { window_id }]);
+            }
+        };
+        self.vault_crud_seq = self.vault_crud_seq.saturating_add(1);
+        let job_id = self.vault_crud_seq;
+        self.active_vault_crud_job = Some(ActiveVaultCrudJob { job_id, window_id });
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.overlay_error = None;
+        }
+        Ok((
+            job_id,
+            client,
+            ctx,
+            VaultCrudWork::Resync,
+            self.sync_all_windows_effects(),
+        ))
+    }
+
+    pub fn execute_vault_crud_work(
+        client: &VaultwardenClient,
+        ctx: &VaultSessionContext,
+        work: VaultCrudWork,
+    ) -> VaultCrudWorkOutcome {
+        match work {
+            VaultCrudWork::Create(input) => {
+                VaultCrudWorkOutcome::Upserted(client.create_login_cipher(ctx, &input))
+            }
+            VaultCrudWork::Update {
+                cipher_id,
+                input,
+                fallback_raw,
+            } => VaultCrudWorkOutcome::Upserted(client.update_login_cipher(
+                ctx,
+                &cipher_id,
+                &input,
+                fallback_raw.as_ref(),
+            )),
+            VaultCrudWork::Delete(cipher_id) => {
+                VaultCrudWorkOutcome::Deleted(client.delete_cipher_to_trash(ctx, &cipher_id))
+            }
+            VaultCrudWork::Resync => VaultCrudWorkOutcome::Resynced(client.resync_vault(ctx)),
+        }
+    }
+
+    fn apply_crud_session_updates(
+        &mut self,
+        updated_access_token: Option<SecretString>,
+        updated_resume: Option<VaultSessionResumeMaterial>,
+    ) {
+        self.vault.apply_token_update(updated_access_token);
+        if let Some(resume) = updated_resume {
+            self.resume_material = Some(resume);
+            self.sync_saved_session();
+        }
+    }
+
+    pub fn complete_vault_crud_job(
+        &mut self,
+        job_id: u64,
+        outcome: VaultCrudWorkOutcome,
+    ) -> Vec<PlatformEffect> {
+        if self
+            .active_vault_crud_job
+            .as_ref()
+            .is_none_or(|job| job.job_id != job_id)
+        {
+            return Vec::new();
+        }
+        let Some(job) = self.active_vault_crud_job.take() else {
+            return Vec::new();
+        };
+        let window_id = job.window_id;
+
+        match outcome {
+            VaultCrudWorkOutcome::Upserted(out) => {
+                self.apply_crud_session_updates(out.updated_access_token, out.updated_resume);
+                match out.result {
+                    Ok(mutation) => {
+                        let item_name = mutation.item.name.clone();
+                        self.vault.apply_upserted_cipher(mutation, None);
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.vault_manage.editor_draft = None;
+                            session.vault_manage.mode = VaultManageMode::List;
+                            session.overlay_error = None;
+                        }
+                        self.set_window_notice(
+                            window_id,
+                            StatusTone::Success,
+                            format!("「{item_name}」を保存しました"),
+                        );
+                        self.sync_all_windows_effects()
+                    }
+                    Err(VaultError::SessionExpired) => self.handle_crud_session_expired(window_id),
+                    Err(err) => {
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.overlay_error = Some(err.user_facing_message());
+                        }
+                        self.sync_all_windows_effects()
+                    }
+                }
+            }
+            VaultCrudWorkOutcome::Deleted(out) => {
+                self.apply_crud_session_updates(out.updated_access_token, out.updated_resume);
+                match out.result {
+                    Ok(deleted_id) => {
+                        self.vault.apply_deleted_cipher(&deleted_id, None);
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.vault_manage.editor_draft = None;
+                            session.vault_manage.mode = VaultManageMode::List;
+                            session.overlay_error = None;
+                        }
+                        self.set_window_notice(
+                            window_id,
+                            StatusTone::Success,
+                            "ログイン項目をごみ箱へ移動しました".into(),
+                        );
+                        self.sync_all_windows_effects()
+                    }
+                    Err(VaultError::SessionExpired) => self.handle_crud_session_expired(window_id),
+                    Err(err) => {
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.overlay_error = Some(err.user_facing_message());
+                        }
+                        self.sync_all_windows_effects()
+                    }
+                }
+            }
+            VaultCrudWorkOutcome::Resynced(out) => {
+                self.apply_crud_session_updates(out.updated_access_token, out.updated_resume);
+                match out.result {
+                    Ok(snapshot) => {
+                        let count = self
+                            .vault
+                            .apply_resync_snapshot(snapshot, None)
+                            .unwrap_or(0);
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.overlay_error = None;
+                        }
+                        self.set_window_notice(
+                            window_id,
+                            StatusTone::Success,
+                            format!("Bitwarden 保管庫を再同期しました ({count} 件)"),
+                        );
+                        self.sync_all_windows_effects()
+                    }
+                    Err(VaultError::SessionExpired) => self.handle_crud_session_expired(window_id),
+                    Err(err) => {
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
+                            session.overlay_error = Some(err.user_facing_message());
+                        }
+                        self.sync_all_windows_effects()
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_crud_session_expired(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let mut effects = self.lock_vault(None);
+        self.set_window_notice(
+            window_id,
+            StatusTone::Danger,
+            VaultError::SessionExpired.user_facing_message(),
+        );
+        effects.push(PlatformEffect::SyncWindowUi { window_id });
+        effects
+    }
+
+    pub fn submit_vault_save_cipher(
+        &mut self,
+        window_id: WindowId,
+        form: &VaultEditorFormValues,
+    ) -> Vec<PlatformEffect> {
+        let (job_id, client, ctx, work, _) = match self.begin_vault_save_cipher(window_id, form) {
+            Ok(started) => started,
+            Err(fx) => return fx,
+        };
+        let outcome = Self::execute_vault_crud_work(&client, &ctx, work);
+        self.complete_vault_crud_job(job_id, outcome)
+    }
+
+    pub fn submit_vault_delete_cipher(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> Vec<PlatformEffect> {
+        let (job_id, client, ctx, work, _) =
+            match self.begin_vault_delete_cipher(window_id, cipher_id) {
+                Ok(started) => started,
+                Err(fx) => return fx,
+            };
+        let outcome = Self::execute_vault_crud_work(&client, &ctx, work);
+        self.complete_vault_crud_job(job_id, outcome)
+    }
+
+    pub fn submit_vault_resync(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let (job_id, client, ctx, work, _) = match self.begin_vault_resync(window_id) {
+            Ok(started) => started,
+            Err(fx) => return fx,
+        };
+        let outcome = Self::execute_vault_crud_work(&client, &ctx, work);
+        self.complete_vault_crud_job(job_id, outcome)
     }
 
     fn download_notice(
@@ -3491,6 +4546,8 @@ impl AppController {
             session.vault_connection_mode,
             session.vault_needs_two_factor,
         );
+        let vault_manage =
+            self.build_vault_manage_vm(session, &view.url, ws.preferred_vault_folder(), &matched);
         let candidates = Self::build_candidate_view_models(&matched);
         let workspaces = self.build_workspace_item_view_models(ws_id);
 
@@ -3550,6 +4607,7 @@ impl AppController {
             },
             address_text,
             vault: vault_vm,
+            vault_manage,
             active_overlay: Self::overlay_name(session.overlay).into(),
             workspace_sheet_focus_create: session.workspace_sheet_focus_create,
             pending_delete_workspace_id: session
@@ -3630,6 +4688,169 @@ impl AppController {
         }
     }
 
+    fn vault_item_matches_query(
+        item: &crate::vaultwarden::VaultLoginItem,
+        query_lower: &str,
+    ) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        item.name.to_lowercase().contains(query_lower)
+            || item
+                .username
+                .as_ref()
+                .is_some_and(|u| u.expose_secret().to_lowercase().contains(query_lower))
+            || item
+                .folder_name
+                .as_deref()
+                .is_some_and(|f| f.to_lowercase().contains(query_lower))
+            || item
+                .uris
+                .iter()
+                .any(|u| u.raw_url.to_lowercase().contains(query_lower))
+    }
+
+    fn build_vault_list_items(
+        &self,
+        query: &str,
+        preferred_folder: Option<&str>,
+        matched: &[MatchedVaultItem<'_>],
+    ) -> Vec<VaultListItemViewModel> {
+        let query_lower = query.trim().to_lowercase();
+        let matched_ids: std::collections::HashSet<&str> =
+            matched.iter().map(|m| m.item.cipher_id.as_str()).collect();
+        let pref_clean = preferred_folder.map(str::trim).filter(|s| !s.is_empty());
+
+        let to_row = |item: &crate::vaultwarden::VaultLoginItem,
+                      matches_current_page: bool,
+                      preferred_folder_matched: bool| VaultListItemViewModel {
+            cipher_id: item.cipher_id.clone(),
+            name: item.name.clone(),
+            username_hint: item
+                .username
+                .as_ref()
+                .map_or_default(|u| u.expose_secret().to_owned()),
+            folder_name: item.folder_name.clone(),
+            capabilities: VaultItemCapabilities {
+                has_password: item
+                    .password
+                    .as_ref()
+                    .is_some_and(|p| !p.expose_secret().is_empty()),
+                has_totp: item.totp_seed.is_some(),
+            },
+            matches_current_page,
+            preferred_folder_matched,
+        };
+
+        let mut list_items = Vec::new();
+        for m in matched {
+            if Self::vault_item_matches_query(m.item, &query_lower) {
+                list_items.push(to_row(m.item, true, m.preferred_folder_matched));
+            }
+        }
+        let mut others: Vec<&crate::vaultwarden::VaultLoginItem> = self
+            .vault
+            .items()
+            .iter()
+            .filter(|item| {
+                !matched_ids.contains(item.cipher_id.as_str())
+                    && Self::vault_item_matches_query(item, &query_lower)
+            })
+            .collect();
+        others.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.cipher_id.cmp(&b.cipher_id))
+        });
+        for item in others {
+            let pref =
+                pref_clean.is_some_and(|pf| item.folder_name.as_deref().is_some_and(|f| f == pf));
+            list_items.push(to_row(item, false, pref));
+        }
+        list_items
+    }
+
+    fn build_vault_manage_vm(
+        &self,
+        session: &WindowSession,
+        active_tab_url: &str,
+        preferred_folder: Option<&str>,
+        matched: &[MatchedVaultItem<'_>],
+    ) -> VaultManageViewModel {
+        let can_fill_page_password = sanitize_external_http_url(active_tab_url).is_ok();
+        let folders: Vec<VaultFolderViewModel> = self
+            .vault
+            .folders()
+            .iter()
+            .map(|f| VaultFolderViewModel {
+                id: f.id.clone(),
+                name: f.name.clone(),
+            })
+            .collect();
+
+        let is_manage = session.overlay == ActiveOverlay::VaultManageSheet;
+        let items = if is_manage
+            && session.vault_manage.mode == VaultManageMode::List
+            && self.vault.is_unlocked()
+        {
+            self.build_vault_list_items(
+                &session.vault_manage.search_query,
+                preferred_folder,
+                matched,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let generated_password =
+            if is_manage && session.vault_manage.mode == VaultManageMode::Generator {
+                session
+                    .vault_manage
+                    .generated_password
+                    .as_ref()
+                    .map_or_default(|s| s.expose_secret().to_owned())
+            } else {
+                String::new()
+            };
+
+        let editor = if is_manage && session.vault_manage.mode == VaultManageMode::Editor {
+            session
+                .vault_manage
+                .editor_draft
+                .as_ref()
+                .map(|d| VaultEditorViewModel {
+                    revision: session.vault_manage.editor_revision,
+                    cipher_id: d.cipher_id.clone(),
+                    is_edit: d.cipher_id.is_some(),
+                    name: d.name.clone(),
+                    username: d.username.clone(),
+                    password: d.password.expose_secret().to_owned(),
+                    totp: d.totp.expose_secret().to_owned(),
+                    uris_text: d.uris_text.clone(),
+                    folder_id: d.folder_id.clone(),
+                    organization_id: d.organization_id.clone(),
+                    show_password: d.show_password,
+                })
+        } else {
+            None
+        };
+
+        VaultManageViewModel {
+            mode: session.vault_manage.mode.as_str().into(),
+            busy: self.active_vault_crud_job.is_some(),
+            search_query: session.vault_manage.search_query.clone(),
+            can_fill_page_password,
+            folders,
+            items,
+            generator: VaultGeneratorViewModel {
+                options: session.vault_manage.generator_options,
+                generated_password,
+            },
+            editor,
+        }
+    }
+
     fn build_candidate_view_models(
         matched: &[MatchedVaultItem<'_>],
     ) -> Vec<VaultCandidateViewModel> {
@@ -3646,7 +4867,14 @@ impl AppController {
                     .map_or_default(|u| u.expose_secret().to_owned()),
                 folder_name: m.item.folder_name.clone(),
                 preferred_folder_matched: m.preferred_folder_matched,
-                has_totp: m.item.totp_seed.is_some(),
+                capabilities: VaultItemCapabilities {
+                    has_password: m
+                        .item
+                        .password
+                        .as_ref()
+                        .is_some_and(|p| !p.expose_secret().is_empty()),
+                    has_totp: m.item.totp_seed.is_some(),
+                },
                 is_recommended_primary: idx == 0,
             })
             .collect()
@@ -6991,7 +8219,65 @@ mod tests {
         ctrl.open_new_window(None);
         assert_eq!(
             ctrl.persisted.registry.workspace_for_window(WindowId(3)),
-            Some(original)
+            Some(original),
+            "unanchored new window inherits last key window workspace"
+        );
+    }
+
+    #[test]
+    fn generator_works_while_locked_and_never_persists_secrets_to_state_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let tab = ctrl.active_tab_id(win).unwrap();
+        ctrl.on_webview_state_changed(win, tab, page_update("https://signup.example.com/", false));
+
+        ctrl.open_vault_generator_sheet(win, false);
+        let vm = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(
+            vm.active_overlay, "vault_manage_sheet",
+            "generator opens inside VaultManageSheet even when locked"
+        );
+        assert_eq!(
+            vm.vault_manage.mode, "generator",
+            "VaultManageSheet opens in generator mode"
+        );
+        assert!(
+            vm.vault_manage.can_fill_page_password,
+            "HTTP(S) tab allows filling generated password into page"
+        );
+        let gen_pw = vm.vault_manage.generator.generated_password.clone();
+        assert_eq!(gen_pw.len(), 20, "default generated password length is 20");
+
+        let fill_fx = ctrl.generate_and_fill_context_password(win);
+        assert!(
+            fill_fx.iter().any(|fx| matches!(
+                fx,
+                PlatformEffect::FillGeneratedPassword {
+                    use_context_target: true,
+                    copy_to_clipboard: true,
+                    ..
+                }
+            )),
+            "context menu generate-and-fill emits FillGeneratedPassword effect"
+        );
+
+        ctrl.persist();
+        let disk = std::fs::read_to_string(&state_path).unwrap();
+        assert!(
+            !disk.contains(&gen_pw),
+            "generated password must never be written to state.json"
+        );
+
+        ctrl.lock_vault(Some(win));
+        assert!(
+            ctrl.sessions[&win]
+                .vault_manage
+                .generated_password
+                .is_none(),
+            "lock_vault clears in-memory generated password"
         );
     }
 }

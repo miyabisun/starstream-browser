@@ -6,6 +6,7 @@ pub mod download;
 pub mod favicon;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod password_gen;
 pub mod storage;
 pub mod tabs;
 pub mod theme;
