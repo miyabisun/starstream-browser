@@ -219,12 +219,55 @@ pub struct VaultGeneratorCrudMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct OpenPanelCoreMetrics {
+    pub single_file_matched: bool,
+    pub multiple_files_matched: bool,
+    pub directory_webkit_relative_path_matched: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenPanelEdgeMetrics {
+    pub cancel_handled_cleanly: bool,
+    pub popup_window_matched: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileDropFormMetrics {
+    pub single_file_and_multipart_post_matched: bool,
+    pub hidden_label_input_matched: bool,
+    pub multi_files_onto_single_input_took_first: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileDropAdvancedMetrics {
+    pub directory_recursive_matched: bool,
+    pub custom_html5_dropzone_matched: bool,
+    pub file_promise_materialized_and_loaded: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileDropBoundaryMetrics {
+    pub dismissed_non_modal_popover: bool,
+    pub background_blocked_file_navigation: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FormFileUploadDropMetrics {
+    pub open_panel_core: OpenPanelCoreMetrics,
+    pub open_panel_edge: OpenPanelEdgeMetrics,
+    pub file_drop_form: FileDropFormMetrics,
+    pub file_drop_advanced: FileDropAdvancedMetrics,
+    pub file_drop_boundary: FileDropBoundaryMetrics,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     frontmost_app_pid: i32,
     final_frontmost_app_pid: i32,
     frontmost_changes: u32,
     oauth: OAuthMetrics,
     downloads: DownloadMetrics,
+    pub form_file_upload_and_drop: FormFileUploadDropMetrics,
     forbidden_update_requests: usize,
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -249,10 +292,13 @@ pub struct SmokeMetrics {
     pub screenshots: Vec<String>,
 }
 
+type LastFormUploadSlot = Arc<Mutex<Option<(String, Vec<u8>)>>>;
+
 struct LoopbackServerHandle {
     base_url: String,
     stop_flag: Arc<AtomicBool>,
     observed_paths: Arc<Mutex<BTreeSet<String>>>,
+    last_form_upload: LastFormUploadSlot,
 }
 
 impl Drop for LoopbackServerHandle {
@@ -316,6 +362,7 @@ struct SmokeEnv {
     out_dir: PathBuf,
     origin_a: String,
     origin_a_hits: Arc<Mutex<BTreeSet<String>>>,
+    origin_a_last_upload: LastFormUploadSlot,
     origin_b: String,
     origin_b_hits: Arc<Mutex<BTreeSet<String>>>,
     vault_url: String,
@@ -789,26 +836,236 @@ fn serve_clean_rules(
     );
 }
 
-fn mock_request_headers(reader: &mut impl BufRead) -> (Option<usize>, String) {
+fn mock_request_headers(reader: &mut impl BufRead) -> (Option<usize>, String, String) {
     let mut content_length = None;
     let mut cookie_hdr = String::new();
+    let mut content_type = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("cookie")
-        {
-            v.trim().clone_into(&mut cookie_hdr);
-        } else if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse::<usize>().ok();
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("cookie") {
+                v.trim().clone_into(&mut cookie_hdr);
+            } else if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("content-type") {
+                v.trim().clone_into(&mut content_type);
+            }
         }
     }
 
-    (content_length, cookie_hdr)
+    (content_length, cookie_hdr, content_type)
+}
+
+const FORM_UPLOAD_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Starstream Form Upload</title>
+<style>
+  :root { color-scheme: dark; font: 13px -apple-system, sans-serif; }
+  body { margin: 0; padding: 16px; background: #131517; color: #eceff2; }
+  .col { width: 380px; }
+  input[type=file] { display: block; width: 320px; height: 30px; margin: 6px 0; }
+  #hidden-file-label { display: inline-block; width: 320px; height: 34px; line-height: 34px; padding: 0 10px; border: 1px dashed #6d757f; margin: 6px 0; }
+  #custom-dropzone { width: 320px; height: 42px; line-height: 42px; padding: 0 10px; border: 1px solid #6d757f; margin: 6px 0; }
+  #plain-bg { width: 320px; height: 38px; line-height: 38px; padding: 0 10px; margin: 6px 0; background: #1a1d20; }
+  button { height: 28px; margin: 4px 0; }
+</style></head>
+<body>
+  <div class="col">
+    <form id="upload-form" method="POST" action="/form-upload-submit" enctype="multipart/form-data" target="upload-frame">
+      <input id="single-file" name="upload_file" type="file">
+      <button id="submit-btn" type="submit">Upload</button>
+    </form>
+    <iframe id="upload-frame" name="upload-frame" style="width:20px;height:10px;border:0;"></iframe>
+    <input id="multi-file" type="file" multiple>
+    <input id="dir-file" type="file" webkitdirectory>
+    <input id="hidden-file" type="file" hidden>
+    <label id="hidden-file-label" for="hidden-file">Drop onto hidden file label</label>
+    <div id="custom-dropzone">Custom HTML5 Dropzone</div>
+    <div id="plain-bg">Plain Background Area</div>
+    <button id="open-popup-btn" type="button" onclick="window.open('/form-upload-popup','_blank','width=500,height=560')">Open Popup Form</button>
+  </div>
+  <script>
+    window.__uploadLog = {};
+    for (const id of ['single-file', 'multi-file', 'dir-file', 'hidden-file']) {
+      const el = document.getElementById(id);
+      const state = { inputCount: 0, changeCount: 0, files: [], ready: false };
+      window.__uploadLog[id] = state;
+      el.addEventListener('input', () => { state.inputCount += 1; });
+      el.addEventListener('change', () => {
+        state.changeCount += 1;
+        state.ready = false;
+        const list = Array.from(el.files || []);
+        Promise.all(list.map(async (f) => ({
+          name: f.name,
+          rel: f.webkitRelativePath || '',
+          text: await f.text()
+        }))).then((items) => {
+          state.files = items;
+          state.ready = true;
+        });
+      });
+    }
+    window.__dropzone = { enterCount: 0, overCount: 0, dropCount: 0, files: [], ready: false };
+    const dz = document.getElementById('custom-dropzone');
+    dz.addEventListener('dragenter', (ev) => {
+      ev.preventDefault();
+      window.__dropzone.enterCount += 1;
+    });
+    dz.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      window.__dropzone.overCount += 1;
+    });
+    dz.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      window.__dropzone.dropCount += 1;
+      window.__dropzone.ready = false;
+      const list = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+      Promise.all(list.map(async (f) => ({ name: f.name, text: await f.text() }))).then((items) => {
+        window.__dropzone.files = items;
+        window.__dropzone.ready = true;
+      });
+    });
+    window.__elPoint = function(id) {
+      const el = document.getElementById(id);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const x = el.tagName === 'INPUT' && el.type === 'file' ? r.left + 32 : r.left + r.width / 2;
+      return { x: x, y: r.top + r.height / 2 };
+    };
+  </script>
+</body>
+</html>"#;
+
+const FORM_UPLOAD_POPUP_HTML: &str = r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Popup Upload Form</title></head>
+<body style="margin:0;padding:24px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;">
+  <input id="popup-file" type="file" style="display:block;width:300px;height:32px;">
+  <script>
+    window.__popupFileResult = { ready: false, files: [] };
+    const inp = document.getElementById('popup-file');
+    inp.addEventListener('change', () => {
+      window.__popupFileResult.ready = false;
+      const list = Array.from(inp.files || []);
+      Promise.all(list.map(async (f) => ({ name: f.name, text: await f.text() }))).then((items) => {
+        window.__popupFileResult.files = items;
+        window.__popupFileResult.ready = true;
+      });
+    });
+    window.__popupElPoint = function() {
+      const r = inp.getBoundingClientRect();
+      return { x: r.left + 32, y: r.top + r.height / 2 };
+    };
+  </script>
+</body>
+</html>"#;
+
+fn serve_form_upload_submit(
+    mut stream: &std::net::TcpStream,
+    reader: &mut impl Read,
+    content_length: Option<usize>,
+    content_type: String,
+    upload_conn: &LastFormUploadSlot,
+) {
+    let mut data = vec![0; content_length.unwrap_or_default().min(65536)];
+    if reader.read_exact(&mut data).is_ok()
+        && let Ok(mut slot) = upload_conn.lock()
+    {
+        *slot = Some((content_type, data));
+    }
+    let ack = "<!doctype html><pre id=\"upload-ack\">ok</pre>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ack}",
+        ack.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_mock_web_connection(
+    mut stream: std::net::TcpStream,
+    hits_conn: &Mutex<BTreeSet<String>>,
+    upload_conn: &LastFormUploadSlot,
+    store: &Mutex<serde_json::Value>,
+    redirect: Option<&str>,
+    server_title: &'static str,
+) {
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+    if let Ok(mut set) = hits_conn.lock() {
+        set.insert(raw_target.to_owned());
+    }
+    let (content_length, cookie_hdr, content_type) = mock_request_headers(&mut reader);
+    if serve_mock_icon(&stream, raw_target, redirect) {
+        return;
+    }
+
+    if raw_target == "/api/v1/url-clean-rules" {
+        let mut data = vec![0; content_length.unwrap_or_default().min(65536)];
+        if reader.read_exact(&mut data).is_ok() {
+            serve_clean_rules(&stream, store, &data);
+        }
+        return;
+    }
+    if raw_target == "/form-upload-submit" {
+        serve_form_upload_submit(
+            &stream,
+            &mut reader,
+            content_length,
+            content_type,
+            upload_conn,
+        );
+        return;
+    }
+    let mut post = [0; 1024];
+    let body = if req_line.starts_with("POST ")
+        && let Some(len) = content_length.filter(|&n| n <= post.len())
+        && reader.read_exact(&mut post[..len]).is_ok()
+    {
+        &post[..len]
+    } else {
+        &[]
+    };
+    if raw_target.starts_with("/downloads/") {
+        let _ = serve_download(&stream, raw_target, body);
+        return;
+    }
+    if raw_target.starts_with("/oauth/") {
+        serve_oauth(&stream, raw_target, body);
+        return;
+    }
+    if raw_target.starts_with("/stall-provisional") {
+        thread::sleep(Duration::from_millis(750));
+    }
+
+    let (extra_headers, body) = if raw_target == "/spa-post-echo" {
+        let method = req_line.split_whitespace().next().unwrap_or_default();
+        let echo = format!("{method} {}", String::from_utf8_lossy(body))
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        (String::new(), format!("<!doctype html><pre>{echo}</pre>"))
+    } else {
+        build_mock_web_response(raw_target, &cookie_hdr, server_title)
+    };
+    let body = with_mock_icon(raw_target, &body);
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 fn spawn_mock_web_server(
@@ -825,86 +1082,33 @@ fn spawn_mock_web_server(
     let flag_bg = Arc::clone(&stop_flag);
     let observed_paths = Arc::new(Mutex::new(BTreeSet::new()));
     let hits_bg = Arc::clone(&observed_paths);
+    let last_form_upload = Arc::new(Mutex::new(None));
+    let upload_bg = Arc::clone(&last_form_upload);
     let clean_store = Arc::new(Mutex::new(
         serde_json::json!({"revision":0,"updated_at":null,"rules":[]}),
     ));
 
     thread::spawn(move || {
         while !flag_bg.load(Ordering::SeqCst) {
-            let Ok((mut stream, _)) = listener.accept() else {
+            let Ok((stream, _)) = listener.accept() else {
                 break;
             };
             if flag_bg.load(Ordering::SeqCst) {
                 break;
             }
             let hits_conn = Arc::clone(&hits_bg);
+            let upload_conn = Arc::clone(&upload_bg);
             let store = Arc::clone(&clean_store);
             let redirect = redirect.clone();
             thread::spawn(move || {
-                let Ok(cloned) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(cloned);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
-                if let Ok(mut set) = hits_conn.lock() {
-                    set.insert(raw_target.to_owned());
-                }
-                let (content_length, cookie_hdr) = mock_request_headers(&mut reader);
-                if serve_mock_icon(&stream, raw_target, redirect.as_deref()) {
-                    return;
-                }
-
-                if raw_target == "/api/v1/url-clean-rules" {
-                    let mut data = vec![0; content_length.unwrap_or_default().min(65536)];
-                    if reader.read_exact(&mut data).is_ok() {
-                        serve_clean_rules(&stream, &store, &data);
-                    }
-                    return;
-                }
-                let mut post = [0; 1024];
-                let body = if req_line.starts_with("POST ")
-                    && let Some(len) = content_length.filter(|&n| n <= post.len())
-                    && reader.read_exact(&mut post[..len]).is_ok()
-                {
-                    &post[..len]
-                } else {
-                    &[]
-                };
-                if raw_target.starts_with("/downloads/") {
-                    let _ = serve_download(&stream, raw_target, body);
-                    return;
-                }
-
-                if raw_target.starts_with("/oauth/") {
-                    serve_oauth(&stream, raw_target, body);
-                    return;
-                }
-
-                if raw_target.starts_with("/stall-provisional") {
-                    thread::sleep(Duration::from_millis(750));
-                }
-
-                let (extra_headers, body) = if raw_target == "/spa-post-echo" {
-                    let method = req_line.split_whitespace().next().unwrap_or_default();
-                    let echo = format!("{method} {}", String::from_utf8_lossy(body))
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
-                    (String::new(), format!("<!doctype html><pre>{echo}</pre>"))
-                } else {
-                    build_mock_web_response(raw_target, &cookie_hdr, server_title)
-                };
-                let body = with_mock_icon(raw_target, &body);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                handle_mock_web_connection(
+                    stream,
+                    &hits_conn,
+                    &upload_conn,
+                    &store,
+                    redirect.as_deref(),
+                    server_title,
                 );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
             });
         }
     });
@@ -913,6 +1117,7 @@ fn spawn_mock_web_server(
         base_url: format!("http://{addr}"),
         stop_flag,
         observed_paths,
+        last_form_upload,
     })
 }
 
@@ -950,6 +1155,10 @@ fn build_mock_web_response(
         (String::new(), article_page_html(idx))
     } else if raw_target.starts_with("/single-login") {
         (String::new(), login_page_html("Single Account Console"))
+    } else if raw_target.starts_with("/form-upload-popup") {
+        (String::new(), FORM_UPLOAD_POPUP_HTML.to_owned())
+    } else if raw_target.starts_with("/form-upload") {
+        (String::new(), FORM_UPLOAD_PAGE_HTML.to_owned())
     } else if raw_target.starts_with("/signup") {
         (String::new(), signup_page_html())
     } else if let Some(mode) = raw_target.strip_prefix("/launch-verify?mode=") {
@@ -1089,6 +1298,7 @@ fn spawn_smoke_vaultwarden_server(
         base_url: format!("http://{addr}"),
         stop_flag,
         observed_paths: Arc::new(Mutex::new(BTreeSet::new())),
+        last_form_upload: Arc::new(Mutex::new(None)),
     })
 }
 
@@ -1519,6 +1729,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
         out_dir: out_dir.to_path_buf(),
         origin_a: web_a.base_url.clone(),
         origin_a_hits: Arc::clone(&web_a.observed_paths),
+        origin_a_last_upload: Arc::clone(&web_a.last_form_upload),
         origin_b: web_b.base_url.clone(),
         origin_b_hits: Arc::clone(&web_b.observed_paths),
         vault_url: mock_vw.base_url.clone(),
@@ -2452,6 +2663,7 @@ fn execute_smoke_phases(
         phase_verify_pin_stacks_and_capture_matrix(win_work, &ws_outcome, &lru_outcome, env)?;
     let vault_generator_and_crud =
         phase_verify_vault_generator_and_crud(win_work, env, locked_gen_ok)?;
+    let form_file_upload_and_drop = verify_form_file_upload_and_drop(win_work, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
 
@@ -2472,6 +2684,7 @@ fn execute_smoke_phases(
         frontmost_changes: 0,
         oauth,
         downloads,
+        form_file_upload_and_drop,
         forbidden_update_requests,
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
@@ -6894,6 +7107,7 @@ fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServe
         ),
         stop_flag: Arc::default(),
         observed_paths: Arc::default(),
+        last_form_upload: Arc::default(),
     };
     let stop = Arc::clone(&handle.stop_flag);
     let paths = Arc::clone(&handle.observed_paths);
@@ -7371,6 +7585,626 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
         .count())
 }
 
+struct FormUploadFixtures {
+    alpha: PathBuf,
+    beta: PathBuf,
+    gamma: PathBuf,
+    nested_dir: PathBuf,
+}
+
+impl FormUploadFixtures {
+    fn create(root: &Path) -> Result<Self, String> {
+        let dir = root.join("form-upload-fixtures");
+        let nested_dir = dir.join("nested-dir");
+        let sub_dir = nested_dir.join("sub");
+        fs::create_dir_all(&sub_dir).map_err(|e| format!("create fixture dirs failed: {e}"))?;
+        let alpha = dir.join("alpha.txt");
+        let beta = dir.join("beta.txt");
+        let gamma = dir.join("gamma.txt");
+        fs::write(&alpha, "alpha-payload-28").map_err(|e| e.to_string())?;
+        fs::write(&beta, "beta-payload-28").map_err(|e| e.to_string())?;
+        fs::write(&gamma, "gamma-payload-28").map_err(|e| e.to_string())?;
+        fs::write(nested_dir.join("root.txt"), "dir-root-28").map_err(|e| e.to_string())?;
+        fs::write(sub_dir.join("leaf.txt"), "dir-leaf-28").map_err(|e| e.to_string())?;
+        Ok(Self {
+            alpha,
+            beta,
+            gamma,
+            nested_dir,
+        })
+    }
+}
+
+fn form_element_point(win: WindowId, tab: Option<TabId>, expr: &str) -> Result<(f64, f64), String> {
+    let raw = eval_js(win, tab, expr);
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid element point json ({raw}): {e}"))?;
+    let x = val["x"].as_f64().ok_or("missing x in element point")?;
+    let y = val["y"].as_f64().ok_or("missing y in element point")?;
+    Ok((x, y))
+}
+
+fn set_smoke_open_panel_paths(paths: Option<&[&Path]>) -> Result<(), String> {
+    let json_c = match paths {
+        Some(list) => {
+            let strs: Vec<String> = list
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let json = serde_json::to_string(&strs).map_err(|e| e.to_string())?;
+            Some(CString::new(json).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    // SAFETY: Main thread smoke configuration for NSOpenPanel mock responses.
+    unsafe {
+        super::ss_macos_set_open_panel_paths_json(
+            json_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        );
+    }
+    Ok(())
+}
+
+fn click_form_point(win: WindowId, tab: Option<TabId>, x: f64, y: f64) -> Result<(), String> {
+    let tab_c = tab
+        .map(|id| CString::new(id.to_string()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    // SAFETY: Main thread synthetic click inside background smoke WebView.
+    let ok = unsafe {
+        super::ss_macos_webview_click_point(
+            win.0,
+            tab_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            x,
+            y,
+        )
+    };
+    if !ok {
+        return Err(format!("click at ({x}, {y}) failed"));
+    }
+    Ok(())
+}
+
+fn drop_paths_at_point(
+    win: WindowId,
+    tab: TabId,
+    x: f64,
+    y: f64,
+    paths: &[&Path],
+) -> Result<bool, String> {
+    let tab_c = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+    let strs: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let json = serde_json::to_string(&strs).map_err(|e| e.to_string())?;
+    let json_c = CString::new(json).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread synthetic Finder-style file URL drag-and-drop onto WebView.
+    Ok(unsafe {
+        super::ss_macos_smoke_drop_file_urls(win.0, tab_c.as_ptr(), x, y, json_c.as_ptr(), true)
+    })
+}
+
+fn wait_for_upload_ready(
+    win: WindowId,
+    tab: Option<TabId>,
+    expr: &str,
+) -> Result<serde_json::Value, String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        pump_ms(40);
+        let raw = eval_js(win, tab, expr);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val["ready"].as_bool() == Some(true)
+        {
+            return Ok(val);
+        }
+    }
+    let last = eval_js(win, tab, expr);
+    Err(format!("timeout waiting for ready upload state: {last}"))
+}
+
+fn verify_open_panel_cases(
+    win: WindowId,
+    tab: TabId,
+    fixtures: &FormUploadFixtures,
+) -> Result<(bool, bool, bool, bool, bool), String> {
+    let tab_c = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+    // SAFETY: Main thread query of registeredDraggedTypes and open-panel smoke state reset.
+    let has_drag_types = unsafe {
+        super::ss_macos_reset_open_panel_smoke_state();
+        super::ss_macos_webview_has_file_drag_types(win.0, tab_c.as_ptr())
+    };
+    if !has_drag_types {
+        return Err("SSWebView missing file URL or file promise dragged types".into());
+    }
+
+    set_smoke_open_panel_paths(Some(&[&fixtures.alpha]))?;
+    let (sx, sy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('single-file'))",
+    )?;
+    click_form_point(win, Some(tab), sx, sy)?;
+    let single = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['single-file'])",
+    )?;
+    // SAFETY: Main thread read of open-panel smoke counters.
+    let single_ok = single["files"].as_array().is_some_and(|arr| {
+        arr.len() == 1
+            && arr[0]["name"].as_str() == Some("alpha.txt")
+            && arr[0]["text"].as_str() == Some("alpha-payload-28")
+    }) && unsafe {
+        super::ss_macos_open_panel_call_count() == 1
+            && !super::ss_macos_open_panel_last_allows_multiple()
+            && !super::ss_macos_open_panel_last_allows_directories()
+    };
+
+    set_smoke_open_panel_paths(Some(&[&fixtures.alpha, &fixtures.beta]))?;
+    let (mx, my) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('multi-file'))",
+    )?;
+    click_form_point(win, Some(tab), mx, my)?;
+    let multi = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['multi-file'])",
+    )?;
+    // SAFETY: Main thread read of open-panel smoke counters.
+    let multi_ok = multi["files"].as_array().is_some_and(|arr| {
+        arr.len() == 2
+            && arr.iter().any(|f| {
+                f["name"].as_str() == Some("alpha.txt")
+                    && f["text"].as_str() == Some("alpha-payload-28")
+            })
+            && arr.iter().any(|f| {
+                f["name"].as_str() == Some("beta.txt")
+                    && f["text"].as_str() == Some("beta-payload-28")
+            })
+    }) && unsafe {
+        super::ss_macos_open_panel_call_count() == 2
+            && super::ss_macos_open_panel_last_allows_multiple()
+    };
+
+    set_smoke_open_panel_paths(Some(&[&fixtures.nested_dir]))?;
+    let (dx, dy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('dir-file'))",
+    )?;
+    click_form_point(win, Some(tab), dx, dy)?;
+    let dir = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['dir-file'])",
+    )?;
+    // SAFETY: Main thread read of open-panel smoke counters.
+    let dir_ok = dir["files"].as_array().is_some_and(|arr| {
+        arr.iter().any(|f| {
+            f["rel"].as_str() == Some("nested-dir/root.txt")
+                && f["text"].as_str() == Some("dir-root-28")
+        }) && arr.iter().any(|f| {
+            f["rel"].as_str() == Some("nested-dir/sub/leaf.txt")
+                && f["text"].as_str() == Some("dir-leaf-28")
+        })
+    }) && unsafe {
+        super::ss_macos_open_panel_call_count() == 3
+            && super::ss_macos_open_panel_last_allows_directories()
+    };
+
+    set_smoke_open_panel_paths(None)?;
+    click_form_point(win, Some(tab), sx, sy)?;
+    let cancel_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cancel_deadline {
+        pump_ms(30);
+        // SAFETY: Main thread read of open-panel smoke counter.
+        if unsafe { super::ss_macos_open_panel_call_count() } >= 4 {
+            break;
+        }
+    }
+    pump_ms(80);
+    // SAFETY: Main thread read of open-panel smoke counter.
+    let cancel_ok = unsafe { super::ss_macos_open_panel_call_count() == 4 }
+        && eval_js(win, Some(tab), "document.title") == "Starstream Form Upload";
+
+    let popup_ok = verify_open_panel_in_popup(win, tab, fixtures)?;
+    Ok((single_ok, multi_ok, dir_ok, cancel_ok, popup_ok))
+}
+
+fn verify_open_panel_in_popup(
+    win: WindowId,
+    tab: TabId,
+    fixtures: &FormUploadFixtures,
+) -> Result<bool, String> {
+    set_smoke_open_panel_paths(Some(&[&fixtures.gamma]))?;
+    let (bx, by) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('open-popup-btn'))",
+    )?;
+    click_form_point(win, Some(tab), bx, by)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        pump_ms(40);
+        // SAFETY: Main thread read of open popup window count.
+        if unsafe { super::ss_macos_popup_count(win.0) } >= 1
+            && eval_js(win, None, "Boolean(document.getElementById('popup-file'))") == "true"
+        {
+            break;
+        }
+    }
+    let (px, py) = form_element_point(win, None, "JSON.stringify(window.__popupElPoint())")?;
+    click_form_point(win, None, px, py)?;
+    let popup_res = wait_for_upload_ready(win, None, "JSON.stringify(window.__popupFileResult)")?;
+    // SAFETY: Main thread read of open-panel smoke counter and popup teardown.
+    let ok = popup_res["files"].as_array().is_some_and(|arr| {
+        arr.len() == 1
+            && arr[0]["name"].as_str() == Some("gamma.txt")
+            && arr[0]["text"].as_str() == Some("gamma-payload-28")
+    }) && unsafe { super::ss_macos_open_panel_call_count() == 5 };
+    // SAFETY: Close temporary popup window on the main thread.
+    unsafe {
+        super::ss_macos_close_first_popup(win.0);
+    }
+    pump_ms(100);
+    // SAFETY: Verify popup window closed cleanly.
+    if unsafe { super::ss_macos_popup_count(win.0) } != 0 {
+        return Err("form upload popup failed to close cleanly".into());
+    }
+    Ok(ok)
+}
+
+fn verify_drop_single_and_post(
+    win: WindowId,
+    tab: TabId,
+    fixtures: &FormUploadFixtures,
+    env: &SmokeEnv,
+) -> Result<bool, String> {
+    let (sx, sy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('single-file'))",
+    )?;
+    if !drop_paths_at_point(win, tab, sx, sy, &[&fixtures.alpha])? {
+        return Ok(false);
+    }
+    let single = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['single-file'])",
+    )?;
+    let input_ok = single["changeCount"].as_u64() == Some(1)
+        && single["files"].as_array().is_some_and(|arr| {
+            arr.len() == 1
+                && arr[0]["name"].as_str() == Some("alpha.txt")
+                && arr[0]["text"].as_str() == Some("alpha-payload-28")
+        });
+    if !input_ok {
+        return Ok(false);
+    }
+    if let Ok(mut slot) = env.origin_a_last_upload.lock() {
+        *slot = None;
+    }
+    let _ = eval_js(
+        win,
+        Some(tab),
+        "document.getElementById('upload-form').submit(); 'ok'",
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut post_ok = false;
+    while Instant::now() < deadline {
+        pump_ms(40);
+        if let Ok(slot) = env.origin_a_last_upload.lock()
+            && let Some((ctype, bytes)) = slot.as_ref()
+        {
+            post_ok = ctype
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+                && bytes.windows(b"alpha.txt".len()).any(|w| w == b"alpha.txt")
+                && bytes
+                    .windows(b"alpha-payload-28".len())
+                    .any(|w| w == b"alpha-payload-28");
+            break;
+        }
+    }
+    Ok(post_ok)
+}
+
+fn verify_drop_label_multi_dir_zone(
+    win: WindowId,
+    tab: TabId,
+    fixtures: &FormUploadFixtures,
+) -> Result<(bool, bool, bool, bool), String> {
+    let (lx, ly) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('hidden-file-label'))",
+    )?;
+    let _ = drop_paths_at_point(win, tab, lx, ly, &[&fixtures.beta])?;
+    let hidden = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['hidden-file'])",
+    )?;
+    let label_ok = hidden["inputCount"].as_u64().unwrap_or(0) >= 1
+        && hidden["changeCount"].as_u64().unwrap_or(0) >= 1
+        && hidden["files"].as_array().is_some_and(|arr| {
+            arr.len() == 1
+                && arr[0]["name"].as_str() == Some("beta.txt")
+                && arr[0]["text"].as_str() == Some("beta-payload-28")
+        });
+
+    let (sx, sy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('single-file'))",
+    )?;
+    let _ = eval_js(
+        win,
+        Some(tab),
+        "window.__uploadLog['single-file'].ready = false; 'ok'",
+    );
+    let _ = drop_paths_at_point(win, tab, sx, sy, &[&fixtures.gamma, &fixtures.beta])?;
+    let multi_to_single = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['single-file'])",
+    )?;
+    let multi_first_ok = multi_to_single["files"].as_array().is_some_and(|arr| {
+        arr.len() == 1
+            && arr[0]["name"].as_str() == Some("gamma.txt")
+            && arr[0]["text"].as_str() == Some("gamma-payload-28")
+    });
+
+    let (dx, dy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('dir-file'))",
+    )?;
+    let _ = drop_paths_at_point(win, tab, dx, dy, &[&fixtures.nested_dir])?;
+    let dir = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['dir-file'])",
+    )?;
+    let dir_ok = dir["files"].as_array().is_some_and(|arr| {
+        arr.iter().any(|f| {
+            f["rel"].as_str() == Some("nested-dir/root.txt")
+                && f["text"].as_str() == Some("dir-root-28")
+        }) && arr.iter().any(|f| {
+            f["rel"].as_str() == Some("nested-dir/sub/leaf.txt")
+                && f["text"].as_str() == Some("dir-leaf-28")
+        })
+    });
+
+    let (zx, zy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('custom-dropzone'))",
+    )?;
+    let _ = drop_paths_at_point(win, tab, zx, zy, &[&fixtures.alpha, &fixtures.beta])?;
+    let dz = wait_for_upload_ready(win, Some(tab), "JSON.stringify(window.__dropzone)")?;
+    let dz_ok = dz["dropCount"].as_u64() == Some(1)
+        && dz["files"].as_array().is_some_and(|arr| {
+            arr.len() == 2
+                && arr.iter().any(|f| {
+                    f["name"].as_str() == Some("alpha.txt")
+                        && f["text"].as_str() == Some("alpha-payload-28")
+                })
+                && arr.iter().any(|f| {
+                    f["name"].as_str() == Some("beta.txt")
+                        && f["text"].as_str() == Some("beta-payload-28")
+                })
+        });
+    Ok((label_ok, multi_first_ok, dir_ok, dz_ok))
+}
+
+fn verify_drop_promise_popover_and_bg(
+    win: WindowId,
+    tab: TabId,
+    fixtures: &FormUploadFixtures,
+    expected_url: &str,
+) -> Result<(bool, bool, bool), String> {
+    let tab_c = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+    let (sx, sy) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('single-file'))",
+    )?;
+    let _ = eval_js(
+        win,
+        Some(tab),
+        "window.__uploadLog['single-file'].ready = false; 'ok'",
+    );
+    let name_c = CString::new("promised-note.txt").map_err(|e| e.to_string())?;
+    let body_c = CString::new("promised-payload-28").map_err(|e| e.to_string())?;
+    // SAFETY: Main thread synthetic NSFilePromiseProvider drop onto WebView.
+    let promise_dispatched = unsafe {
+        super::ss_macos_smoke_drop_file_promise(
+            win.0,
+            tab_c.as_ptr(),
+            sx,
+            sy,
+            name_c.as_ptr(),
+            body_c.as_ptr(),
+        )
+    };
+    let promise_res = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['single-file'])",
+    )?;
+    let promise_ok = promise_dispatched
+        && promise_res["files"].as_array().is_some_and(|arr| {
+            arr.len() == 1
+                && arr[0]["name"].as_str() == Some("promised-note.txt")
+                && arr[0]["text"].as_str() == Some("promised-payload-28")
+        });
+
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win, ActiveOverlay::WorkspaceSheet))
+            .unwrap_or_default(),
+    );
+    pump_ms(60);
+    // SAFETY: Main thread query of overlay backdrop visibility.
+    let modal_blocked = !unsafe { super::ss_macos_smoke_overlay_backdrop_is_hidden(win.0) }
+        && !drop_paths_at_point(win, tab, sx, sy, &[&fixtures.beta])?
+        && !unsafe { super::ss_macos_smoke_overlay_backdrop_is_hidden(win.0) };
+    execute_effects(with_controller_mut(|c| c.dismiss_overlay(win)).unwrap_or_default());
+    pump_ms(60);
+
+    execute_effects(
+        with_controller_mut(|c| c.open_overlay(win, ActiveOverlay::VaultCandidatePopover))
+            .unwrap_or_default(),
+    );
+    pump_ms(60);
+    // SAFETY: Main thread query of overlay backdrop visibility.
+    let popover_visible_before =
+        !unsafe { super::ss_macos_smoke_overlay_backdrop_is_hidden(win.0) };
+    let _ = eval_js(
+        win,
+        Some(tab),
+        "window.__uploadLog['single-file'].ready = false; 'ok'",
+    );
+    let dropped_after_popover = drop_paths_at_point(win, tab, sx, sy, &[&fixtures.beta])?;
+    let after_popover = wait_for_upload_ready(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__uploadLog['single-file'])",
+    )?;
+    // SAFETY: Main thread query of overlay backdrop visibility.
+    let popover_hidden_after = unsafe { super::ss_macos_smoke_overlay_backdrop_is_hidden(win.0) };
+    let popover_ok = modal_blocked
+        && popover_visible_before
+        && popover_hidden_after
+        && dropped_after_popover
+        && after_popover["files"].as_array().is_some_and(|arr| {
+            arr.len() == 1
+                && arr[0]["name"].as_str() == Some("beta.txt")
+                && arr[0]["text"].as_str() == Some("beta-payload-28")
+        });
+
+    let (bx, by) = form_element_point(
+        win,
+        Some(tab),
+        "JSON.stringify(window.__elPoint('plain-bg'))",
+    )?;
+    let _ = drop_paths_at_point(win, tab, bx, by, &[&fixtures.alpha])?;
+    pump_ms(220);
+    // SAFETY: Main thread read of live WKWebView URL.
+    let live_url =
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(win.0, tab_c.as_ptr()) })
+            .unwrap_or_default();
+    let js_href = eval_js(win, Some(tab), "location.href");
+    let bg_safe = live_url == expected_url
+        && js_href == expected_url
+        && !live_url.starts_with("file:")
+        && !js_href.starts_with("file:");
+
+    Ok((promise_ok, popover_ok, bg_safe))
+}
+
+fn verify_form_file_upload_and_drop(
+    win_work: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<FormFileUploadDropMetrics, String> {
+    let previous_tab = active_tab_of(win_work)?;
+    let fixtures = FormUploadFixtures::create(&env.temp_dir)?;
+    let form_url = format!("{}/form-upload", env.origin_a);
+
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(win_work, Some(&form_url))).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+    let form_tab = active_tab_of(win_work)?;
+
+    let (
+        open_panel_single_file_matched,
+        open_panel_multiple_files_matched,
+        open_panel_directory_webkit_relative_path_matched,
+        open_panel_cancel_handled_cleanly,
+        open_panel_popup_window_matched,
+    ) = verify_open_panel_cases(win_work, form_tab, &fixtures)?;
+
+    // Reload clean form state before drag-and-drop verification.
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(win_work, &form_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+
+    let drop_single_file_and_multipart_post_matched =
+        verify_drop_single_and_post(win_work, form_tab, &fixtures, env)?;
+    let (
+        drop_hidden_label_input_matched,
+        drop_multi_files_onto_single_input_took_first,
+        drop_directory_recursive_matched,
+        drop_custom_html5_dropzone_matched,
+    ) = verify_drop_label_multi_dir_zone(win_work, form_tab, &fixtures)?;
+    let (
+        drop_file_promise_materialized_and_loaded,
+        drop_dismissed_non_modal_popover,
+        drop_background_blocked_file_navigation,
+    ) = verify_drop_promise_popover_and_bg(win_work, form_tab, &fixtures, &form_url)?;
+
+    capture_png(win_work, env, "sumi-form-file-upload-and-drop.png")?;
+
+    execute_effects(with_controller_mut(|c| c.close_tab(win_work, form_tab)).unwrap_or_default());
+    execute_effects(
+        with_controller_mut(|c| c.select_tab(win_work, previous_tab)).unwrap_or_default(),
+    );
+    wait_until_loaded(win_work, 4_000);
+
+    let metrics = FormFileUploadDropMetrics {
+        open_panel_core: OpenPanelCoreMetrics {
+            single_file_matched: open_panel_single_file_matched,
+            multiple_files_matched: open_panel_multiple_files_matched,
+            directory_webkit_relative_path_matched:
+                open_panel_directory_webkit_relative_path_matched,
+        },
+        open_panel_edge: OpenPanelEdgeMetrics {
+            cancel_handled_cleanly: open_panel_cancel_handled_cleanly,
+            popup_window_matched: open_panel_popup_window_matched,
+        },
+        file_drop_form: FileDropFormMetrics {
+            single_file_and_multipart_post_matched: drop_single_file_and_multipart_post_matched,
+            hidden_label_input_matched: drop_hidden_label_input_matched,
+            multi_files_onto_single_input_took_first: drop_multi_files_onto_single_input_took_first,
+        },
+        file_drop_advanced: FileDropAdvancedMetrics {
+            directory_recursive_matched: drop_directory_recursive_matched,
+            custom_html5_dropzone_matched: drop_custom_html5_dropzone_matched,
+            file_promise_materialized_and_loaded: drop_file_promise_materialized_and_loaded,
+        },
+        file_drop_boundary: FileDropBoundaryMetrics {
+            dismissed_non_modal_popover: drop_dismissed_non_modal_popover,
+            background_blocked_file_navigation: drop_background_blocked_file_navigation,
+        },
+    };
+    if !(open_panel_single_file_matched
+        && open_panel_multiple_files_matched
+        && open_panel_directory_webkit_relative_path_matched
+        && open_panel_cancel_handled_cleanly
+        && open_panel_popup_window_matched
+        && drop_single_file_and_multipart_post_matched
+        && drop_hidden_label_input_matched
+        && drop_multi_files_onto_single_input_took_first
+        && drop_directory_recursive_matched
+        && drop_custom_html5_dropzone_matched
+        && drop_file_promise_materialized_and_loaded
+        && drop_dismissed_non_modal_popover
+        && drop_background_blocked_file_navigation)
+    {
+        return Err(format!(
+            "form file upload/drop verification failed: {metrics:?}"
+        ));
+    }
+    Ok(metrics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7463,5 +8297,40 @@ mod tests {
                 "incorrect {method} response for {body}"
             );
         }
+    }
+
+    #[test]
+    fn form_upload_submit_records_multipart_content_type_and_payload() {
+        let server = spawn_mock_web_server("test", None).unwrap();
+        let mut socket =
+            std::net::TcpStream::connect(server.base_url.trim_start_matches("http://")).unwrap();
+        let payload = "--b\r\nContent-Disposition: form-data; name=\"upload_file\"; filename=\"alpha.txt\"\r\n\r\nalpha-payload-28\r\n--b--\r\n";
+        write!(
+            socket,
+            "POST /form-upload-submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "upload endpoint must return 200 OK"
+        );
+        let stored = server
+            .last_form_upload
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upload payload must be captured");
+        assert!(
+            stored.0.starts_with("multipart/form-data"),
+            "multipart content-type must be recorded"
+        );
+        assert_eq!(
+            stored.1,
+            payload.as_bytes(),
+            "multipart body bytes must match"
+        );
     }
 }

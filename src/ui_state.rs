@@ -885,6 +885,10 @@ pub fn macos_info_plist_xml(version: &str) -> String {
     <string>ローカルネットワーク上でユーザーが開いた Web サービスや管理画面に接続するために使用します。</string>
     <key>NSDownloadsFolderUsageDescription</key>
     <string>Web ページからダウンロードしたファイルや画像をダウンロードフォルダへ保存するために使用します。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Web ページのフォームへデスクトップ上のファイルを添付・アップロードするために使用します。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Web ページのフォームへ書類フォルダ内のファイルを添付・アップロードするために使用します。</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -1290,6 +1294,18 @@ mod tests {
                     .unwrap()
                     .contains("ダウンロードフォルダ"),
             "explain Downloads folder access"
+        );
+        let desktop_usage = value(root, "NSDesktopFolderUsageDescription");
+        assert!(
+            desktop_usage.has_tag_name("string")
+                && desktop_usage.text().unwrap().contains("デスクトップ"),
+            "explain Desktop folder access"
+        );
+        let documents_usage = value(root, "NSDocumentsFolderUsageDescription");
+        assert!(
+            documents_usage.has_tag_name("string")
+                && documents_usage.text().unwrap().contains("書類フォルダ"),
+            "explain Documents folder access"
         );
     }
 

@@ -257,6 +257,39 @@ unsafe extern "C" {
         shift: bool,
         command: bool,
     ) -> bool;
+    pub(crate) fn ss_macos_reset_open_panel_smoke_state();
+    pub(crate) fn ss_macos_set_open_panel_paths_json(paths_json_or_null: *const c_char);
+    pub(crate) fn ss_macos_open_panel_call_count() -> u64;
+    pub(crate) fn ss_macos_open_panel_last_allows_multiple() -> bool;
+    pub(crate) fn ss_macos_open_panel_last_allows_directories() -> bool;
+    pub(crate) fn ss_macos_webview_click_point(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        x: f64,
+        y: f64,
+    ) -> bool;
+    pub(crate) fn ss_macos_webview_has_file_drag_types(
+        win_id: u64,
+        tab_uuid: *const c_char,
+    ) -> bool;
+    pub(crate) fn ss_macos_smoke_overlay_backdrop_is_hidden(win_id: u64) -> bool;
+    pub(crate) fn ss_macos_close_first_popup(win_id: u64);
+    pub(crate) fn ss_macos_smoke_drop_file_urls(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        x: f64,
+        y: f64,
+        paths_json: *const c_char,
+        use_file_reference_urls: bool,
+    ) -> bool;
+    pub(crate) fn ss_macos_smoke_drop_file_promise(
+        win_id: u64,
+        tab_uuid: *const c_char,
+        x: f64,
+        y: f64,
+        filename: *const c_char,
+        content_utf8: *const c_char,
+    ) -> bool;
     pub(crate) fn ss_macos_webview_test_context_menu_json(
         win_id: u64,
         tab_uuid: *const c_char,

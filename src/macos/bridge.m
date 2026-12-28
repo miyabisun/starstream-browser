@@ -1588,6 +1588,8 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 }
 @end
 
+static BOOL ssWindowHasActiveModalSheet(NSWindow *win);
+
 // --- Overlay Backdrop View (`scrim` for sheets, click-outside dismissal for sheets/popovers) ---
 @interface SSOverlayBackdropView : NSView
 @property (nonatomic, strong) NSColor *scrimColor;
@@ -1596,8 +1598,40 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 @end
 
 @implementation SSOverlayBackdropView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithArray:@[
+            NSPasteboardTypeFileURL,
+            NSFilenamesPboardType
+        ]];
+#pragma clang diagnostic pop
+        NSMutableSet<NSPasteboardType> *seen = [NSMutableSet setWithArray:types];
+        for (NSPasteboardType type in [NSFilePromiseReceiver readableDraggedTypes]) {
+            if (type.length > 0 && ![seen containsObject:type]) {
+                [seen addObject:type];
+                [types addObject:type];
+            }
+        }
+        [self registerForDraggedTypes:types];
+    }
+    return self;
+}
 - (BOOL)isFlipped {
     return YES;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (!ssWindowHasActiveModalSheet(self.window)) {
+        NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+        if (!self.cardView || !NSPointInRect(local, self.cardView.frame)) {
+            if (self.onBackdropClick) {
+                self.onBackdropClick();
+            }
+        }
+    }
+    return NSDragOperationNone;
 }
 - (void)mouseDown:(NSEvent *)event {
     NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
@@ -1958,6 +1992,11 @@ static BOOL ssCancelSidebarDrag(uint64_t windowId);
     return [super performKeyEquivalent:event];
 }
 @end
+
+static BOOL ssWindowHasActiveModalSheet(NSWindow *win) {
+    return [win isKindOfClass:SSBrowserWindow.class] &&
+           ((SSBrowserWindow *)win).hasActiveModalSheet;
+}
 
 // --- Flipped Root Content View ---
 @interface SSRootContentView : NSView
@@ -3209,7 +3248,293 @@ static NSString *ssLiveOpenerOrActiveTab(SSBrowserWindowController *owner, NSStr
     return opener.length && owner.liveWebViews[opener] ? opener : owner.activeTabId;
 }
 
+static NSString *ssPromisedDropsRootDir(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"starstream-promised-drops"];
+}
+
+static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
+    if (!pb) return NO;
+    if (![pb canReadObjectForClasses:@[NSFilePromiseReceiver.class] options:nil]) {
+        return NO;
+    }
+    NSArray *fileURLs = [pb readObjectsForClasses:@[NSURL.class]
+                                          options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    return fileURLs.count == 0;
+}
+
+@interface SSSyntheticDraggingInfo : NSObject <NSDraggingInfo>
+@property (nonatomic, strong) NSWindow *destinationWindow;
+@property (nonatomic) NSPoint location;
+@property (nonatomic) NSDragOperation sourceMask;
+@property (nonatomic, strong) NSPasteboard *pasteboard;
+@property (nonatomic) NSInteger sequenceNumber;
+@property NSDraggingFormation draggingFormation;
+@property BOOL animatesToDestination;
+@property NSInteger numberOfValidItemsForDrop;
+@property (nonatomic, copy) NSArray<NSFilePromiseProvider *> *smokePromiseProviders;
+- (instancetype)initWithWindow:(NSWindow *)window
+                      location:(NSPoint)location
+                    sourceMask:(NSDragOperation)sourceMask
+                    pasteboard:(NSPasteboard *)pasteboard
+                     itemCount:(NSInteger)itemCount;
+@end
+
+@implementation SSSyntheticDraggingInfo
+- (instancetype)initWithWindow:(NSWindow *)window
+                      location:(NSPoint)location
+                    sourceMask:(NSDragOperation)sourceMask
+                    pasteboard:(NSPasteboard *)pasteboard
+                     itemCount:(NSInteger)itemCount {
+    self = [super init];
+    if (self) {
+        static NSInteger sSequence = 1;
+        _destinationWindow = window;
+        _location = location;
+        _sourceMask = sourceMask;
+        _pasteboard = pasteboard;
+        _sequenceNumber = ++sSequence;
+        _draggingFormation = NSDraggingFormationNone;
+        _animatesToDestination = NO;
+        _numberOfValidItemsForDrop = itemCount;
+    }
+    return self;
+}
+
+- (NSWindow *)draggingDestinationWindow { return self.destinationWindow; }
+- (NSDragOperation)draggingSourceOperationMask { return self.sourceMask; }
+- (NSPoint)draggingLocation { return self.location; }
+- (NSPoint)draggedImageLocation { return self.location; }
+- (NSPasteboard *)draggingPasteboard { return self.pasteboard; }
+- (id)draggingSource { return nil; }
+- (NSInteger)draggingSequenceNumber { return self.sequenceNumber; }
+- (void)slideDraggedImageTo:(NSPoint)screenPoint { (void)screenPoint; }
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)resetSpringLoading {}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (NSImage *)draggedImage { return nil; }
+- (NSArray<NSString *> *)namesOfPromisedFilesDroppedAtDestination:(NSURL *)dropDestination {
+    (void)dropDestination;
+    return @[];
+}
+#pragma clang diagnostic pop
+
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)enumOpts
+                                  forView:(NSView *)view
+                                  classes:(NSArray<Class> *)classArray
+                            searchOptions:(NSDictionary<NSPasteboardReadingOptionKey, id> *)searchOptions
+                               usingBlock:(void (NS_NOESCAPE ^)(NSDraggingItem *draggingItem, NSInteger idx, BOOL *stop))block {
+    (void)enumOpts;
+    (void)view;
+    if (!block || !self.pasteboard) return;
+    NSArray *objects = [self.pasteboard readObjectsForClasses:classArray options:searchOptions];
+    NSInteger idx = 0;
+    BOOL stop = NO;
+    for (id obj in objects) {
+        if ([obj conformsToProtocol:@protocol(NSPasteboardWriting)]) {
+            NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:obj];
+            block(item, idx, &stop);
+            idx += 1;
+            if (stop) break;
+        }
+    }
+}
+@end
+
 @implementation SSWebView
+
+- (instancetype)initWithFrame:(NSRect)frame configuration:(WKWebViewConfiguration *)configuration {
+    self = [super initWithFrame:frame configuration:configuration];
+    if (self) {
+        NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithArray:(self.registeredDraggedTypes ?: @[])];
+        NSMutableSet<NSPasteboardType> *seen = [NSMutableSet setWithArray:types];
+        void (^addType)(NSPasteboardType) = ^(NSPasteboardType type) {
+            if (type.length > 0 && ![seen containsObject:type]) {
+                [seen addObject:type];
+                [types addObject:type];
+            }
+        };
+        addType(NSPasteboardTypeFileURL);
+        for (NSPasteboardType type in [NSFilePromiseReceiver readableDraggedTypes]) {
+            addType(type);
+        }
+        [self registerForDraggedTypes:types];
+    }
+    return self;
+}
+
+- (void)ssFinishForwardResolvedFileDrop:(id<NSDraggingInfo>)syntheticInfo {
+    [super draggingUpdated:syntheticInfo];
+    [super prepareForDragOperation:syntheticInfo];
+    [super performDragOperation:syntheticInfo];
+    [super concludeDragOperation:syntheticInfo];
+}
+
+- (void)forwardResolvedFileDropWithDraggingInfo:(id<NSDraggingInfo>)syntheticInfo
+                                     pasteboard:(NSPasteboard *)tempPb {
+    [super draggingEntered:syntheticInfo];
+    __weak SSWebView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        SSWebView *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.window) {
+            [strongSelf ssFinishForwardResolvedFileDrop:syntheticInfo];
+        }
+        // Keep the unique pasteboard alive briefly so WebContent finishes reading the dropped URLs.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            [tempPb releaseGlobally];
+        });
+    });
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return NSDragOperationCopy;
+    }
+    return [super draggingEntered:sender];
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if (ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return NSDragOperationCopy;
+    }
+    return [super draggingUpdated:sender];
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    if (ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return;
+    }
+    [super draggingExited:sender];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    if (ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return YES;
+    }
+    return [super prepareForDragOperation:sender];
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (!ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return [super performDragOperation:sender];
+    }
+    NSArray<NSFilePromiseReceiver *> *receivers =
+        [sender.draggingPasteboard readObjectsForClasses:@[NSFilePromiseReceiver.class] options:nil];
+    if (receivers.count == 0) {
+        return NO;
+    }
+    NSString *destPath = [ssPromisedDropsRootDir() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSError *dirError = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:destPath
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil
+                                                       error:&dirError]) {
+        return NO;
+    }
+    NSURL *destDirURL = [NSURL fileURLWithPath:destPath isDirectory:YES];
+    NSWindow *destWindow = sender.draggingDestinationWindow ?: self.window;
+    NSPoint dropLocation = sender.draggingLocation;
+    NSDragOperation sourceMask = sender.draggingSourceOperationMask ?: NSDragOperationCopy;
+
+    NSArray<NSFilePromiseProvider *> *smokeProviders = nil;
+    if (gBackgroundSmokeMode && [sender isKindOfClass:SSSyntheticDraggingInfo.class]) {
+        NSArray<NSFilePromiseProvider *> *candidate = ((SSSyntheticDraggingInfo *)sender).smokePromiseProviders;
+        if (candidate.count > 0) {
+            smokeProviders = candidate;
+        }
+    }
+
+    NSUInteger expectedFiles = 0;
+    if (smokeProviders) {
+        expectedFiles = smokeProviders.count;
+    } else {
+        for (NSFilePromiseReceiver *receiver in receivers) {
+            expectedFiles += MAX((NSUInteger)1, receiver.fileNames.count);
+        }
+    }
+    __block NSUInteger remaining = expectedFiles;
+    NSMutableArray<NSURL *> *fulfilledURLs = [NSMutableArray array];
+    __weak SSWebView *weakSelf = self;
+
+    void (^onFulfilled)(NSURL *, NSError *) = ^(NSURL *fileURL, NSError *errorOrNil) {
+        if (!errorOrNil && fileURL) {
+            [fulfilledURLs addObject:fileURL];
+        }
+        if (remaining > 0) remaining -= 1;
+        if (remaining == 0) {
+            SSWebView *strongSelf = weakSelf;
+            if (!strongSelf || fulfilledURLs.count == 0) return;
+            NSPasteboard *tempPb = [NSPasteboard pasteboardWithUniqueName];
+            [tempPb clearContents];
+            if (![tempPb writeObjects:fulfilledURLs]) {
+                [tempPb releaseGlobally];
+                return;
+            }
+            SSSyntheticDraggingInfo *syntheticInfo =
+                [[SSSyntheticDraggingInfo alloc] initWithWindow:destWindow
+                                                       location:dropLocation
+                                                     sourceMask:sourceMask
+                                                     pasteboard:tempPb
+                                                      itemCount:(NSInteger)fulfilledURLs.count];
+            [strongSelf forwardResolvedFileDropWithDraggingInfo:syntheticInfo
+                                                     pasteboard:tempPb];
+        }
+    };
+
+    if (smokeProviders) {
+        // Synthetic background smoke drops lack a WindowServer CoreDrag session, so fulfill
+        // the provider delegate into destDirURL and run the exact same forwarding pipeline.
+        for (NSFilePromiseProvider *provider in smokeProviders) {
+            id<NSFilePromiseProviderDelegate> delegate = provider.delegate;
+            NSString *rawName = delegate
+                ? [delegate filePromiseProvider:provider fileNameForType:provider.fileType]
+                : nil;
+            NSString *safeName = rawName.lastPathComponent.length > 0 ? rawName.lastPathComponent : @"promised.dat";
+            NSURL *targetURL = [destDirURL URLByAppendingPathComponent:safeName];
+            NSOperationQueue *writeQueue =
+                (delegate && [delegate respondsToSelector:@selector(operationQueueForFilePromiseProvider:)])
+                    ? ([delegate operationQueueForFilePromiseProvider:provider] ?: NSOperationQueue.mainQueue)
+                    : NSOperationQueue.mainQueue;
+            [writeQueue addOperationWithBlock:^{
+                if (!delegate) {
+                    [NSOperationQueue.mainQueue addOperationWithBlock:^{ onFulfilled(nil, nil); }];
+                    return;
+                }
+                [delegate filePromiseProvider:provider
+                            writePromiseToURL:targetURL
+                            completionHandler:^(NSError * _Nullable errorOrNil) {
+                    [NSOperationQueue.mainQueue addOperationWithBlock:^{
+                        onFulfilled(errorOrNil ? nil : targetURL, errorOrNil);
+                    }];
+                }];
+            }];
+        }
+        return YES;
+    }
+
+    for (NSFilePromiseReceiver *receiver in receivers) {
+        @try {
+            [receiver receivePromisedFilesAtDestination:destDirURL
+                                                options:@{}
+                                         operationQueue:NSOperationQueue.mainQueue
+                                                 reader:onFulfilled];
+        } @catch (NSException *ex) {
+            (void)ex;
+            onFulfilled(nil, nil);
+        }
+    }
+    return YES;
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+    if (ssPasteboardHasOnlyFilePromises(sender.draggingPasteboard)) {
+        return;
+    }
+    [super concludeDragOperation:sender];
+}
 
 - (void)recordLeftClick:(NSEvent *)event {
     self.lastLeftClickModifierBits = ssModifierBitsFromNSEventFlags(event.modifierFlags);
@@ -3560,6 +3885,10 @@ static NSString *gSmokeLastOpenedDownloadsDir;
 static NSString *const SSOpenDownloadsTitle = @"ダウンロードフォルダを開く";
 static BOOL gSmokeConfirm = YES;
 static NSString *gSmokePrompt;
+static uint64_t gSmokeOpenPanelCallCount = 0;
+static BOOL gSmokeOpenPanelLastAllowsMultiple = NO;
+static BOOL gSmokeOpenPanelLastAllowsDirectories = NO;
+static NSArray<NSString *> *gSmokeOpenPanelPaths = nil;
 
 void ss_macos_set_downloads_dir_override(const char *path) {
     gSmokeDownloadsOpenCount = 0;
@@ -3570,6 +3899,49 @@ void ss_macos_set_downloads_dir_override(const char *path) {
 void ss_macos_set_dialog_responses(bool confirm, const char *prompt) {
     gSmokeConfirm = confirm;
     gSmokePrompt = prompt ? [NSString stringWithUTF8String:prompt] : nil;
+}
+
+void ss_macos_reset_open_panel_smoke_state(void) {
+    @autoreleasepool {
+        gSmokeOpenPanelCallCount = 0;
+        gSmokeOpenPanelLastAllowsMultiple = NO;
+        gSmokeOpenPanelLastAllowsDirectories = NO;
+        gSmokeOpenPanelPaths = nil;
+    }
+}
+
+void ss_macos_set_open_panel_paths_json(const char *paths_json_or_null) {
+    @autoreleasepool {
+        if (!paths_json_or_null) {
+            gSmokeOpenPanelPaths = nil;
+            return;
+        }
+        NSData *data = [NSData dataWithBytes:paths_json_or_null length:strlen(paths_json_or_null)];
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![parsed isKindOfClass:NSArray.class]) {
+            gSmokeOpenPanelPaths = nil;
+            return;
+        }
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        for (id item in (NSArray *)parsed) {
+            if ([item isKindOfClass:NSString.class] && [(NSString *)item length] > 0) {
+                [paths addObject:item];
+            }
+        }
+        gSmokeOpenPanelPaths = [paths copy];
+    }
+}
+
+uint64_t ss_macos_open_panel_call_count(void) {
+    return gSmokeOpenPanelCallCount;
+}
+
+bool ss_macos_open_panel_last_allows_multiple(void) {
+    return gSmokeOpenPanelLastAllowsMultiple ? true : false;
+}
+
+bool ss_macos_open_panel_last_allows_directories(void) {
+    return gSmokeOpenPanelLastAllowsDirectories ? true : false;
 }
 
 static NSString *ssDownloadsDirectory(void) {
@@ -3718,6 +4090,57 @@ static NSAlert *ssScriptAlert(WKFrameInfo *frame, NSString *message) {
 }
 
 @implementation SSWebDelegate
+- (void)webView:(WKWebView *)view
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable))complete {
+    (void)frame;
+    __block BOOL completed = NO;
+    void (^completeOnce)(NSArray<NSURL *> * _Nullable) = ^(NSArray<NSURL *> * _Nullable urls) {
+        if (completed) return;
+        completed = YES;
+        if (complete) complete(urls);
+    };
+
+    if (gBackgroundSmokeMode) {
+        gSmokeOpenPanelCallCount += 1;
+        gSmokeOpenPanelLastAllowsMultiple = parameters.allowsMultipleSelection;
+        gSmokeOpenPanelLastAllowsDirectories = parameters.allowsDirectories;
+        if (!gSmokeOpenPanelPaths) {
+            completeOnce(nil);
+            return;
+        }
+        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:gSmokeOpenPanelPaths.count];
+        for (NSString *path in gSmokeOpenPanelPaths) {
+            BOOL isDir = NO;
+            BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDir];
+            NSURL *url = exists
+                ? [NSURL fileURLWithPath:path isDirectory:isDir]
+                : [NSURL fileURLWithPath:path];
+            if (url) [urls addObject:url];
+        }
+        completeOnce(urls);
+        return;
+    }
+
+    NSWindow *win = view.window;
+    if (!win || ssWindowHasActiveModalSheet(win)) {
+        completeOnce(nil);
+        return;
+    }
+
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    BOOL allowsDirs = parameters.allowsDirectories;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    panel.canChooseDirectories = allowsDirs;
+    panel.canChooseFiles = !allowsDirs;
+    panel.resolvesAliases = YES;
+    panel.canCreateDirectories = NO;
+    [panel beginSheetModalForWindow:win completionHandler:^(NSModalResponse result) {
+        completeOnce(result == NSModalResponseOK ? panel.URLs : nil);
+    }];
+}
+
 - (void)webView:(WKWebView *)view runJavaScriptAlertPanelWithMessage:(NSString *)message
     initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))complete {
     if (gBackgroundSmokeMode || !view.window) { complete(); return; }
@@ -5426,6 +5849,83 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         forMainFrameOnly:NO
           inContentWorld:WKContentWorld.defaultClientWorld];
     [cfg.userContentController addUserScript:ctxScript];
+
+    NSString *fileDropFallbackJS =
+        @"(function(){"
+         "  function hasFilesType(dt){"
+         "    if (!dt || !dt.types) return false;"
+         "    const types = dt.types;"
+         "    if (typeof types.includes === 'function') return types.includes('Files');"
+         "    if (typeof types.contains === 'function') return types.contains('Files');"
+         "    for (let i = 0; i < types.length; i++) {"
+         "      if (types[i] === 'Files') return true;"
+         "    }"
+         "    return false;"
+         "  }"
+         "  function isMultiFileDrag(dt){"
+         "    if (!dt) return false;"
+         "    if (dt.files && dt.files.length > 1) return true;"
+         "    if (dt.items && dt.items.length > 1) return true;"
+         "    return false;"
+         "  }"
+         "  function isEnabledFileInput(el){"
+         "    return !!(el && el.tagName && el.tagName.toUpperCase() === 'INPUT' &&"
+         "      (el.type || '').toLowerCase() === 'file' && !el.disabled);"
+         "  }"
+         "  function resolveFallbackInput(ev){"
+         "    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];"
+         "    const nodes = path.length ? path : [ev.target];"
+         "    const dt = ev.dataTransfer;"
+         "    for (const node of nodes) {"
+         "      if (!node || !node.tagName) continue;"
+         "      const tag = node.tagName.toUpperCase();"
+         "      if (tag === 'INPUT' && (node.type || '').toLowerCase() === 'file') {"
+         "        if (node.disabled) return null;"
+         "        if (node.webkitdirectory || node.multiple) return null;"
+         "        return isMultiFileDrag(dt) ? node : null;"
+         "      }"
+         "      if (tag === 'LABEL') {"
+         "        const ctrl = node.control;"
+         "        if (isEnabledFileInput(ctrl) && !ctrl.webkitdirectory) return ctrl;"
+         "      }"
+         "    }"
+         "    return null;"
+         "  }"
+         "  window.addEventListener('dragenter', function(ev){"
+         "    if (ev.defaultPrevented || !hasFilesType(ev.dataTransfer)) return;"
+         "    if (resolveFallbackInput(ev)) ev.preventDefault();"
+         "  }, false);"
+         "  window.addEventListener('dragover', function(ev){"
+         "    if (ev.defaultPrevented || !hasFilesType(ev.dataTransfer)) return;"
+         "    if (resolveFallbackInput(ev)) {"
+         "      ev.preventDefault();"
+         "      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';"
+         "    }"
+         "  }, false);"
+         "  window.addEventListener('drop', function(ev){"
+         "    if (ev.defaultPrevented || !hasFilesType(ev.dataTransfer)) return;"
+         "    const input = resolveFallbackInput(ev);"
+         "    if (!input) return;"
+         "    const files = ev.dataTransfer && ev.dataTransfer.files;"
+         "    if (!files || files.length === 0) return;"
+         "    ev.preventDefault();"
+         "    if (!input.multiple && files.length > 1 && typeof DataTransfer === 'function') {"
+         "      const dt = new DataTransfer();"
+         "      dt.items.add(files[0]);"
+         "      input.files = dt.files;"
+         "    } else {"
+         "      input.files = files;"
+         "    }"
+         "    input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));"
+         "    input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));"
+         "  }, false);"
+         "})();";
+    WKUserScript *fileDropScript = [[WKUserScript alloc]
+          initWithSource:fileDropFallbackJS
+           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:NO
+          inContentWorld:WKContentWorld.defaultClientWorld];
+    [cfg.userContentController addUserScript:fileDropScript];
 
     NSString *scrollHookJS =
         @"(function(){"
@@ -7908,6 +8408,7 @@ void ss_macos_request_set_default_browser(void) {
     (void)notification;
     gAppLoopRunning = NO;
     ssTeardownAllWindowsAndObservers();
+    [NSFileManager.defaultManager removeItemAtPath:ssPromisedDropsRootDir() error:nil];
     ss_rust_on_app_will_terminate();
 }
 
@@ -8228,6 +8729,7 @@ void ss_macos_app_teardown(void) {
     @autoreleasepool {
         gAppLoopRunning = NO;
         ssTeardownAllWindowsAndObservers();
+        [NSFileManager.defaultManager removeItemAtPath:ssPromisedDropsRootDir() error:nil];
     }
 }
 
@@ -10251,5 +10753,228 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
             default: return false;
         }
         return true;
+    }
+}
+
+@interface SSSmokeFilePromiseDelegate : NSObject <NSFilePromiseProviderDelegate>
+@property (nonatomic, copy) NSString *fileName;
+@property (nonatomic, copy) NSData *fileData;
+@property (nonatomic, strong) NSOperationQueue *writeQueue;
+@end
+
+@implementation SSSmokeFilePromiseDelegate
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+                  fileNameForType:(NSString *)fileType {
+    (void)filePromiseProvider;
+    (void)fileType;
+    return self.fileName ?: @"promised.txt";
+}
+
+- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+          writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError * _Nullable errorOrNil))completionHandler {
+    (void)filePromiseProvider;
+    NSError *err = nil;
+    [self.fileData writeToURL:url options:NSDataWritingAtomic error:&err];
+    completionHandler(err);
+}
+
+- (NSOperationQueue *)operationQueueForFilePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider {
+    (void)filePromiseProvider;
+    return self.writeQueue ?: NSOperationQueue.mainQueue;
+}
+@end
+
+bool ss_macos_webview_click_point(uint64_t win_id, const char *tab_uuid, double x, double y) {
+    @autoreleasepool {
+        if (!gBackgroundSmokeMode) return false;
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view || !view.window || view.hidden) return false;
+        NSPoint point = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
+        if (!NSPointInRect(point, view.visibleRect)) return false;
+        NSPoint location = [view convertPoint:point toView:nil];
+        for (NSInteger i = 0; i < 2; i++) {
+            NSEvent *event = [NSEvent mouseEventWithType:i == 0 ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp
+                                                location:location
+                                           modifierFlags:0
+                                               timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:view.window.windowNumber
+                                                 context:nil
+                                             eventNumber:i + 1
+                                              clickCount:1
+                                                pressure:i == 0 ? 1.0 : 0.0];
+            if (!event) return false;
+            if (i == 0) [view mouseDown:event];
+            else [view mouseUp:event];
+        }
+        return true;
+    }
+}
+
+bool ss_macos_webview_has_file_drag_types(uint64_t win_id, const char *tab_uuid) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view) return false;
+        NSSet<NSPasteboardType> *registered = [NSSet setWithArray:(view.registeredDraggedTypes ?: @[])];
+        if (![registered containsObject:NSPasteboardTypeFileURL]) return false;
+        for (NSPasteboardType type in [NSFilePromiseReceiver readableDraggedTypes]) {
+            if (type.length > 0 && ![registered containsObject:type]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+bool ss_macos_smoke_overlay_backdrop_is_hidden(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) return true;
+        return ctrl.overlayBackdrop.hidden ? true : false;
+    }
+}
+
+void ss_macos_close_first_popup(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSPopupWindowController *popup = ctrl.popupControllers.firstObject;
+        if (popup && popup.window) {
+            [popup.window close];
+        }
+    }
+}
+
+bool ss_macos_smoke_drop_file_urls(
+    uint64_t win_id,
+    const char *tab_uuid,
+    double x,
+    double y,
+    const char *paths_json,
+    bool use_file_reference_urls
+) {
+    @autoreleasepool {
+        if (!gBackgroundSmokeMode || !paths_json) return false;
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view || !view.window || view.hidden) return false;
+
+        NSData *data = [NSData dataWithBytes:paths_json length:strlen(paths_json)];
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![parsed isKindOfClass:NSArray.class]) return false;
+
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        for (id item in (NSArray *)parsed) {
+            if (![item isKindOfClass:NSString.class] || [(NSString *)item length] == 0) continue;
+            NSString *path = (NSString *)item;
+            BOOL isDir = NO;
+            BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDir];
+            NSURL *url = exists
+                ? [NSURL fileURLWithPath:path isDirectory:isDir]
+                : [NSURL fileURLWithPath:path];
+            if (use_file_reference_urls && url) {
+                NSURL *refUrl = [url fileReferenceURL];
+                if (refUrl) url = refUrl;
+            }
+            if (url) [urls addObject:url];
+        }
+        if (urls.count == 0) return false;
+
+        NSPoint viewPt = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
+        NSPoint windowPt = [view convertPoint:viewPt toView:nil];
+
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        [pb clearContents];
+        if (![pb writeObjects:urls]) {
+            [pb releaseGlobally];
+            return false;
+        }
+        SSSyntheticDraggingInfo *info =
+            [[SSSyntheticDraggingInfo alloc] initWithWindow:view.window
+                                                   location:windowPt
+                                                 sourceMask:NSDragOperationCopy
+                                                 pasteboard:pb
+                                                  itemCount:(NSInteger)urls.count];
+
+        // Mirror AppKit hit-testing when the overlay backdrop sits above the WebView.
+        if (tab_uuid != NULL && !ctrl.overlayBackdrop.hidden) {
+            [ctrl.overlayBackdrop draggingEntered:info];
+            ss_macos_pump_runloop_ms(30);
+            if (!ctrl.overlayBackdrop.hidden) {
+                [pb releaseGlobally];
+                return false;
+            }
+        }
+
+        [view draggingEntered:info];
+        ss_macos_pump_runloop_ms(140);
+        [view draggingUpdated:info];
+        ss_macos_pump_runloop_ms(60);
+        BOOL prepared = [view prepareForDragOperation:info];
+        if (prepared) {
+            BOOL performed = [view performDragOperation:info];
+            if (performed) {
+                [view concludeDragOperation:info];
+            }
+        }
+        ss_macos_pump_runloop_ms(80);
+        [pb releaseGlobally];
+        return true;
+    }
+}
+
+bool ss_macos_smoke_drop_file_promise(
+    uint64_t win_id,
+    const char *tab_uuid,
+    double x,
+    double y,
+    const char *filename,
+    const char *content_utf8
+) {
+    @autoreleasepool {
+        if (!gBackgroundSmokeMode || !filename || !content_utf8) return false;
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        SSWebView *view = ssSmokeWebView(ctrl, tab_uuid);
+        if (!view || !view.window || view.hidden) return false;
+
+        SSSmokeFilePromiseDelegate *delegate = [[SSSmokeFilePromiseDelegate alloc] init];
+        delegate.fileName = [NSString stringWithUTF8String:filename];
+        delegate.fileData = [NSData dataWithBytes:content_utf8 length:strlen(content_utf8)];
+        delegate.writeQueue = [[NSOperationQueue alloc] init];
+
+        NSFilePromiseProvider *provider =
+            [[NSFilePromiseProvider alloc] initWithFileType:@"public.plain-text" delegate:delegate];
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        [pb clearContents];
+        if (![pb writeObjects:@[provider]] || !ssPasteboardHasOnlyFilePromises(pb)) {
+            [pb releaseGlobally];
+            return false;
+        }
+
+        NSPoint viewPt = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
+        NSPoint windowPt = [view convertPoint:viewPt toView:nil];
+        SSSyntheticDraggingInfo *info =
+            [[SSSyntheticDraggingInfo alloc] initWithWindow:view.window
+                                                   location:windowPt
+                                                 sourceMask:NSDragOperationCopy
+                                                 pasteboard:pb
+                                                  itemCount:1];
+        info.smokePromiseProviders = @[provider];
+
+        NSDragOperation entered = [view draggingEntered:info];
+        NSDragOperation updated = [view draggingUpdated:info];
+        BOOL prepared = [view prepareForDragOperation:info];
+        BOOL performed = (entered == NSDragOperationCopy && updated == NSDragOperationCopy && prepared)
+            ? [view performDragOperation:info]
+            : NO;
+        if (performed) {
+            [view concludeDragOperation:info];
+        }
+        // Keep provider, delegate, and pasteboard alive across async promise write, 120ms forward, and pasteboard read.
+        ss_macos_pump_runloop_ms(550);
+        [delegate.writeQueue waitUntilAllOperationsAreFinished];
+        [pb releaseGlobally];
+        return performed ? true : false;
     }
 }
