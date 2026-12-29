@@ -90,6 +90,7 @@ unsafe extern "C" {
     fn ss_macos_attach_pending_tab(win_id: u64, tab_id: *const c_char);
     fn ss_macos_dispatch_update();
     fn ss_macos_dispatch_clean_sync();
+    fn ss_macos_dispatch_url_share();
     fn ss_macos_copy_address(value: *const c_char, pasteboard: *const c_char) -> bool;
     fn ss_macos_quit_for_update();
     fn ss_macos_set_background_smoke_mode(enabled: bool);
@@ -2549,6 +2550,71 @@ pub(crate) fn wake_clean_sync() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_clean_ready() {
     execute_effects(with_controller_mut(AppController::finish_clean_sync).unwrap_or_default());
+}
+
+pub(crate) fn wake_url_share() {
+    // SAFETY: The bridge only posts a callback to the main queue.
+    unsafe {
+        ss_macos_dispatch_url_share();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_share_ready() {
+    execute_effects(with_controller_mut(AppController::finish_url_shares).unwrap_or_default());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_has_share_endpoint() -> bool {
+    with_controller(AppController::has_share_endpoint).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_set_share_endpoint(value: *const c_char) -> *mut c_char {
+    let value = cstr_to_str(value).unwrap_or_default();
+    let error = match with_controller_mut(|c| c.set_share_endpoint(value)) {
+        Some(Ok(effects)) => {
+            execute_effects(effects);
+            return std::ptr::null_mut();
+        }
+        Some(Err(err)) => err,
+        None => "設定を変更できません。".into(),
+    };
+    to_cstring_lossy(&error).into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_share_page(
+    win: u64,
+    title: *const c_char,
+    selection: *const c_char,
+    excerpt: *const c_char,
+) {
+    let title = cstr_to_str(title);
+    let selection = cstr_to_str(selection);
+    let excerpt = cstr_to_str(excerpt);
+    execute_effects(
+        with_controller_mut(|c| c.share_current_page(WindowId(win), title, selection, excerpt))
+            .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_share_link(
+    win: u64,
+    url: *const c_char,
+    link_text: *const c_char,
+    selection: *const c_char,
+) {
+    let Some(url) = cstr_to_str(url) else {
+        return;
+    };
+    let link_text = cstr_to_str(link_text);
+    let selection = cstr_to_str(selection);
+    execute_effects(
+        with_controller_mut(|c| c.share_link(WindowId(win), url, link_text, selection))
+            .unwrap_or_default(),
+    );
 }
 
 #[unsafe(no_mangle)]

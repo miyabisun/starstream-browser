@@ -171,6 +171,7 @@ pub struct ChromeLayout {
     pub address_bar: RectF,
     pub address_go_button: RectF,
     pub address_copy_button: RectF,
+    pub address_share_button: Option<RectF>,
     pub vault_button: RectF,
     pub downloads_button: RectF,
     pub hamburger_button: RectF,
@@ -310,6 +311,15 @@ impl ChromeLayout {
         window_height: f64,
         entries: &[SidebarEntrySpec],
     ) -> Self {
+        Self::compute_with_options(window_width, window_height, entries, false)
+    }
+
+    pub fn compute_with_options(
+        window_width: f64,
+        window_height: f64,
+        entries: &[SidebarEntrySpec],
+        show_address_share: bool,
+    ) -> Self {
         let w = window_width.max(MIN_WINDOW_WIDTH);
         let h = window_height.max(MIN_WINDOW_HEIGHT);
         let toolbar_h = f64::from(TOOLBAR_HEIGHT_PX);
@@ -348,20 +358,15 @@ impl ChromeLayout {
             nav_size,
         );
         let addr_x = reload_stop_button.right() + group_gap;
-        let address_copy_button = RectF::new(
-            vault_button.x - group_gap - nav_size,
-            ctrl_y,
-            nav_size,
-            nav_size,
-        );
-        let address_go_button = RectF::new(
-            address_copy_button.x - nav_gap - nav_size,
-            ctrl_y,
-            nav_size,
-            nav_size,
-        );
-        let addr_w = (address_go_button.x - nav_gap - addr_x).max(160.);
-        let address_bar = RectF::new(addr_x, ctrl_y, addr_w, nav_size);
+        let (address_bar, address_go_button, address_copy_button, address_share_button) =
+            Self::compute_address_group(
+                addr_x,
+                vault_button.x - group_gap,
+                ctrl_y,
+                nav_size,
+                nav_gap,
+                show_address_share,
+            );
 
         let inner_sidebar_w = (sidebar_w - 1.0).max(60.0);
         let hdr_ctrl_h = 30.0;
@@ -407,6 +412,7 @@ impl ChromeLayout {
             address_bar,
             address_go_button,
             address_copy_button,
+            address_share_button,
             vault_button,
             downloads_button,
             hamburger_button,
@@ -419,6 +425,32 @@ impl ChromeLayout {
             entry_rects: sidebar_geo.entry_rects,
             new_tab_button,
         }
+    }
+
+    fn compute_address_group(
+        addr_x: f64,
+        right_edge: f64,
+        ctrl_y: f64,
+        nav_size: f64,
+        nav_gap: f64,
+        show_address_share: bool,
+    ) -> (RectF, RectF, RectF, Option<RectF>) {
+        let (share, copy) = if show_address_share {
+            let share = RectF::new(right_edge - nav_size, ctrl_y, nav_size, nav_size);
+            let copy = RectF::new(share.x - nav_gap - nav_size, ctrl_y, nav_size, nav_size);
+            (Some(share), copy)
+        } else {
+            let copy = RectF::new(right_edge - nav_size, ctrl_y, nav_size, nav_size);
+            (None, copy)
+        };
+        let go = RectF::new(copy.x - nav_gap - nav_size, ctrl_y, nav_size, nav_size);
+        let addr_w = (go.x - nav_gap - addr_x).max(160.);
+        (
+            RectF::new(addr_x, ctrl_y, addr_w, nav_size),
+            go,
+            copy,
+            share,
+        )
     }
 
     fn compute_sidebar_entries(
@@ -1067,6 +1099,10 @@ mod tests {
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 188.0, 8),
         ] {
             let layout = ChromeLayout::compute(w, h, tabs);
+            assert_eq!(
+                layout.address_share_button, None,
+                "share button must be absent when disabled"
+            );
             if (w - MIN_WINDOW_WIDTH).abs() < f64::EPSILON {
                 assert_eq!(layout.address_bar.width, 316.0);
             }
@@ -1090,6 +1126,67 @@ mod tests {
                     "adjacent vertical tab rows must not overlap"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn toolbar_absorbs_optional_share_button_into_address_bar_width() {
+        let entries = [SidebarEntrySpec::UnpinnedTab];
+        for (w, h, expected_addr_w_without, expected_addr_w_with) in [
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 316.0, 282.0),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 760.0, 726.0),
+        ] {
+            let without = ChromeLayout::compute_with_options(w, h, &entries, false);
+            let with = ChromeLayout::compute_with_options(w, h, &entries, true);
+
+            assert_eq!(
+                without.address_share_button, None,
+                "share button hidden when endpoint unset at {w}x{h}"
+            );
+            assert_eq!(
+                without.address_bar.width, expected_addr_w_without,
+                "address bar width unchanged when share hidden at {w}x{h}"
+            );
+            let share = with
+                .address_share_button
+                .expect("share button present when endpoint configured");
+            assert_eq!(
+                share,
+                RectF::new(w - 144.0, 7.0, 30.0, 30.0),
+                "share button occupies 30x30 slot 8px left of vault at {w}x{h}"
+            );
+            assert_eq!(
+                share.right() + 8.0,
+                with.vault_button.x,
+                "group gap between share and vault must stay 8px at {w}x{h}"
+            );
+            assert_eq!(
+                with.address_copy_button.right() + 4.0,
+                share.x,
+                "nav gap between copy and share must be 4px at {w}x{h}"
+            );
+            assert_eq!(
+                with.address_go_button.right() + 4.0,
+                with.address_copy_button.x,
+                "nav gap between go and copy must be 4px at {w}x{h}"
+            );
+            assert_eq!(
+                with.address_bar.right() + 4.0,
+                with.address_go_button.x,
+                "nav gap between address bar and go must be 4px at {w}x{h}"
+            );
+            assert_eq!(
+                with.address_bar.width, expected_addr_w_with,
+                "address bar shrinks by exactly 34px when share visible at {w}x{h}"
+            );
+            assert_eq!(
+                with.toolbar_rect, without.toolbar_rect,
+                "toolbar bounds remain identical at {w}x{h}"
+            );
+            assert_eq!(
+                with.vault_button, without.vault_button,
+                "vault button does not shift at {w}x{h}"
+            );
         }
     }
 

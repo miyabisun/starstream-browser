@@ -293,12 +293,14 @@ pub struct SmokeMetrics {
 }
 
 type LastFormUploadSlot = Arc<Mutex<Option<(String, Vec<u8>)>>>;
+type RecordedSharesSlot = Arc<Mutex<Vec<serde_json::Value>>>;
 
 struct LoopbackServerHandle {
     base_url: String,
     stop_flag: Arc<AtomicBool>,
     observed_paths: Arc<Mutex<BTreeSet<String>>>,
     last_form_upload: LastFormUploadSlot,
+    recorded_shares: RecordedSharesSlot,
 }
 
 impl Drop for LoopbackServerHandle {
@@ -363,6 +365,7 @@ struct SmokeEnv {
     origin_a: String,
     origin_a_hits: Arc<Mutex<BTreeSet<String>>>,
     origin_a_last_upload: LastFormUploadSlot,
+    origin_a_shares: RecordedSharesSlot,
     origin_b: String,
     origin_b_hits: Arc<Mutex<BTreeSet<String>>>,
     vault_url: String,
@@ -986,10 +989,49 @@ fn serve_form_upload_submit(
     let _ = stream.flush();
 }
 
+const SHARE_TEST_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Starstream Share Article</title></head>
+<body style="margin:0;padding:24px;background:#131517;color:#eceff2;font-family:-apple-system,sans-serif;">
+  <h1 style="margin:0 0 12px 0;font-size:20px;">Starstream Share Article</h1>
+  <p id="body-copy" style="margin:0 0 12px 0;font-size:15px;">First paragraph   with extra   spaces and useful notes.</p>
+  <a id="share-link" href="https://youtube.com/watch?v=share123&amp;si=junk&amp;t=42" style="color:#7fb0e5;">Watch Demo Video</a>
+</body>
+</html>"#;
+
+fn serve_url_share_inbox(
+    mut stream: &std::net::TcpStream,
+    reader: &mut impl Read,
+    raw_target: &str,
+    content_length: Option<usize>,
+    content_type: &str,
+    shares_conn: &RecordedSharesSlot,
+) {
+    let mut data = vec![0; content_length.unwrap_or_default().min(65536)];
+    if reader.read_exact(&mut data).is_ok()
+        && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let Ok(mut list) = shares_conn.lock()
+    {
+        list.push(serde_json::json!({
+            "target": raw_target,
+            "content_type": content_type,
+            "body": parsed,
+        }));
+    }
+    let ack = r#"{"ok":true}"#;
+    let resp = format!(
+        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ack}",
+        ack.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
 fn handle_mock_web_connection(
     mut stream: std::net::TcpStream,
     hits_conn: &Mutex<BTreeSet<String>>,
     upload_conn: &LastFormUploadSlot,
+    shares_conn: &RecordedSharesSlot,
     store: &Mutex<serde_json::Value>,
     redirect: Option<&str>,
     server_title: &'static str,
@@ -1016,6 +1058,19 @@ fn handle_mock_web_connection(
         if reader.read_exact(&mut data).is_ok() {
             serve_clean_rules(&stream, store, &data);
         }
+        return;
+    }
+    if req_line.starts_with("POST ")
+        && (raw_target == "/api/inbox" || raw_target.starts_with("/api/inbox?"))
+    {
+        serve_url_share_inbox(
+            &stream,
+            &mut reader,
+            raw_target,
+            content_length,
+            &content_type,
+            shares_conn,
+        );
         return;
     }
     if raw_target == "/form-upload-submit" {
@@ -1084,6 +1139,8 @@ fn spawn_mock_web_server(
     let hits_bg = Arc::clone(&observed_paths);
     let last_form_upload = Arc::new(Mutex::new(None));
     let upload_bg = Arc::clone(&last_form_upload);
+    let recorded_shares = Arc::new(Mutex::new(Vec::new()));
+    let shares_bg = Arc::clone(&recorded_shares);
     let clean_store = Arc::new(Mutex::new(
         serde_json::json!({"revision":0,"updated_at":null,"rules":[]}),
     ));
@@ -1098,6 +1155,7 @@ fn spawn_mock_web_server(
             }
             let hits_conn = Arc::clone(&hits_bg);
             let upload_conn = Arc::clone(&upload_bg);
+            let shares_conn = Arc::clone(&shares_bg);
             let store = Arc::clone(&clean_store);
             let redirect = redirect.clone();
             thread::spawn(move || {
@@ -1105,6 +1163,7 @@ fn spawn_mock_web_server(
                     stream,
                     &hits_conn,
                     &upload_conn,
+                    &shares_conn,
                     &store,
                     redirect.as_deref(),
                     server_title,
@@ -1118,6 +1177,7 @@ fn spawn_mock_web_server(
         stop_flag,
         observed_paths,
         last_form_upload,
+        recorded_shares,
     })
 }
 
@@ -1159,6 +1219,8 @@ fn build_mock_web_response(
         (String::new(), FORM_UPLOAD_POPUP_HTML.to_owned())
     } else if raw_target.starts_with("/form-upload") {
         (String::new(), FORM_UPLOAD_PAGE_HTML.to_owned())
+    } else if raw_target.starts_with("/share-test") {
+        (String::new(), SHARE_TEST_PAGE_HTML.to_owned())
     } else if raw_target.starts_with("/signup") {
         (String::new(), signup_page_html())
     } else if let Some(mode) = raw_target.strip_prefix("/launch-verify?mode=") {
@@ -1299,6 +1361,7 @@ fn spawn_smoke_vaultwarden_server(
         stop_flag,
         observed_paths: Arc::new(Mutex::new(BTreeSet::new())),
         last_form_upload: Arc::new(Mutex::new(None)),
+        recorded_shares: Arc::new(Mutex::new(Vec::new())),
     })
 }
 
@@ -1730,6 +1793,7 @@ pub fn run_smoke_verify(out_dir: &Path, custom_state_path: Option<PathBuf>) -> R
         origin_a: web_a.base_url.clone(),
         origin_a_hits: Arc::clone(&web_a.observed_paths),
         origin_a_last_upload: Arc::clone(&web_a.last_form_upload),
+        origin_a_shares: Arc::clone(&web_a.recorded_shares),
         origin_b: web_b.base_url.clone(),
         origin_b_hits: Arc::clone(&web_b.observed_paths),
         vault_url: mock_vw.base_url.clone(),
@@ -2979,14 +3043,31 @@ fn verify_chrome(
     let page = vm.webview_rect;
     let left = crate::theme::sidebar_width_for_window(width);
     let right_width = width - left;
+    let (min_addr_w, expected_go, expected_copy, share_ok) =
+        if let Some(share_rect) = vm.address_actions.address_share_rect {
+            (
+                282.0,
+                RectF::new(width - 212., 7., 30., 30.),
+                RectF::new(width - 178., 7., 30., 30.),
+                share_rect == RectF::new(width - 144., 7., 30., 30.).into(),
+            )
+        } else {
+            (
+                316.0,
+                RectF::new(width - 178., 7., 30., 30.),
+                RectF::new(width - 144., 7., 30., 30.),
+                true,
+            )
+        };
     if sidebar != RectF::new(0.0, 0.0, left, height).into()
         || vm.sidebar_header_rect != RectF::new(0.0, 0.0, left, 44.0).into()
         || toolbar != RectF::new(left, 0.0, right_width, 44.0).into()
         || page != RectF::new(left, 44.0, right_width, height - 44.0).into()
         || (vm.active_overlay == "vault_candidate_popover") != expect_candidates
-        || vm.address_rect.width < 316.0
-        || vm.address_actions.address_go_rect != RectF::new(width - 178., 7., 30., 30.).into()
-        || vm.address_actions.address_copy_rect != RectF::new(width - 144., 7., 30., 30.).into()
+        || !share_ok
+        || vm.address_rect.width < min_addr_w
+        || vm.address_actions.address_go_rect != expected_go.into()
+        || vm.address_actions.address_copy_rect != expected_copy.into()
         || (vm.address_rect.x + vm.address_rect.width + 4. - vm.address_actions.address_go_rect.x)
             .abs()
             > f64::EPSILON
@@ -7108,6 +7189,7 @@ fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServe
         stop_flag: Arc::default(),
         observed_paths: Arc::default(),
         last_form_upload: Arc::default(),
+        recorded_shares: Arc::default(),
     };
     let stop = Arc::clone(&handle.stop_flag);
     let paths = Arc::clone(&handle.observed_paths);
@@ -7349,6 +7431,221 @@ fn verify_address_actions(w: WindowId, env: &mut SmokeEnv) -> Result<(), String>
     Ok(())
 }
 
+fn wait_for_share_record(
+    w: WindowId,
+    env: &SmokeEnv,
+    expected_count: usize,
+    expected_toast: &str,
+) -> Result<serde_json::Value, String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        pump_ms(30);
+        let vm = update_view(w)?;
+        let record = env
+            .origin_a_shares
+            .lock()
+            .ok()
+            .and_then(|list| list.get(expected_count - 1).cloned());
+        if let Some(rec) = record
+            && vm
+                .status_notice
+                .is_some_and(|n| n.tone == StatusTone::Success && n.message == expected_toast)
+        {
+            return Ok(rec);
+        }
+    }
+    Err(format!(
+        "URL share timeout waiting for record #{expected_count} and toast '{expected_toast}'"
+    ))
+}
+
+fn capture_url_share_matrix(
+    w: WindowId,
+    env: &mut SmokeEnv,
+    prefix: &str,
+    scroll_share_card: bool,
+) -> Result<(), String> {
+    for (theme_code, name) in [(0, "sumi"), (1, "yuki")] {
+        super::ss_rust_on_menu_theme(theme_code);
+        for (width, height, suffix) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, "1280x800"),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "800x560"),
+        ] {
+            // SAFETY: Main-thread resize of background smoke window.
+            unsafe {
+                ss_macos_window_set_content_size(w.0, width, height);
+            }
+            sync_window_ui_now(w);
+            verify_chrome(w, width, height, false)?;
+            if scroll_share_card {
+                settings_probe(w, 53)?;
+            }
+            capture_png(w, env, &format!("{name}-{prefix}-{suffix}.png"))?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_url_share_deliveries(
+    w: WindowId,
+    env: &mut SmokeEnv,
+    share_tab: TabId,
+    cleaned_page: &str,
+) -> Result<(), String> {
+    const SHARE_MENU_TITLE: &str = "リンクを共有先へ送信";
+    super::ss_rust_on_menu_theme(0);
+    // SAFETY: Main-thread resize back to default smoke dimensions.
+    unsafe {
+        ss_macos_window_set_content_size(w.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    sync_window_ui_now(w);
+    let _ = eval_js(
+        w,
+        share_tab,
+        "window.getSelection().selectAllChildren(document.getElementById('body-copy')); 'ok'",
+    );
+    settings_probe(w, 52)?;
+    let page_rec = wait_for_share_record(w, env, 1, &format!("URLを送信しました: {cleaned_page}"))?;
+    let page_body = &page_rec["body"];
+    if page_rec["target"] != "/api/inbox?from=smoke"
+        || page_body["source"] != "page"
+        || page_body["url"] != cleaned_page
+        || page_body["title"] != "Starstream Share Article"
+        || !page_body["selection"]
+            .as_str()
+            .is_some_and(|s| s.contains("First paragraph"))
+        || !page_body["excerpt"]
+            .as_str()
+            .is_some_and(|s| s.contains("First paragraph with extra spaces and useful notes."))
+    {
+        return Err(format!("unexpected page share payload: {page_rec}"));
+    }
+    capture_png(w, env, "sumi-url-share-toast-1280x800.png")?;
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(w)).unwrap_or_default());
+
+    let link_menu = dispatch_webview_right_click_and_inspect_menu(
+        w,
+        share_tab,
+        "document.getElementById('share-link')",
+        true,
+        Some(SHARE_MENU_TITLE),
+    )?;
+    let titles = link_menu["titles"].as_array().ok_or("missing titles")?;
+    let stack_pos = titles
+        .iter()
+        .position(|t| t == "タブスタックで開く")
+        .ok_or("missing tab stack menu item")?;
+    if titles
+        .get(stack_pos + 1)
+        .and_then(serde_json::Value::as_str)
+        != Some(SHARE_MENU_TITLE)
+    {
+        return Err(format!(
+            "share menu item not directly below tab stack item: {link_menu}"
+        ));
+    }
+    let cleaned_link = "https://youtube.com/watch?v=share123&t=42";
+    let link_rec = wait_for_share_record(w, env, 2, &format!("URLを送信しました: {cleaned_link}"))?;
+    let link_body = &link_rec["body"];
+    if link_rec["target"] != "/api/inbox?from=smoke"
+        || link_body["source"] != "link"
+        || link_body["url"] != cleaned_link
+        || link_body["title"] != "Watch Demo Video"
+        || !link_body["excerpt"].is_null()
+    {
+        return Err(format!("unexpected link share payload: {link_rec}"));
+    }
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(w)).unwrap_or_default());
+    Ok(())
+}
+
+fn verify_url_share(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    const SHARE_MENU_TITLE: &str = "リンクを共有先へ送信";
+    if let Ok(mut list) = env.origin_a_shares.lock() {
+        list.clear();
+    }
+    super::ss_rust_on_menu_theme(0);
+    // Unset by default: toolbar share button hidden and link menu omits share item.
+    settings_probe(w, 50)?;
+    let raw_page = format!("{}/share-test?utm_source=smoke&keep=1", env.origin_a);
+    let cleaned_page = format!("{}/share-test?keep=1", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.open_new_tab(w, Some(&raw_page))).unwrap_or_default(),
+    );
+    wait_until_loaded(w, 4000);
+    let share_tab = active_tab_of(w)?;
+    let unset_menu = dispatch_webview_right_click_and_inspect_menu(
+        w,
+        share_tab,
+        "document.getElementById('share-link')",
+        true,
+        None,
+    )?;
+    if unset_menu["titles"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|t| t == SHARE_MENU_TITLE))
+    {
+        return Err(format!(
+            "share menu item must be hidden when endpoint unset: {unset_menu}"
+        ));
+    }
+
+    // Open settings, verify invalid endpoint rejection, then save valid endpoint with path+query.
+    settings_probe(w, 1)?;
+    settings_probe(w, 53)?;
+    settings_probe_value(w, 55, c"https://user@example.com/api/inbox")?;
+    let endpoint = format!("{}/api/inbox?from=smoke", env.origin_a);
+    settings_probe_value(w, 54, &super::to_cstring_lossy(&endpoint))?;
+    capture_url_share_matrix(w, env, "settings-url-share", true)?;
+    settings_probe(w, 2)?;
+
+    // Blank tab: share button visible but disabled, key view loop stays valid.
+    execute_effects(with_controller_mut(|c| c.open_new_tab(w, None)).unwrap_or_default());
+    let blank_tab = active_tab_of(w)?;
+    settings_probe(w, 51)?;
+    verify_chrome(w, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, false)?;
+    execute_effects(with_controller_mut(|c| c.close_tab(w, blank_tab)).unwrap_or_default());
+    execute_effects(with_controller_mut(|c| c.select_tab(w, share_tab)).unwrap_or_default());
+
+    capture_url_share_matrix(w, env, "url-share-toolbar", false)?;
+    verify_url_share_deliveries(w, env, share_tab, &cleaned_page)?;
+
+    // Clear endpoint and confirm toolbar button and link menu hide again.
+    settings_probe(w, 1)?;
+    settings_probe(w, 53)?;
+    settings_probe(w, 56)?;
+    settings_probe(w, 2)?;
+    settings_probe(w, 50)?;
+    // SAFETY: Main-thread resize to minimum window to verify 316px width restoration.
+    unsafe {
+        ss_macos_window_set_content_size(w.0, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    }
+    sync_window_ui_now(w);
+    verify_chrome(w, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, false)?;
+    let cleared_menu = dispatch_webview_right_click_and_inspect_menu(
+        w,
+        share_tab,
+        "document.getElementById('share-link')",
+        true,
+        None,
+    )?;
+    if cleared_menu["titles"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|t| t == SHARE_MENU_TITLE))
+    {
+        return Err(format!(
+            "share menu item remained visible after clearing endpoint: {cleared_menu}"
+        ));
+    }
+    execute_effects(with_controller_mut(|c| c.close_tab(w, share_tab)).unwrap_or_default());
+    // SAFETY: Restore default dimensions for subsequent smoke phases.
+    unsafe {
+        ss_macos_window_set_content_size(w.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    sync_window_ui_now(w);
+    Ok(())
+}
+
 fn wait_clean(w: WindowId, revision: u64, count: usize) -> Result<(), String> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(7) {
@@ -7538,6 +7835,7 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
     super::start_update(false);
     update_view(w)?;
     verify_address_actions(w, env)?;
+    verify_url_share(w, env)?;
     settings_matrix(w, env)?;
     settings_probe(w, 7)?;
     if update_view(w)?.settings.error != crate::updater::UpdaterError::ChecksumMismatch.message()

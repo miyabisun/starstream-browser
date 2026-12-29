@@ -143,6 +143,11 @@ extern void ss_rust_settings_save(uint64_t, const char *, const char *);
 extern void ss_rust_clean_ready(void);
 extern void ss_rust_copy_address(uint64_t);
 extern char *ss_rust_clean_action(const char *, const char *);
+extern void ss_rust_share_ready(void);
+extern bool ss_rust_has_share_endpoint(void);
+extern char *ss_rust_set_share_endpoint(const char *);
+extern void ss_rust_share_page(uint64_t, const char *, const char *, const char *);
+extern void ss_rust_share_link(uint64_t, const char *, const char *, const char *);
 extern void ss_rust_update_ready(void);
 extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
@@ -303,7 +308,7 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconNone = 0,
     SSIconBack,
     SSIconForward,
-    SSIconGo, SSIconCopy,
+    SSIconGo, SSIconCopy, SSIconShare,
     SSIconReload,
     SSIconStop,
     SSIconClose,
@@ -508,6 +513,19 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path lineToPoint:ssIconPt(rect, 4, 3)];
             [path lineToPoint:ssIconPt(rect, 15, 3)];
             [path lineToPoint:ssIconPt(rect, 15, 6)];
+            [path stroke];
+            break;
+        }
+        case SSIconShare: {
+            [path moveToPoint:ssIconPt(rect, 12.0, 14.5)];
+            [path lineToPoint:ssIconPt(rect, 12.0, 4.5)];
+            [path moveToPoint:ssIconPt(rect, 8.0, 8.5)];
+            [path lineToPoint:ssIconPt(rect, 12.0, 4.5)];
+            [path lineToPoint:ssIconPt(rect, 16.0, 8.5)];
+            [path moveToPoint:ssIconPt(rect, 5.5, 12.5)];
+            [path lineToPoint:ssIconPt(rect, 5.5, 19.5)];
+            [path lineToPoint:ssIconPt(rect, 18.5, 19.5)];
+            [path lineToPoint:ssIconPt(rect, 18.5, 12.5)];
             [path stroke];
             break;
         }
@@ -944,7 +962,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
     BOOL hasTitle = (self.title.length > 0);
     if (!hasTitle && self.leadingIcon != SSIconNone) {
         BOOL vault = self.leadingIcon == SSIconShield || self.leadingIcon == SSIconKey;
-        CGFloat iconSize = (vault || self.leadingIcon == SSIconGo || self.leadingIcon == SSIconCopy) ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
+        CGFloat iconSize = (vault || self.leadingIcon == SSIconGo || self.leadingIcon == SSIconCopy || self.leadingIcon == SSIconShare) ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
         NSRect iconRect = NSMakeRect(
             (self.bounds.size.width - iconSize) * 0.5,
             (self.bounds.size.height - iconSize) * 0.5,
@@ -1802,6 +1820,8 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic) uint8_t lastLeftClickModifierBits;
 @property (nonatomic) CFAbsoluteTime lastLeftClickTimestamp;
 @property (nonatomic, copy) NSString *lastContextMenuLinkURL;
+@property (nonatomic, copy) NSString *lastContextMenuLinkText;
+@property (nonatomic, copy) NSString *lastContextMenuSelection;
 @property (nonatomic) BOOL lastContextMenuWasLink;
 @property (nonatomic, copy) NSString *lastContextMenuImageURL;
 @property (nonatomic) BOOL lastContextMenuHasImage;
@@ -1816,6 +1836,7 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 - (void)clearContextMenuCapture;
 - (void)menuOpenCapturedLinkInNewTab:(NSMenuItem *)sender;
 - (void)menuOpenCapturedLinkInTabStack:(NSMenuItem *)sender;
+- (void)menuShareCapturedLink:(NSMenuItem *)sender;
 - (void)menuOpenCapturedImageInTabStack:(NSMenuItem *)sender;
 - (void)menuOpenCapturedImageInNewTab:(NSMenuItem *)sender;
 - (void)menuCopyCapturedImageURL:(NSMenuItem *)sender;
@@ -2023,6 +2044,10 @@ static BOOL ssWindowHasActiveModalSheet(NSWindow *win) {
 @property(nonatomic,strong) SSButton *closeButton;
 @property(nonatomic,strong) SSButton *updateButton;
 @property(nonatomic,strong) NSView *cleanCard;
+@property(nonatomic,strong) NSView *shareCard;
+@property(nonatomic,strong) SSInputBoxView *shareBox;
+@property(nonatomic,strong) SSButton *saveShareButton, *clearShareButton;
+@property(nonatomic,strong) NSTextField *shareStatus;
 @property(nonatomic,strong) SSInputBoxView *syncBox, *previewBox;
 @property(nonatomic,strong) NSArray<SSInputBoxView *> *ruleFields;
 @property(nonatomic,strong) NSArray<SSButton *> *modeButtons;
@@ -2099,6 +2124,14 @@ static BOOL ssWindowHasActiveModalSheet(NSWindow *win) {
 
 static NSString *ssCleanAction(const char *action, NSString *value) {
     char *result = ss_rust_clean_action(action,value.UTF8String ?: "");
+    if (!result) return nil;
+    NSString *text = [NSString stringWithUTF8String:result];
+    ss_rust_free_string(result);
+    return text;
+}
+
+static NSString *ssSetShareEndpoint(NSString *value) {
+    char *result = ss_rust_set_share_endpoint(value.UTF8String ?: "");
     if (!result) return nil;
     NSString *text = [NSString stringWithUTF8String:result];
     ss_rust_free_string(result);
@@ -2282,6 +2315,57 @@ static NSString *ssCleanAction(const char *action, NSString *value) {
     return NSMaxY(frame)+24;
 }
 
+- (CGFloat)shareSettings:(NSDictionary *)settings frame:(NSRect)frame {
+    __weak SSSettingsPaneView *weak = self;
+    SSPalette *p = self.palette;
+    CGFloat inner = frame.size.width - 40;
+    NSView *card = [self card:@"URL 共有" frame:frame];
+    card.autoresizesSubviews = NO;
+    self.shareCard = card;
+    NSString *saved = [settings[@"share_endpoint"] isKindOfClass:NSString.class]
+        ? settings[@"share_endpoint"] : @"";
+    NSString *fieldValue = saved;
+    if ([self.shareBox.identifier isEqual:saved]) {
+        fieldValue = self.shareBox.textField.stringValue;
+    }
+    self.shareBox = [self field:@"送信先エンドポイント URL（パス込み・任意）" value:fieldValue in:card y:50];
+    self.shareBox.identifier = saved;
+    self.shareBox.placeholderText = @"https://example.com/api/inbox";
+    void (^submitShare)(NSString *) = ^(NSString *rawValue) {
+        NSString *error = ssSetShareEndpoint(rawValue ?: @"");
+        if (error) {
+            weak.shareStatus.stringValue = error;
+            weak.shareStatus.textColor = weak.palette.danger;
+        } else if (weak.shareStatus) {
+            BOOL configured = [[rawValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0;
+            weak.shareStatus.stringValue = configured
+                ? @"設定済み（ツールバーとリンク右クリックに共有を表示）"
+                : @"未設定（共有ボタンとリンク右クリック項目は非表示）";
+            weak.shareStatus.textColor = weak.palette.muted;
+        }
+    };
+    self.shareBox.onSubmit = submitShare;
+    self.saveShareButton = [self button:@"共有先を保存" in:card frame:NSMakeRect(20, 116, 148, 34)
+        tier:SSButtonTierSecondary action:^{
+            submitShare(weak.shareBox.textField.stringValue);
+        }];
+    self.clearShareButton = [self button:@"共有先を解除" in:card frame:NSMakeRect(180, 116, 148, 34)
+        tier:SSButtonTierSecondary action:^{
+            submitShare(@"");
+        }];
+    self.clearShareButton.enabled = saved.length > 0;
+    NSString *statusText = saved.length > 0
+        ? @"設定済み（ツールバーとリンク右クリックに共有を表示）"
+        : @"未設定（共有ボタンとリンク右クリック項目は非表示）";
+    self.shareStatus = ssMakeWrappingLabel(NSMakeRect(20, 158, inner, 22), statusText, 13, NSFontWeightMedium, p.muted);
+    CGFloat statusH = MAX(22.0, ceil([self.shareStatus.cell cellSizeForBounds:NSMakeRect(0, 0, inner, CGFLOAT_MAX)].height) + 4.0);
+    self.shareStatus.frame = NSMakeRect(20, 158, inner, statusH);
+    [card addSubview:self.shareStatus];
+    frame.size.height = NSMaxY(self.shareStatus.frame) + 18.0;
+    card.frame = frame;
+    return NSMaxY(frame) + 24.0;
+}
+
 - (void)render:(NSDictionary *)vm width:(CGFloat)width palette:(SSPalette *)p {
     NSDictionary *settings = vm[@"settings"], *vault = vm[@"vault"];
     NSArray *projection = @[settings,vm[@"theme_mode"],vm[@"workspace_name"],vault, @(width),@(p.isDark)];
@@ -2443,7 +2527,8 @@ static NSString *ssCleanAction(const char *action, NSString *value) {
         }];
     [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,194,inner-208,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_open_workspace_sheet(wid,false); }];
-    CGFloat bottom = [self cleanSettings:settings frame:NSMakeRect(x,y+274,w,0)];
+    CGFloat afterClean = [self cleanSettings:settings frame:NSMakeRect(x,y+274,w,0)];
+    CGFloat bottom = [self shareSettings:settings frame:NSMakeRect(x,afterClean,w,0)];
     self.frame = NSMakeRect(0,0,width,bottom);
     if (revealSearch || revealError) {
         [self scrollRectToVisible:NSInsetRect(self.searchBox.superview.frame,0,-12)];
@@ -2505,6 +2590,7 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSInputBoxView *addressBox;
 @property (nonatomic, strong) SSButton *addressGoButton;
 @property (nonatomic, strong) SSButton *addressCopyButton;
+@property (nonatomic, strong) SSButton *addressShareButton;
 @property (nonatomic, strong) SSButton *vaultButton;
 @property (nonatomic, strong) SSButton *downloadsButton;
 @property (nonatomic, strong) SSButton *hamburgerButton;
@@ -3569,6 +3655,8 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
 - (void)clearContextMenuCapture {
     self.lastContextMenuWasLink = NO;
     self.lastContextMenuLinkURL = nil;
+    self.lastContextMenuLinkText = nil;
+    self.lastContextMenuSelection = nil;
     self.lastContextMenuImageURL = nil;
     self.lastContextMenuHasImage = NO;
     self.lastContextMenuMediaURL = nil;
@@ -3586,6 +3674,8 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
 - (void)recordContextMenuMessage:(id)message frame:(WKFrameInfo *)frame {
     NSDictionary *body = [message isKindOfClass:NSDictionary.class] ? message : nil;
     NSString *link = ssContextMenuDownloadURL(body ? body[@"url"] : message);
+    NSString *linkText = [body[@"linkText"] isKindOfClass:NSString.class] ? body[@"linkText"] : nil;
+    NSString *selection = [body[@"selection"] isKindOfClass:NSString.class] ? body[@"selection"] : nil;
     NSString *image = ssContextMenuDownloadURL(body[@"imageUrl"]);
     NSString *media = ssContextMenuDownloadURL(body[@"mediaUrl"]);
     BOOL isMainFrame = (frame == nil || frame.isMainFrame);
@@ -3594,6 +3684,8 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
     [self clearContextMenuCapture];
     if (!link && !image && !media && !isPwField) return;
     self.lastContextMenuLinkURL = link;
+    self.lastContextMenuLinkText = link ? linkText : nil;
+    self.lastContextMenuSelection = selection;
     self.lastContextMenuWasLink = link != nil;
     self.lastContextMenuImageURL = image;
     self.lastContextMenuHasImage = image != nil;
@@ -3634,6 +3726,17 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
     if (owner && source.length && url) {
         ss_rust_on_open_link_in_tab_stack(owner.windowId, source.UTF8String, url.UTF8String);
     }
+}
+
+- (void)menuShareCapturedLink:(NSMenuItem *)sender {
+    SSBrowserWindowController *owner = self.contextMenuOwner;
+    NSDictionary *info = [sender.representedObject isKindOfClass:NSDictionary.class]
+        ? sender.representedObject : nil;
+    NSString *url = ssContextMenuURL(info[@"url"]);
+    if (!owner || !url) return;
+    NSString *title = [info[@"title"] isKindOfClass:NSString.class] ? info[@"title"] : @"";
+    NSString *selection = [info[@"selection"] isKindOfClass:NSString.class] ? info[@"selection"] : @"";
+    ss_rust_share_link(owner.windowId, url.UTF8String, title.UTF8String, selection.UTF8String);
 }
 
 - (void)menuOpenCapturedImageInTabStack:(NSMenuItem *)sender {
@@ -3751,6 +3854,9 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
     SSBrowserWindowController *owner = self.contextMenuOwner;
     NSString *linkUrl = (captureFresh && self.lastContextMenuWasLink)
         ? ssContextMenuDownloadURL(self.lastContextMenuLinkURL) : nil;
+    NSString *linkText = (captureFresh && self.lastContextMenuWasLink)
+        ? self.lastContextMenuLinkText : nil;
+    NSString *selection = captureFresh ? self.lastContextMenuSelection : nil;
     NSString *imageUrl = (captureFresh && self.lastContextMenuHasImage)
         ? ssContextMenuDownloadURL(self.lastContextMenuImageURL) : nil;
     NSString *mediaUrl = (captureFresh && self.lastContextMenuHasMedia)
@@ -3828,6 +3934,13 @@ static BOOL ssPasteboardHasOnlyFilePromises(NSPasteboard *pb) {
                @selector(menuOpenCapturedLinkInNewTab:), linkUrl);
         insert(@"タブスタックで開く", @"SSMenuItemOpenLinkInTabStack",
                @selector(menuOpenCapturedLinkInTabStack:), linkUrl);
+        if (ss_rust_has_share_endpoint()) {
+            NSMutableDictionary *shareInfo = [@{ @"url": linkUrl } mutableCopy];
+            if (linkText.length > 0) shareInfo[@"title"] = linkText;
+            if (selection.length > 0) shareInfo[@"selection"] = selection;
+            insert(@"リンクを共有先へ送信", @"SSMenuItemShareLink",
+                   @selector(menuShareCapturedLink:), shareInfo);
+        }
     }
     if (ssContextMenuURL(imageUrl)) {
         if (idx > 0) [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
@@ -5381,11 +5494,16 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
 
     _addressGoButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _addressCopyButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _addressShareButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _addressGoButton.leadingIcon = SSIconGo;
     _addressCopyButton.leadingIcon = SSIconCopy;
+    _addressShareButton.leadingIcon = SSIconShare;
     _addressGoButton.toolTip = @"入力したURLへ移動";
     _addressCopyButton.toolTip = @"URLをクリップボードにコピー";
-    for (SSButton *button in @[_addressGoButton,_addressCopyButton]) {
+    _addressShareButton.toolTip = @"URLを共有先へ送信";
+    _addressShareButton.hidden = YES;
+    _addressShareButton.enabled = NO;
+    for (SSButton *button in @[_addressGoButton,_addressCopyButton,_addressShareButton]) {
         button.tier = SSButtonTierQuiet;
         [button setAccessibilityElement:YES];
         button.accessibilityRole = NSAccessibilityButtonRole;
@@ -5403,6 +5521,12 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     };
     _addressCopyButton.onClick = ^{
         if (weakSelf.addressCopyButton.enabled) ss_rust_copy_address(weakSelf.windowId);
+    };
+    _addressShareButton.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s && !s.addressShareButton.hidden && s.addressShareButton.enabled) {
+            [s triggerShareCurrentPage];
+        }
     };
 
     _vaultButton = [[SSButton alloc] initWithFrame:NSZeroRect];
@@ -5500,6 +5624,39 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     [self wireMainChromeKeyViewLoop];
 }
 
+- (void)triggerShareCurrentPage {
+    uint64_t wid = self.windowId;
+    SSTabWebViewEntry *entry = self.activeTabId ? self.liveWebViews[self.activeTabId] : nil;
+    WKWebView *webView = entry.webView;
+    if (!webView) {
+        ss_rust_share_page(wid, NULL, NULL, NULL);
+        return;
+    }
+    NSString *js =
+        @"(function(){"
+         "  try {"
+         "    const title = typeof document.title === 'string' ? document.title : '';"
+         "    const selection = (window.getSelection ? String(window.getSelection()) : '') || '';"
+         "    const excerpt = (document.body && typeof document.body.innerText === 'string')"
+         "      ? document.body.innerText.slice(0, 12000) : '';"
+         "    return { title: title, selection: selection, excerpt: excerpt };"
+         "  } catch (_) {"
+         "    return null;"
+         "  }"
+         "})();";
+    [webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        if (error || ![result isKindOfClass:NSDictionary.class]) {
+            ss_rust_share_page(wid, NULL, NULL, NULL);
+            return;
+        }
+        NSDictionary *dict = (NSDictionary *)result;
+        NSString *title = [dict[@"title"] isKindOfClass:NSString.class] ? dict[@"title"] : @"";
+        NSString *selection = [dict[@"selection"] isKindOfClass:NSString.class] ? dict[@"selection"] : @"";
+        NSString *excerpt = [dict[@"excerpt"] isKindOfClass:NSString.class] ? dict[@"excerpt"] : @"";
+        ss_rust_share_page(wid, title.UTF8String, selection.UTF8String, excerpt.UTF8String);
+    }];
+}
+
 - (void)wireMainChromeKeyViewLoop {
     if (!self.overlayBackdrop.hidden) return;
     NSMutableArray<NSView *> *ring = [@[
@@ -5510,7 +5667,13 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     }
     [ring addObjectsFromArray:@[
         self.addTabButton, self.backButton, self.forwardButton, self.reloadStopButton,
-        self.addressBox.textField, self.addressGoButton, self.addressCopyButton, self.vaultButton, self.downloadsButton, self.hamburgerButton
+        self.addressBox.textField, self.addressGoButton, self.addressCopyButton
+    ]];
+    if (!self.addressShareButton.hidden) {
+        [ring addObject:self.addressShareButton];
+    }
+    [ring addObjectsFromArray:@[
+        self.vaultButton, self.downloadsButton, self.hamburgerButton
     ]];
     if (!self.settingsScroll.hidden && self.settingsPane) {
         ssCollectFocusableSubviews(self.settingsPane, ring);
@@ -5520,9 +5683,16 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     }
     ssWireClosedKeyViewLoop(ring);
     // Keep the explicit chain stable. AppKit skips disabled controls in nextValidKeyView.
-    if (!self.addressCopyButton.enabled) {
+    if (self.addressShareButton.hidden) {
+        self.addressShareButton.nextKeyView = nil;
+        if (!self.addressCopyButton.enabled) {
+            self.addressGoButton.nextKeyView = self.addressCopyButton;
+            self.addressCopyButton.nextKeyView = self.vaultButton;
+        }
+    } else if (!self.addressCopyButton.enabled || !self.addressShareButton.enabled) {
         self.addressGoButton.nextKeyView = self.addressCopyButton;
-        self.addressCopyButton.nextKeyView = self.vaultButton;
+        self.addressCopyButton.nextKeyView = self.addressShareButton;
+        self.addressShareButton.nextKeyView = self.vaultButton;
     }
 }
 
@@ -5749,15 +5919,29 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];"
          "    return path.length ? path : [ev.target];"
          "  }"
-         "  function resolveLink(ev, parser){"
+         "  function resolveLinkNode(ev, parser){"
          "    for (const node of eventPath(ev)) {"
          "      const tag = node?.tagName?.toUpperCase();"
          "      if (tag === 'A' || tag === 'AREA') {"
          "        const raw = extractHrefString(node);"
-         "        if (raw) return parser(raw);"
+         "        if (raw) return { url: parser(raw), node: node };"
          "      }"
          "    }"
-         "    return '';"
+         "    return { url: '', node: null };"
+         "  }"
+         "  function resolveLink(ev, parser){ return resolveLinkNode(ev, parser).url; }"
+         "  function extractLinkText(node){"
+         "    if (!node) return '';"
+         "    const raw = (typeof node.innerText === 'string' && node.innerText)"
+         "      ? node.innerText"
+         "      : (typeof node.textContent === 'string' ? node.textContent : '');"
+         "    return raw.replace(/\\s+/g, ' ').trim().slice(0, 500);"
+         "  }"
+         "  function extractSelectionText(){"
+         "    try {"
+         "      const sel = window.getSelection ? String(window.getSelection()) : '';"
+         "      return sel.trim().slice(0, 4000);"
+         "    } catch (_) { return ''; }"
          "  }"
          "  function resolveHttpLink(ev){ return resolveLink(ev, parseHttpUrl); }"
          "  function resolveDownloadLink(ev){ return resolveLink(ev, parseDownloadUrl); }"
@@ -5816,9 +6000,12 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
          "  function reportContextTarget(ev){"
          "    const pwEl = (window === window.top) ? resolvePasswordInput(ev) : null;"
          "    window.__ssContextPasswordTarget = pwEl;"
+         "    const linkInfo = resolveLinkNode(ev, parseDownloadUrl);"
          "    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ssContextMenu) {"
          "      window.webkit.messageHandlers.ssContextMenu.postMessage({"
-         "        url: resolveDownloadLink(ev),"
+         "        url: linkInfo.url,"
+         "        linkText: linkInfo.url ? extractLinkText(linkInfo.node) : '',"
+         "        selection: extractSelectionText(),"
          "        imageUrl: resolveTargetSrc(ev, extractImageSrc),"
          "        mediaUrl: resolveTargetSrc(ev, extractMediaSrc),"
          "        isPasswordField: pwEl !== null"
@@ -6101,7 +6288,17 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.addressGoButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_go_rect"]) fromView:self.rootView];
     self.addressCopyButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"address_copy_rect"]) fromView:self.rootView];
     self.addressCopyButton.enabled = [vm[@"can_copy_url"] boolValue];
-    for (SSButton *button in @[self.addressGoButton,self.addressCopyButton]) {
+    id shareRectVal = vm[@"address_share_rect"];
+    if ([shareRectVal isKindOfClass:NSDictionary.class]) {
+        self.addressShareButton.frame = [self.toolbarView convertRect:ssRectFromDict(shareRectVal) fromView:self.rootView];
+        self.addressShareButton.hidden = NO;
+        self.addressShareButton.enabled = [vm[@"can_share_url"] boolValue];
+    } else {
+        self.addressShareButton.hidden = YES;
+        self.addressShareButton.enabled = NO;
+        self.addressShareButton.frame = NSZeroRect;
+    }
+    for (SSButton *button in @[self.addressGoButton,self.addressCopyButton,self.addressShareButton]) {
         button.palette = p;
         [button setNeedsDisplay:YES];
     }
@@ -10019,9 +10216,16 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
         if (ctrl.overlayBackdrop.hidden && !ssCheckPageKeyViewLoop(ctrl, [vm[@"settings_open"] boolValue])) {
             return false;
         }
+        BOOL hasShare = [vm[@"address_share_rect"] isKindOfClass:NSDictionary.class];
+        if (ctrl.addressShareButton.hidden == hasShare) return false;
         if (ctrl.addressBox.textField.nextKeyView != ctrl.addressGoButton ||
-            ctrl.addressGoButton.nextKeyView != ctrl.addressCopyButton ||
-            ctrl.addressCopyButton.nextKeyView != ctrl.vaultButton) return false;
+            ctrl.addressGoButton.nextKeyView != ctrl.addressCopyButton) return false;
+        if (hasShare) {
+            if (ctrl.addressCopyButton.nextKeyView != ctrl.addressShareButton ||
+                ctrl.addressShareButton.nextKeyView != ctrl.vaultButton) return false;
+        } else if (ctrl.addressCopyButton.nextKeyView != ctrl.vaultButton) {
+            return false;
+        }
         if (ctrl.vaultButton.nextKeyView != ctrl.downloadsButton ||
             ctrl.downloadsButton.nextKeyView != ctrl.hamburgerButton ||
             !ctrl.downloadsButton.canBecomeKeyView) return false;
@@ -10033,7 +10237,7 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
                    NSMaxX(card) == NSMaxX(vault) && NSMinY(card) == NSMinY(page.frame);
         }
 
-        NSDictionary<NSString *, NSView *> *controls = @{
+        NSMutableDictionary<NSString *, NSView *> *controls = [@{
             @"back_rect": ctrl.backButton, @"forward_rect": ctrl.forwardButton,
             @"reload_stop_rect": ctrl.reloadStopButton, @"address_rect": ctrl.addressBox,
             @"address_go_rect": ctrl.addressGoButton, @"address_copy_rect": ctrl.addressCopyButton,
@@ -10041,7 +10245,10 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
             @"hamburger_rect": ctrl.hamburgerButton,
             @"workspace_select_rect": ctrl.workspaceSelectButton,
             @"workspace_add_rect": ctrl.workspaceAddButton, @"new_tab_rect": ctrl.addTabButton
-        };
+        } mutableCopy];
+        if (hasShare) {
+            controls[@"address_share_rect"] = ctrl.addressShareButton;
+        }
         for (NSString *key in controls) {
             NSView *control = controls[key];
             NSRect expected = ssRectFromDict(vm[key]);
@@ -10434,8 +10641,13 @@ char *ss_macos_webview_test_context_menu_json(
         NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
         NSMutableDictionary *urls = [NSMutableDictionary dictionary];
         for (NSMenuItem *item in menu.itemArray) {
-            if (item.identifier && [item.representedObject isKindOfClass:[NSString class]]) {
-                urls[item.identifier] = item.representedObject;
+            if (item.identifier) {
+                if ([item.representedObject isKindOfClass:[NSString class]]) {
+                    urls[item.identifier] = item.representedObject;
+                } else if ([item.representedObject isKindOfClass:[NSDictionary class]] &&
+                           [item.representedObject[@"url"] isKindOfClass:[NSString class]]) {
+                    urls[item.identifier] = item.representedObject[@"url"];
+                }
             }
             if (item.isSeparatorItem) {
                 [titles addObject:@"---"];
@@ -10466,6 +10678,10 @@ char *ss_macos_webview_test_context_menu_json(
 
 void ss_macos_dispatch_clean_sync(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ ss_rust_clean_ready(); });
+}
+
+void ss_macos_dispatch_url_share(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ ss_rust_share_ready(); });
 }
 
 bool ss_macos_copy_address(const char *url, const char *board) {
@@ -10671,6 +10887,39 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
                     pane.previewBox.textField.stringValue = @"https://example.com/?secret=1&keep=2";
                     [pane.previewBox controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:pane.previewBox.textField]];
                     return [pane.previewResult.stringValue isEqual:input];
+                case 50:
+                    return ctrl.addressShareButton.hidden && !ctrl.addressShareButton.enabled;
+                case 51:
+                    return !ctrl.addressShareButton.hidden && !ctrl.addressShareButton.enabled;
+                case 52:
+                    if (ctrl.addressShareButton.hidden || !ctrl.addressShareButton.enabled) return false;
+                    ctrl.addressShareButton.onClick();
+                    return true;
+                case 53: {
+                    if (!pane.shareCard || NSWidth(pane.shareCard.frame) > 720 ||
+                        pane.saveShareButton.tier != SSButtonTierSecondary ||
+                        pane.clearShareButton.tier != SSButtonTierSecondary) return false;
+                    for (NSView *item in pane.shareCard.subviews) {
+                        if (!NSContainsRect(pane.shareCard.bounds, item.frame)) return false;
+                    }
+                    [pane scrollRectToVisible:NSInsetRect(pane.shareCard.frame, 0, -12)];
+                    return NSIntersectsRect(pane.visibleRect, pane.shareCard.frame);
+                }
+                case 54:
+                    if (!pane.shareBox || !pane.saveShareButton) return false;
+                    pane.shareBox.textField.stringValue = input;
+                    pane.saveShareButton.onClick();
+                    return ![pane.shareStatus.textColor isEqual:pane.palette.danger];
+                case 55:
+                    if (!pane.shareBox || !pane.saveShareButton) return false;
+                    pane.shareBox.textField.stringValue = input;
+                    pane.saveShareButton.onClick();
+                    return [pane.shareStatus.textColor isEqual:pane.palette.danger] &&
+                        pane.shareStatus.stringValue.length > 0;
+                case 56:
+                    if (!pane.clearShareButton || !pane.clearShareButton.enabled) return false;
+                    pane.clearShareButton.onClick();
+                    return !pane.clearShareButton.enabled;
                 default: return false;
             }
         }

@@ -16,6 +16,7 @@ pub mod updater;
 pub mod url_clean;
 pub mod url_clean_sync;
 pub mod url_input;
+pub mod url_share;
 pub mod vaultwarden;
 pub mod workspace;
 

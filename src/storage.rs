@@ -93,6 +93,8 @@ pub struct PersistedBrowserState {
     pub url_clean_sync_url: Option<String>,
     #[serde(default)]
     pub url_clean_sync_revision: u64,
+    #[serde(default)]
+    pub url_share_endpoint: Option<String>,
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
     #[serde(default)]
@@ -128,6 +130,7 @@ impl Default for PersistedBrowserState {
             url_clean_rules: crate::url_clean::default_url_clean_rules(),
             url_clean_sync_url: None,
             url_clean_sync_revision: 0,
+            url_share_endpoint: None,
             schema_version: CURRENT_SCHEMA_VERSION,
             theme_mode: ThemeMode::default(),
             search_engine_preset: SearchEnginePreset::default(),
@@ -239,6 +242,8 @@ struct RawPersistedBrowserState {
     url_clean_sync_url: Option<String>,
     #[serde(default)]
     url_clean_sync_revision: u64,
+    #[serde(default)]
+    url_share_endpoint: Option<String>,
     schema_version: u32,
     theme_mode: ThemeMode,
     #[serde(default)]
@@ -357,6 +362,9 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
             .url_clean_sync_url
             .and_then(|u| crate::url_clean_sync::normalize_url(&u).ok().flatten()),
         url_clean_sync_revision: raw.url_clean_sync_revision,
+        url_share_endpoint: raw
+            .url_share_endpoint
+            .and_then(|u| crate::url_share::normalize_endpoint_url(&u).ok().flatten()),
         search_engine_preset,
         custom_search_template,
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -420,6 +428,49 @@ mod tests {
         state.url_clean_rules.clear();
         save_state_atomic(&path, &state).unwrap();
         assert_eq!(load_state(&path).unwrap().url_clean_rules, vec![]);
+    }
+
+    #[test]
+    fn share_endpoint_persists_path_and_sanitizes_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = PersistedBrowserState::default();
+        assert_eq!(
+            state.url_share_endpoint, None,
+            "url_share_endpoint must default to None"
+        );
+        state.url_share_endpoint = Some("https://example.com/api/inbox?source=browser".to_owned());
+        save_state_atomic(&path, &state).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert_eq!(
+            loaded.url_share_endpoint.as_deref(),
+            Some("https://example.com/api/inbox?source=browser"),
+            "saved share endpoint path and query must round-trip intact"
+        );
+
+        let mut raw = serde_json::to_value(&state).unwrap();
+        raw["url_share_endpoint"] = serde_json::json!("  https://example.com/api/inbox  ");
+        fs::write(&path, raw.to_string()).unwrap();
+        assert_eq!(
+            load_state(&path).unwrap().url_share_endpoint.as_deref(),
+            Some("https://example.com/api/inbox"),
+            "share endpoint whitespace must be trimmed on load"
+        );
+
+        for invalid in [
+            "file:///tmp/inbox",
+            "https://user@example.com/api/inbox",
+            "https://example.com/api/inbox#frag",
+            "   ",
+        ] {
+            raw["url_share_endpoint"] = serde_json::json!(invalid);
+            fs::write(&path, raw.to_string()).unwrap();
+            assert_eq!(
+                load_state(&path).unwrap().url_share_endpoint,
+                None,
+                "invalid or blank share endpoint must sanitize to None: {invalid}"
+            );
+        }
     }
 
     #[test]

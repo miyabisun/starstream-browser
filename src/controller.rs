@@ -682,12 +682,15 @@ pub struct CleanSettings {
 pub struct AddressActions {
     pub address_go_rect: SerializedRect,
     pub address_copy_rect: SerializedRect,
+    pub address_share_rect: Option<SerializedRect>,
     pub can_copy_url: bool,
+    pub can_share_url: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
     #[serde(flatten)]
     pub clean: CleanSettings,
+    pub share_endpoint: String,
     #[serde(flatten)]
     pub default_browser: DefaultBrowserViewModel,
     pub persist_vault_session: bool,
@@ -785,6 +788,7 @@ enum WindowStart {
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
     clean_sync: crate::url_clean_sync::Session,
+    url_share: crate::url_share::Dispatcher,
     update: SettingsPaneViewModel,
     state_path: PathBuf,
     persisted: PersistedBrowserState,
@@ -823,7 +827,12 @@ enum RowProto<'a> {
     StackHeader(TabStackId, usize, usize),
 }
 
-fn sidebar_layout(mgr: &TabManager, w: f64, h: f64) -> (ChromeLayout, Vec<RowProto<'_>>) {
+fn sidebar_layout(
+    mgr: &TabManager,
+    w: f64,
+    h: f64,
+    show_address_share: bool,
+) -> (ChromeLayout, Vec<RowProto<'_>>) {
     let mut entries = Vec::new();
     let mut rows = Vec::new();
     let mut i = 0;
@@ -852,7 +861,10 @@ fn sidebar_layout(mgr: &TabManager, w: f64, h: f64) -> (ChromeLayout, Vec<RowPro
         }
         i += group.len();
     }
-    (ChromeLayout::compute_with_sidebar(w, h, &entries), rows)
+    (
+        ChromeLayout::compute_with_options(w, h, &entries, show_address_share),
+        rows,
+    )
 }
 
 fn resolve_sidebar_drop(
@@ -869,7 +881,7 @@ fn resolve_sidebar_drop(
             false
         }
     };
-    let (layout, rows) = sidebar_layout(mgr, w, h);
+    let (layout, rows) = sidebar_layout(mgr, w, h, false);
     let rects = &layout.entry_rects;
     let full = *rects.first()?;
     let slot = |target_index, target_stack_id: Option<TabStackId>, rect: RectF, line| {
@@ -949,6 +961,7 @@ impl AppController {
         clean_sync.start(&recovered.state, false);
         Self {
             clean_sync,
+            url_share: crate::url_share::Dispatcher::default(),
             state_path,
             persisted: recovered.state,
             update: SettingsPaneViewModel::default(),
@@ -975,6 +988,7 @@ impl AppController {
         Self {
             state_path,
             clean_sync: crate::url_clean_sync::Session::default(),
+            url_share: crate::url_share::Dispatcher::default(),
             persisted: PersistedBrowserState::default(),
             update: SettingsPaneViewModel::default(),
             state_dirty: false,
@@ -2399,6 +2413,109 @@ impl AppController {
             self.state_dirty = true;
         }
         self.sync_all_windows_effects()
+    }
+
+    pub fn has_share_endpoint(&self) -> bool {
+        self.persisted.url_share_endpoint.is_some()
+    }
+
+    pub fn set_share_endpoint(&mut self, value: &str) -> Result<Vec<PlatformEffect>, String> {
+        let normalized = crate::url_share::normalize_endpoint_url(value)?;
+        let previous = std::mem::replace(&mut self.persisted.url_share_endpoint, normalized);
+        if let Err(error) = self.write_state() {
+            self.persisted.url_share_endpoint = previous;
+            return Err(error);
+        }
+        Ok(self.sync_all_windows_effects())
+    }
+
+    pub fn share_current_page(
+        &mut self,
+        window_id: WindowId,
+        title: Option<&str>,
+        selection: Option<&str>,
+        excerpt: Option<&str>,
+    ) -> Vec<PlatformEffect> {
+        let Some(endpoint) = self.persisted.url_share_endpoint.clone() else {
+            return Vec::new();
+        };
+        let Some((raw_url, fallback_title)) = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.live.as_ref())
+            .and_then(|live| live.views.get(&live.active))
+            .map(|view| (view.url.clone(), view.title.clone()))
+        else {
+            return Vec::new();
+        };
+        let effective_title = title.or(Some(fallback_title.as_str()));
+        let Ok(payload) = crate::url_share::build_payload(
+            &raw_url,
+            &self.persisted.url_clean_rules,
+            crate::url_share::ShareSource::Page,
+            effective_title,
+            selection,
+            excerpt,
+        ) else {
+            return Vec::new();
+        };
+        self.url_share.start(window_id, endpoint, payload);
+        Vec::new()
+    }
+
+    pub fn share_link(
+        &mut self,
+        window_id: WindowId,
+        raw_url: &str,
+        link_text: Option<&str>,
+        selection: Option<&str>,
+    ) -> Vec<PlatformEffect> {
+        let Some(endpoint) = self.persisted.url_share_endpoint.clone() else {
+            return Vec::new();
+        };
+        if !self.sessions.contains_key(&window_id) {
+            return Vec::new();
+        }
+        let Ok(payload) = crate::url_share::build_payload(
+            raw_url,
+            &self.persisted.url_clean_rules,
+            crate::url_share::ShareSource::Link,
+            link_text,
+            selection,
+            None,
+        ) else {
+            return Vec::new();
+        };
+        self.url_share.start(window_id, endpoint, payload);
+        Vec::new()
+    }
+
+    pub fn finish_url_shares(&mut self) -> Vec<PlatformEffect> {
+        let completed = self.url_share.drain();
+        if completed.is_empty() {
+            return Vec::new();
+        }
+        let mut synced = Vec::new();
+        for item in completed {
+            if !self.sessions.contains_key(&item.window_id) {
+                continue;
+            }
+            let (tone, message) = match item.result {
+                Ok(()) => (
+                    StatusTone::Success,
+                    format!("URLを送信しました: {}", item.url),
+                ),
+                Err(error) => (StatusTone::Danger, error),
+            };
+            self.set_window_notice(item.window_id, tone, message);
+            if !synced.contains(&item.window_id) {
+                synced.push(item.window_id);
+            }
+        }
+        synced
+            .into_iter()
+            .map(|window_id| PlatformEffect::SyncWindowUi { window_id })
+            .collect()
     }
     pub fn submit_address_bar(
         &mut self,
@@ -4496,6 +4613,11 @@ impl AppController {
                 },
                 sync_failed: self.clean_sync.failed,
             },
+            share_endpoint: self
+                .persisted
+                .url_share_endpoint
+                .clone()
+                .unwrap_or_default(),
             persist_vault_session: self.persisted.persist_vault_session,
             search_engine_preset: if session.search_edit == SearchEdit::Inactive {
                 self.persisted.search_engine_preset
@@ -4583,7 +4705,10 @@ impl AppController {
             address_actions: AddressActions {
                 address_go_rect: layout.address_go_button.into(),
                 address_copy_rect: layout.address_copy_button.into(),
+                address_share_rect: layout.address_share_button.map(Into::into),
                 can_copy_url: crate::url_clean::can_copy(&view.url),
+                can_share_url: self.persisted.url_share_endpoint.is_some()
+                    && crate::url_clean::can_copy(&view.url),
             },
             vault_rect: layout.vault_button.into(),
             settings_open: session.settings_open,
@@ -4954,7 +5079,12 @@ impl AppController {
         let active_stack = mgr.tab(active_id).and_then(|t| t.stack_id);
         let stacks = Self::build_stack_view_models(live, mgr, active_stack);
 
-        let (layout, protos) = sidebar_layout(mgr, content_width, content_height);
+        let (layout, protos) = sidebar_layout(
+            mgr,
+            content_width,
+            content_height,
+            self.persisted.url_share_endpoint.is_some(),
+        );
         let mut visible_tab_rects = BTreeMap::new();
         let mut sidebar_rows = Vec::with_capacity(protos.len());
         for (proto, rect) in protos.iter().zip(layout.entry_rects.iter().copied()) {
