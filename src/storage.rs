@@ -16,15 +16,17 @@ use crate::{
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, VaultwardenClient,
     },
-    workspace::{WindowRect, WorkspaceRegistry},
+    workspace::{WindowDisplayMeta, WindowRect, WorkspaceRegistry},
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedWindowState {
     pub workspace_id: Uuid,
     pub window_rect: WindowRect,
+    #[serde(flatten)]
+    pub placement: WindowDisplayMeta,
     pub active_tab_id: Option<TabId>,
     #[serde(default)]
     pub focused: bool,
@@ -62,6 +64,7 @@ fn normalize_windows(
                     field("width", fallback.width),
                     field("height", fallback.height),
                 ),
+                placement: WindowDisplayMeta::from_json_value(entry),
                 active_tab_id: parse_uuid(&entry["active_tab_id"])
                     .map(TabId)
                     .filter(|id| ws.tabs().tab(*id).is_some()),
@@ -530,6 +533,7 @@ mod tests {
         let sibling = PersistedWindowState {
             workspace_id: first,
             window_rect: WindowRect::new(-40., 50., 1200., 800.),
+            placement: WindowDisplayMeta::default(),
             active_tab_id: Some(first_tab),
             focused: true,
         };
@@ -555,6 +559,7 @@ mod tests {
         let repaired = PersistedWindowState {
             workspace_id: second,
             window_rect: fallback,
+            placement: WindowDisplayMeta::default(),
             active_tab_id: None,
             focused: false,
         };
@@ -563,25 +568,134 @@ mod tests {
             [
                 PersistedWindowState {
                     window_rect: WindowRect::new(-10., 20., 1440., 750.),
-                    ..repaired
+                    ..repaired.clone()
                 },
                 sibling,
                 PersistedWindowState {
                     window_rect: WindowRect::new(200., 140., 1., 900.),
-                    ..repaired
+                    ..repaired.clone()
                 },
                 PersistedWindowState {
                     active_tab_id: Some(second_tab),
-                    ..repaired
+                    ..repaired.clone()
                 },
-                repaired,
+                repaired.clone(),
                 PersistedWindowState {
                     window_rect: WindowRect::new(15., 25., 1000., 900.),
-                    ..repaired
+                    ..repaired.clone()
                 },
                 repaired,
             ]
         );
+    }
+
+    #[test]
+    fn window_display_meta_round_trips_and_sanitizes_legacy_or_malformed_json() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = PersistedBrowserState::default();
+        let ws_id = state.registry.workspaces()[0].id();
+        let tab_id = state.registry.workspaces()[0].active_tab_id();
+        let virtual_screen = WindowRect {
+            x: 0.0,
+            y: -1200.0,
+            width: 1920.0,
+            height: 1200.0,
+        };
+        let meta_with_space_uuid = WindowDisplayMeta {
+            display_uuid: Some("DISP-VIRTUAL-A".into()),
+            screen_rect: Some(virtual_screen),
+            space_id: Some(9),
+            space_uuid: Some("SPACE-UUID-9".into()),
+        };
+        let meta_primary_space = WindowDisplayMeta {
+            display_uuid: Some("DISP-PRIMARY".into()),
+            screen_rect: Some(WindowRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            }),
+            space_id: Some(1),
+            space_uuid: None,
+        };
+        state
+            .registry
+            .set_window_placement(
+                ws_id,
+                WindowRect::new(0.0, -1200.0, 1920.0, 1142.0),
+                meta_with_space_uuid.clone(),
+            )
+            .unwrap();
+        state.open_windows = vec![
+            PersistedWindowState {
+                workspace_id: ws_id,
+                window_rect: WindowRect::new(0.0, -1200.0, 1920.0, 1142.0),
+                placement: meta_with_space_uuid.clone(),
+                active_tab_id: Some(tab_id),
+                focused: false,
+            },
+            PersistedWindowState {
+                workspace_id: ws_id,
+                window_rect: WindowRect::new(100.0, 100.0, 1280.0, 800.0),
+                placement: meta_primary_space.clone(),
+                active_tab_id: Some(tab_id),
+                focused: true,
+            },
+        ];
+        save_state_atomic(&path, &state).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert_eq!(
+            loaded.registry.workspace(ws_id).unwrap().display_meta(),
+            &meta_with_space_uuid
+        );
+        assert_eq!(loaded.open_windows[0].placement, meta_with_space_uuid);
+        assert_eq!(loaded.open_windows[1].placement, meta_primary_space);
+
+        // Legacy state without placement metadata omits empty fields on save.
+        let mut raw = serde_json::to_value(&state).unwrap();
+        for key in ["display_uuid", "screen_rect", "space_id", "space_uuid"] {
+            raw["registry"]["workspaces"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            raw["open_windows"][0].as_object_mut().unwrap().remove(key);
+        }
+        fs::write(&path, raw.to_string()).unwrap();
+        let legacy = load_state(&path).unwrap();
+        assert!(
+            legacy
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .display_meta()
+                .is_empty()
+        );
+        assert!(legacy.open_windows[0].placement.is_empty());
+
+        // Malformed types and invalid bounds in both open_windows and registry.workspaces are sanitized.
+        raw["registry"]["workspaces"][0]["display_uuid"] = json!(123);
+        raw["registry"]["workspaces"][0]["screen_rect"] =
+            json!({"x": 0, "y": 0, "width": 0, "height": 100});
+        raw["registry"]["workspaces"][0]["space_id"] = json!("bad");
+        raw["registry"]["workspaces"][0]["space_uuid"] = json!("   ");
+        raw["open_windows"][0]["display_uuid"] = json!("   ");
+        raw["open_windows"][0]["screen_rect"] = json!(false);
+        raw["open_windows"][0]["space_id"] = json!(0);
+        raw["open_windows"][0]["space_uuid"] = json!(true);
+        fs::write(&path, raw.to_string()).unwrap();
+        let sanitized = load_state(&path).unwrap();
+        assert!(
+            sanitized
+                .registry
+                .workspace(ws_id)
+                .unwrap()
+                .display_meta()
+                .is_empty()
+        );
+        assert!(sanitized.open_windows[0].placement.is_empty());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -154,8 +155,28 @@ extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
 extern void ss_rust_on_vault_unlock_job_ready(uint64_t job_id);
 extern void ss_rust_on_window_focused(uint64_t win_id);
+extern void ss_rust_sync_window_focused(uint64_t win_id);
 extern void ss_rust_on_window_closed(uint64_t win_id);
 extern void ss_rust_on_window_resized(uint64_t win_id, double x, double y, double w, double h);
+typedef struct {
+    uint64_t win_id;
+    double x;
+    double y;
+    double w;
+    double h;
+    const char *display_uuid_or_null;
+    bool has_screen_rect;
+    double sx;
+    double sy;
+    double sw;
+    double sh;
+    uint64_t space_id;
+    const char *space_uuid_or_null;
+    bool sync_ui;
+    bool schedule_flush;
+} SSMacosWindowPlacementEvent;
+
+extern void ss_rust_on_window_placement_changed(const SSMacosWindowPlacementEvent *event);
 extern void ss_rust_on_system_appearance_changed(bool is_dark);
 extern void ss_rust_refresh_default_browser(void);
 extern void ss_rust_on_default_browser_request_finished(const char *error);
@@ -1918,6 +1939,7 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic) uint64_t starstreamWindowId;
 @property (nonatomic) BOOL hasActiveModalSheet;
 @property (nonatomic) BOOL settingsOpen;
+@property (nonatomic) BOOL bypassFrameConstraint;
 @end
 
 static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
@@ -1932,6 +1954,13 @@ static uint8_t ssModifierBitsFromNSEventFlags(NSEventModifierFlags flags) {
 static BOOL ssCancelSidebarDrag(uint64_t windowId);
 
 @implementation SSBrowserWindow
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    if (self.bypassFrameConstraint) {
+        return frameRect;
+    }
+    return [super constrainFrameRect:frameRect toScreen:screen];
+}
+
 // The field editor can end editing before AppKit publishes the new responder.
 - (BOOL)makeFirstResponder:(NSResponder *)responder {
     NSResponder *previous = self.pendingFirstResponder;
@@ -2540,12 +2569,287 @@ static NSString *ssSetShareEndpoint(NSString *value) {
 
 static BOOL gBackgroundSmokeMode;
 static id gFocusObserver;
+static id gScreenParamsObserver;
+static id gActiveSpaceObserver;
 static uint32_t gFocusChanges;
+
+typedef int SSCGSConnectionID;
+typedef SSCGSConnectionID (*SSSLSMainConnectionIDFn)(void);
+typedef CFArrayRef (*SSSLSCopyManagedDisplaySpacesFn)(SSCGSConnectionID cid);
+typedef CFArrayRef (*SSSLSCopySpacesForWindowsFn)(SSCGSConnectionID cid, int mask, CFArrayRef windowIds);
+typedef void (*SSSLSMoveWindowsToManagedSpaceFn)(SSCGSConnectionID cid, CFArrayRef windowIds, uint64_t spaceId);
+
+static SSSLSMainConnectionIDFn gSLSMainConnectionID = NULL;
+static SSSLSCopyManagedDisplaySpacesFn gSLSCopyManagedDisplaySpaces = NULL;
+static SSSLSCopySpacesForWindowsFn gSLSCopySpacesForWindows = NULL;
+static SSSLSMoveWindowsToManagedSpaceFn gSLSMoveWindowsToManagedSpace = NULL;
+
+static void ssLoadSkyLightSymbols(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (!handle) {
+            handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        }
+        if (!handle) return;
+        gSLSMainConnectionID = (SSSLSMainConnectionIDFn)dlsym(handle, "SLSMainConnectionID");
+        if (!gSLSMainConnectionID) gSLSMainConnectionID = (SSSLSMainConnectionIDFn)dlsym(handle, "CGSMainConnectionID");
+        gSLSCopyManagedDisplaySpaces = (SSSLSCopyManagedDisplaySpacesFn)dlsym(handle, "SLSCopyManagedDisplaySpaces");
+        if (!gSLSCopyManagedDisplaySpaces) gSLSCopyManagedDisplaySpaces = (SSSLSCopyManagedDisplaySpacesFn)dlsym(handle, "CGSCopyManagedDisplaySpaces");
+        gSLSCopySpacesForWindows = (SSSLSCopySpacesForWindowsFn)dlsym(handle, "SLSCopySpacesForWindows");
+        if (!gSLSCopySpacesForWindows) gSLSCopySpacesForWindows = (SSSLSCopySpacesForWindowsFn)dlsym(handle, "CGSCopySpacesForWindows");
+        gSLSMoveWindowsToManagedSpace = (SSSLSMoveWindowsToManagedSpaceFn)dlsym(handle, "SLSMoveWindowsToManagedSpace");
+        if (!gSLSMoveWindowsToManagedSpace) gSLSMoveWindowsToManagedSpace = (SSSLSMoveWindowsToManagedSpaceFn)dlsym(handle, "CGSMoveWindowsToManagedSpace");
+    });
+}
+
+static NSString *ssDisplayUuidForScreen(NSScreen *screen) {
+    if (!screen) return nil;
+    NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+    if (![screenNumber isKindOfClass:[NSNumber class]]) return nil;
+    CGDirectDisplayID displayId = (CGDirectDisplayID)screenNumber.unsignedIntValue;
+    if (displayId == 0) return nil;
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(displayId);
+    if (!uuid) return nil;
+    NSString *uuidStr = CFBridgingRelease(CFUUIDCreateString(NULL, uuid));
+    CFRelease(uuid);
+    return uuidStr.length > 0 ? uuidStr : nil;
+}
+
+static NSDictionary *ssRectToJsonDict(NSRect r) {
+    return @{
+        @"x": @(r.origin.x),
+        @"y": @(r.origin.y),
+        @"width": @(r.size.width),
+        @"height": @(r.size.height),
+    };
+}
+
+static char *ssCopyJsonObject(id object) {
+    if (!object || ![NSJSONSerialization isValidJSONObject:object]) return NULL;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
+    if (!data) return NULL;
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return ssCopyUTF8StringOrNull(json);
+}
+
+static NSScreen *ssFindTargetScreen(NSString *displayUuid, NSRect contentRect) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) return nil;
+    if (displayUuid.length > 0) {
+        for (NSScreen *screen in screens) {
+            NSString *candidateUuid = ssDisplayUuidForScreen(screen);
+            if (candidateUuid.length > 0 &&
+                [candidateUuid caseInsensitiveCompare:displayUuid] == NSOrderedSame) {
+                return screen;
+            }
+        }
+    }
+    NSScreen *bestScreen = nil;
+    CGFloat bestArea = 0.0;
+    for (NSScreen *screen in screens) {
+        NSRect inter = NSIntersectionRect(contentRect, screen.frame);
+        CGFloat area = inter.size.width * inter.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            bestScreen = screen;
+        }
+    }
+    return bestScreen ?: screens.firstObject;
+}
+
+static uint64_t ssSpaceIdFromDict(NSDictionary *dict) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return 0;
+    NSNumber *idNum = dict[@"id64"];
+    if (![idNum isKindOfClass:[NSNumber class]]) {
+        idNum = dict[@"ManagedSpaceID"];
+    }
+    return [idNum isKindOfClass:[NSNumber class]] ? idNum.unsignedLongLongValue : 0;
+}
+
+static NSArray<NSDictionary *> *ssCopyManagedDisplaySpacesArray(void) {
+    ssLoadSkyLightSymbols();
+    if (!gSLSMainConnectionID || !gSLSCopyManagedDisplaySpaces) return nil;
+    SSCGSConnectionID conn = gSLSMainConnectionID();
+    CFArrayRef raw = gSLSCopyManagedDisplaySpaces(conn);
+    if (!raw) return nil;
+    NSArray *arr = CFBridgingRelease(raw);
+    return [arr isKindOfClass:[NSArray class]] ? arr : nil;
+}
+
+static void ssQueryWindowSpace(
+    NSWindow *window,
+    NSString *displayUuid,
+    uint64_t *outSpaceId,
+    NSString *__autoreleasing *outSpaceUuid
+) {
+    if (outSpaceId) *outSpaceId = 0;
+    if (outSpaceUuid) *outSpaceUuid = nil;
+    if (!window || window.windowNumber <= 0) return;
+
+    ssLoadSkyLightSymbols();
+    if (!gSLSMainConnectionID || !gSLSCopySpacesForWindows || !gSLSCopyManagedDisplaySpaces) return;
+    SSCGSConnectionID conn = gSLSMainConnectionID();
+    CFArrayRef winSpacesRaw = gSLSCopySpacesForWindows(conn, 0x7, (__bridge CFArrayRef)@[ @(window.windowNumber) ]);
+    if (!winSpacesRaw) return;
+    NSArray *winSpaces = CFBridgingRelease(winSpacesRaw);
+    if (![winSpaces isKindOfClass:[NSArray class]] || winSpaces.count == 0) return;
+
+    NSArray<NSDictionary *> *displays = ssCopyManagedDisplaySpacesArray();
+    if (displays.count == 0) return;
+
+    uint64_t fallbackId = 0;
+    NSString *fallbackUuid = nil;
+    for (NSNumber *sidNum in winSpaces) {
+        if (![sidNum isKindOfClass:[NSNumber class]]) continue;
+        uint64_t sid = sidNum.unsignedLongLongValue;
+        if (sid == 0) continue;
+        for (NSDictionary *disp in displays) {
+            if (![disp isKindOfClass:[NSDictionary class]]) continue;
+            NSString *dispId = [disp[@"Display Identifier"] isKindOfClass:[NSString class]] ? disp[@"Display Identifier"] : nil;
+            BOOL matchesDisplay = displayUuid.length > 0 && dispId.length > 0 &&
+                                  [dispId caseInsensitiveCompare:displayUuid] == NSOrderedSame;
+            NSArray *spaces = [disp[@"Spaces"] isKindOfClass:[NSArray class]] ? disp[@"Spaces"] : nil;
+            for (NSDictionary *sp in spaces) {
+                if (![sp isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber *typeNum = [sp[@"type"] isKindOfClass:[NSNumber class]] ? sp[@"type"] : nil;
+                if (!typeNum || typeNum.intValue != 0) continue;
+                if (ssSpaceIdFromDict(sp) != sid) continue;
+                NSString *uuid = [sp[@"uuid"] isKindOfClass:[NSString class]] ? sp[@"uuid"] : nil;
+                if (uuid.length == 0) uuid = nil;
+                if (matchesDisplay) {
+                    if (outSpaceId) *outSpaceId = sid;
+                    if (outSpaceUuid) *outSpaceUuid = uuid;
+                    return;
+                }
+                if (fallbackId == 0) {
+                    fallbackId = sid;
+                    fallbackUuid = uuid;
+                }
+            }
+        }
+    }
+    if (fallbackId > 0) {
+        if (outSpaceId) *outSpaceId = fallbackId;
+        if (outSpaceUuid) *outSpaceUuid = fallbackUuid;
+    }
+}
+
+static void ssResolveTargetSpace(
+    NSString *displayUuid,
+    uint64_t savedSpaceId,
+    NSString *savedSpaceUuid,
+    uint64_t *outSpaceId,
+    BOOL *outIsActive
+) {
+    if (outSpaceId) *outSpaceId = 0;
+    if (outIsActive) *outIsActive = YES;
+    if (savedSpaceId == 0 && savedSpaceUuid.length == 0) return;
+
+    NSArray<NSDictionary *> *displays = ssCopyManagedDisplaySpacesArray();
+    if (displays.count == 0) return;
+
+    BOOL hasMatchingDisplay = NO;
+    if (displayUuid.length > 0) {
+        for (NSDictionary *disp in displays) {
+            if (![disp isKindOfClass:[NSDictionary class]]) continue;
+            NSString *dispId = [disp[@"Display Identifier"] isKindOfClass:[NSString class]] ? disp[@"Display Identifier"] : nil;
+            if (dispId.length > 0 && [dispId caseInsensitiveCompare:displayUuid] == NSOrderedSame) {
+                hasMatchingDisplay = YES;
+                break;
+            }
+        }
+    }
+
+    // Pass 1: Match non-empty space_uuid on target display first, then any display.
+    if (savedSpaceUuid.length > 0) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (NSDictionary *disp in displays) {
+                if (![disp isKindOfClass:[NSDictionary class]]) continue;
+                NSString *dispId = [disp[@"Display Identifier"] isKindOfClass:[NSString class]] ? disp[@"Display Identifier"] : nil;
+                BOOL matchesDisplay = displayUuid.length > 0 && dispId.length > 0 &&
+                                      [dispId caseInsensitiveCompare:displayUuid] == NSOrderedSame;
+                if (pass == 0 && !matchesDisplay) continue;
+                if (pass == 1 && matchesDisplay) continue;
+                NSArray *spaces = [disp[@"Spaces"] isKindOfClass:[NSArray class]] ? disp[@"Spaces"] : nil;
+                for (NSDictionary *sp in spaces) {
+                    if (![sp isKindOfClass:[NSDictionary class]]) continue;
+                    NSNumber *typeNum = [sp[@"type"] isKindOfClass:[NSNumber class]] ? sp[@"type"] : nil;
+                    if (!typeNum || typeNum.intValue != 0) continue;
+                    NSString *uuid = [sp[@"uuid"] isKindOfClass:[NSString class]] ? sp[@"uuid"] : nil;
+                    if (uuid.length > 0 && [uuid isEqualToString:savedSpaceUuid]) {
+                        uint64_t sid = ssSpaceIdFromDict(sp);
+                        if (sid > 0) {
+                            uint64_t currentId = ssSpaceIdFromDict(disp[@"Current Space"]);
+                            if (outSpaceId) *outSpaceId = sid;
+                            if (outIsActive) *outIsActive = (sid == currentId);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Match savedSpaceId in target display (or any display when displays share spaces).
+    if (savedSpaceId > 0) {
+        for (NSDictionary *disp in displays) {
+            if (![disp isKindOfClass:[NSDictionary class]]) continue;
+            NSString *dispId = [disp[@"Display Identifier"] isKindOfClass:[NSString class]] ? disp[@"Display Identifier"] : nil;
+            if (hasMatchingDisplay && !(dispId.length > 0 && [dispId caseInsensitiveCompare:displayUuid] == NSOrderedSame)) {
+                continue;
+            }
+            NSArray *spaces = [disp[@"Spaces"] isKindOfClass:[NSArray class]] ? disp[@"Spaces"] : nil;
+            for (NSDictionary *sp in spaces) {
+                if (![sp isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber *typeNum = [sp[@"type"] isKindOfClass:[NSNumber class]] ? sp[@"type"] : nil;
+                if (!typeNum || typeNum.intValue != 0) continue;
+                if (ssSpaceIdFromDict(sp) == savedSpaceId) {
+                    uint64_t currentId = ssSpaceIdFromDict(disp[@"Current Space"]);
+                    if (outSpaceId) *outSpaceId = savedSpaceId;
+                    if (outIsActive) *outIsActive = (savedSpaceId == currentId);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static BOOL ssMoveWindowToManagedSpace(NSWindow *window, uint64_t targetSpaceId) {
+    if (!window || window.windowNumber <= 0 || targetSpaceId == 0) return NO;
+    ssLoadSkyLightSymbols();
+    if (!gSLSMainConnectionID || !gSLSMoveWindowsToManagedSpace) return NO;
+    SSCGSConnectionID conn = gSLSMainConnectionID();
+    gSLSMoveWindowsToManagedSpace(conn, (__bridge CFArrayRef)@[ @(window.windowNumber) ], targetSpaceId);
+    return YES;
+}
+
+static NSRect ssFrameForTargetScreen(NSWindow *window, NSRect contentRect, NSScreen *targetScreen) {
+    NSRect targetFrame = [window frameRectForContentRect:contentRect];
+    if (targetScreen) {
+        NSRect vf = targetScreen.visibleFrame;
+        if (NSMaxY(targetFrame) > NSMaxY(vf)) {
+            if (targetFrame.size.height > vf.size.height) {
+                targetFrame.size.height = vf.size.height;
+            }
+            targetFrame.origin.y = MIN(targetFrame.origin.y, NSMaxY(vf) - targetFrame.size.height);
+            targetFrame.origin.y = MAX(targetFrame.origin.y, NSMinY(vf));
+        }
+    }
+    return targetFrame;
+}
+
+static void ssApplyExactWindowFrame(SSBrowserWindow *window, NSRect targetFrame) {
+    window.bypassFrameConstraint = YES;
+    [window setFrame:targetFrame display:NO];
+    window.bypassFrameConstraint = NO;
+}
+
 static void ssPresentWindow(NSWindow *window) {
     if (gBackgroundSmokeMode) {
         window.alphaValue = 0.0;
         window.ignoresMouseEvents = YES;
-        window.collectionBehavior = NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorStationary;
+        window.collectionBehavior = NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorIgnoresCycle;
         [window orderBack:nil];
     } else {
         [window makeKeyAndOrderFront:nil];
@@ -2642,10 +2946,18 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *vaultEditorDeleteButton;
 @property (nonatomic, strong) SSButton *vaultEditorGenButton;
 @property (nonatomic) BOOL suppressCloseCallback;
+@property (nonatomic) BOOL suppressGeometryCallbacks;
+@property (nonatomic) BOOL restoredOnInactiveSpace;
+@property (nonatomic) BOOL requestedMakeKey;
 
 - (instancetype)initWithWindowId:(uint64_t)winId
                    workspaceUuid:(NSString *)wsUuid
-                            rect:(NSRect)contentRect;
+                            rect:(NSRect)contentRect
+                     displayUuid:(NSString *)displayUuid
+                         spaceId:(uint64_t)spaceId
+                       spaceUuid:(NSString *)spaceUuid
+                         makeKey:(BOOL)makeKey;
+- (void)reportPlacementSyncUI:(BOOL)syncUI scheduleFlush:(BOOL)scheduleFlush;
 - (void)syncWithViewModel:(NSDictionary *)vm;
 - (void)destroyAllWebViews;
 - (void)attachView:(SSWebView *)wv entry:(SSTabWebViewEntry *)entry;
@@ -5295,16 +5607,25 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
 
 - (instancetype)initWithWindowId:(uint64_t)winId
                    workspaceUuid:(NSString *)wsUuid
-                            rect:(NSRect)contentRect {
+                            rect:(NSRect)contentRect
+                     displayUuid:(NSString *)displayUuid
+                         spaceId:(uint64_t)spaceId
+                       spaceUuid:(NSString *)spaceUuid
+                         makeKey:(BOOL)makeKey {
     self = [super init];
     if (self) {
         _windowId = winId;
         _workspaceUuid = [wsUuid copy];
+        _suppressGeometryCallbacks = YES;
+        _requestedMakeKey = makeKey;
+        _restoredOnInactiveSpace = NO;
         _sidebarItemViews = [NSMutableArray array];
         _popupControllers = [NSMutableArray array];
         _liveWebViews = [NSMutableDictionary dictionary];
         _syncedWorkspaces = @[];
         _syncedStacks = @[];
+
+        NSScreen *targetScreen = ssFindTargetScreen(displayUuid, contentRect);
 
         NSWindowStyleMask mask = NSWindowStyleMaskTitled |
                                  NSWindowStyleMaskClosable |
@@ -5318,17 +5639,16 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         _window.releasedWhenClosed = NO;
         _window.contentMinSize = NSMakeSize(800.0, 560.0);
         _window.autorecalculatesKeyViewLoop = NO;
-        _window.delegate = self;
 
         NSRect bounds = NSMakeRect(0.0, 0.0, contentRect.size.width, contentRect.size.height);
         _rootView = [[SSRootContentView alloc] initWithFrame:bounds];
         _rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         __weak SSBrowserWindowController *weakSelf = self;
         _rootView.onResize = ^(NSSize newSize) {
+            (void)newSize;
             SSBrowserWindowController *s = weakSelf;
-            if (!s) return;
-            NSRect wf = s.window.frame;
-            ss_rust_on_window_resized(s.windowId, wf.origin.x, wf.origin.y, newSize.width, newSize.height);
+            if (!s || s.suppressGeometryCallbacks) return;
+            [s reportPlacementSyncUI:YES scheduleFlush:YES];
         };
         _window.contentView = _rootView;
 
@@ -5367,8 +5687,47 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [_rootView addSubview:_overlayBackdrop];
 
         [self setupToolbarAndSidebarControls];
-        [_window setContentSize:contentRect.size];
-        ssPresentWindow(_window);
+
+        NSRect targetFrame = ssFrameForTargetScreen(_window, contentRect, targetScreen);
+        ssApplyExactWindowFrame(_window, targetFrame);
+
+        uint64_t targetSpaceId = 0;
+        BOOL targetSpaceIsActive = YES;
+        ssResolveTargetSpace(displayUuid, spaceId, spaceUuid, &targetSpaceId, &targetSpaceIsActive);
+
+        if (gBackgroundSmokeMode) {
+            _window.alphaValue = 0.0;
+            _window.ignoresMouseEvents = YES;
+            _window.collectionBehavior = NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorIgnoresCycle;
+            [_window orderBack:nil];
+            if (targetSpaceId > 0) {
+                ssMoveWindowToManagedSpace(_window, targetSpaceId);
+                ssApplyExactWindowFrame(_window, targetFrame);
+            }
+        } else if (!makeKey || (targetSpaceId > 0 && !targetSpaceIsActive)) {
+            [_window orderFront:nil];
+            if (targetSpaceId > 0) {
+                ssMoveWindowToManagedSpace(_window, targetSpaceId);
+                if (!targetSpaceIsActive) {
+                    _restoredOnInactiveSpace = YES;
+                }
+            }
+            ssApplyExactWindowFrame(_window, targetFrame);
+        } else {
+            [_window makeKeyAndOrderFront:nil];
+            if (targetSpaceId > 0) {
+                uint64_t currentSpaceId = 0;
+                ssQueryWindowSpace(_window, displayUuid, &currentSpaceId, NULL);
+                if (currentSpaceId != targetSpaceId) {
+                    ssMoveWindowToManagedSpace(_window, targetSpaceId);
+                }
+            }
+            ssApplyExactWindowFrame(_window, targetFrame);
+        }
+
+        [_rootView layoutSubtreeIfNeeded];
+        _window.delegate = self;
+        _suppressGeometryCallbacks = NO;
     }
     return self;
 }
@@ -5719,11 +6078,51 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     ss_rust_on_window_focused(self.windowId);
 }
 
+- (void)reportPlacementSyncUI:(BOOL)syncUI scheduleFlush:(BOOL)scheduleFlush {
+    if (self.suppressGeometryCallbacks || !self.window || self.window.isMiniaturized) {
+        return;
+    }
+    NSRect contentRect = [self.window contentRectForFrameRect:self.window.frame];
+    NSScreen *screen = self.window.screen ?: ssFindTargetScreen(nil, contentRect);
+    NSString *displayUuid = ssDisplayUuidForScreen(screen);
+    BOOL hasScreenRect = (screen != nil);
+    NSRect screenRect = hasScreenRect ? screen.frame : NSZeroRect;
+    uint64_t spaceId = 0;
+    NSString *spaceUuid = nil;
+    ssQueryWindowSpace(self.window, displayUuid, &spaceId, &spaceUuid);
+    SSMacosWindowPlacementEvent event = {
+        .win_id = self.windowId,
+        .x = contentRect.origin.x,
+        .y = contentRect.origin.y,
+        .w = contentRect.size.width,
+        .h = contentRect.size.height,
+        .display_uuid_or_null = displayUuid.UTF8String,
+        .has_screen_rect = hasScreenRect ? true : false,
+        .sx = screenRect.origin.x,
+        .sy = screenRect.origin.y,
+        .sw = screenRect.size.width,
+        .sh = screenRect.size.height,
+        .space_id = spaceId,
+        .space_uuid_or_null = spaceUuid.UTF8String,
+        .sync_ui = syncUI ? true : false,
+        .schedule_flush = scheduleFlush ? true : false,
+    };
+    ss_rust_on_window_placement_changed(&event);
+}
+
 - (void)windowDidMove:(NSNotification *)notification {
     (void)notification;
-    NSRect wf = self.window.frame;
-    NSSize cs = self.rootView.bounds.size;
-    ss_rust_on_window_resized(self.windowId, wf.origin.x, wf.origin.y, cs.width, cs.height);
+    [self reportPlacementSyncUI:NO scheduleFlush:YES];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    (void)notification;
+    [self reportPlacementSyncUI:NO scheduleFlush:YES];
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+    (void)notification;
+    [self reportPlacementSyncUI:YES scheduleFlush:YES];
 }
 
 - (void)destroyAllWebViews {
@@ -8462,9 +8861,48 @@ void ss_macos_teardown_windows(void) {
     [gWindows removeAllObjects];
 }
 
+static void ssSyncAllWindowPlacements(BOOL scheduleFlush) {
+    NSArray<NSNumber *> *ids = [[gWindows allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSNumber *key in ids) {
+        SSBrowserWindowController *ctrl = gWindows[key];
+        if (!ctrl || ctrl.suppressGeometryCallbacks || !ctrl.window || ctrl.window.isMiniaturized) {
+            continue;
+        }
+        [ctrl reportPlacementSyncUI:NO scheduleFlush:scheduleFlush];
+    }
+    if (!gBackgroundSmokeMode && [NSApp.keyWindow isKindOfClass:[SSBrowserWindow class]]) {
+        uint64_t keyId = ((SSBrowserWindow *)NSApp.keyWindow).starstreamWindowId;
+        if (keyId > 0) {
+            if (scheduleFlush) {
+                ss_rust_on_window_focused(keyId);
+            } else {
+                ss_rust_sync_window_focused(keyId);
+            }
+        }
+    }
+}
+
+void ss_macos_sync_all_window_placements(void) {
+    @autoreleasepool {
+        ssSyncAllWindowPlacements(NO);
+    }
+}
+
+static void ssRemovePlacementObserversIfNeeded(void) {
+    if (gScreenParamsObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gScreenParamsObserver];
+        gScreenParamsObserver = nil;
+    }
+    if (gActiveSpaceObserver) {
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gActiveSpaceObserver];
+        gActiveSpaceObserver = nil;
+    }
+}
+
 static void ssTeardownAllWindowsAndObservers(void) {
     SSAppDelegate *prevDelegate = gAppDelegate;
     (void)prevDelegate;
+    ssRemovePlacementObserversIfNeeded();
     ss_macos_teardown_windows();
     ssRemoveAppearanceObserverIfNeeded();
     if (gAppDelegate && [NSApp delegate] == gAppDelegate) {
@@ -8477,6 +8915,27 @@ static BOOL gRuntimeReady;
 static NSMutableArray<NSString *> *gPendingExternalURLs;
 
 void ss_macos_runtime_ready(void) {
+    if (!gBackgroundSmokeMode) {
+        BOOL keyWasInactive = NO;
+        SSBrowserWindowController *activeSpaceFallback = nil;
+        NSArray<NSNumber *> *ids = [[gWindows allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSNumber *key in ids) {
+            SSBrowserWindowController *ctrl = gWindows[key];
+            if (!ctrl) continue;
+            if (ctrl.requestedMakeKey && ctrl.restoredOnInactiveSpace) {
+                keyWasInactive = YES;
+            }
+            if (!ctrl.restoredOnInactiveSpace && ctrl.window.isVisible) {
+                activeSpaceFallback = ctrl;
+            }
+            ctrl.requestedMakeKey = NO;
+            ctrl.restoredOnInactiveSpace = NO;
+        }
+        if (keyWasInactive && activeSpaceFallback &&
+            ![NSApp.keyWindow isKindOfClass:[SSBrowserWindow class]]) {
+            [activeSpaceFallback.window makeKeyAndOrderFront:nil];
+        }
+    }
     gRuntimeReady = YES;
     NSArray *pending = gPendingExternalURLs;
     gPendingExternalURLs = nil;
@@ -8605,6 +9064,7 @@ void ss_macos_request_set_default_browser(void) {
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     gAppLoopRunning = NO;
+    ss_macos_sync_all_window_placements();
     ssTeardownAllWindowsAndObservers();
     [NSFileManager.defaultManager removeItemAtPath:ssPromisedDropsRootDir() error:nil];
     ss_rust_on_app_will_terminate();
@@ -8893,6 +9353,22 @@ bool ss_macos_app_init(void) {
                    options:NSKeyValueObservingOptionNew
                    context:kSSAppearanceKVOContext];
         gObservingAppearance = YES;
+        gScreenParamsObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        ssSyncAllWindowPlacements(YES);
+                    }];
+        gActiveSpaceObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        ssSyncAllWindowPlacements(YES);
+                    }];
         if ([NSApp isRunning]) {
             gAppFinishedLaunching = YES;
         } else if (!gAppFinishedLaunching) {
@@ -9041,15 +9517,133 @@ bool ss_macos_system_is_dark(void) {
     }
 }
 
-void ss_macos_window_create(uint64_t win_id, const char *workspace_uuid, double x, double y, double w, double h) {
+void ss_macos_window_create(
+    uint64_t win_id,
+    const char *workspace_uuid,
+    double x,
+    double y,
+    double w,
+    double h,
+    const char *display_uuid_or_null,
+    uint64_t space_id,
+    const char *space_uuid_or_null,
+    bool make_key
+) {
     @autoreleasepool {
         NSString *wsUuid = [NSString stringWithUTF8String:workspace_uuid ?: ""];
+        NSString *displayUuid = (display_uuid_or_null && *display_uuid_or_null)
+            ? [NSString stringWithUTF8String:display_uuid_or_null]
+            : nil;
+        NSString *spaceUuid = (space_uuid_or_null && *space_uuid_or_null)
+            ? [NSString stringWithUTF8String:space_uuid_or_null]
+            : nil;
         NSRect rect = NSMakeRect(x, y, w, h);
         SSBrowserWindowController *ctrl = [[SSBrowserWindowController alloc]
             initWithWindowId:win_id
                workspaceUuid:wsUuid
-                        rect:rect];
+                        rect:rect
+                 displayUuid:displayUuid
+                     spaceId:space_id
+                   spaceUuid:spaceUuid
+                     makeKey:make_key ? YES : NO];
         gWindows[@(win_id)] = ctrl;
+    }
+}
+
+char *ss_macos_connected_screens_json_copy(void) {
+    @autoreleasepool {
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSScreen *screen in [NSScreen screens]) {
+            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+            NSString *uuid = ssDisplayUuidForScreen(screen);
+            if (uuid.length > 0) {
+                entry[@"display_uuid"] = uuid;
+            }
+            entry[@"frame"] = ssRectToJsonDict(screen.frame);
+            entry[@"visible_frame"] = ssRectToJsonDict(screen.visibleFrame);
+            [list addObject:entry];
+        }
+        return ssCopyJsonObject(list);
+    }
+}
+
+char *ss_macos_managed_display_spaces_json_copy(void) {
+    @autoreleasepool {
+        NSArray<NSDictionary *> *displays = ssCopyManagedDisplaySpacesArray();
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSDictionary *disp in displays) {
+            if (![disp isKindOfClass:[NSDictionary class]]) continue;
+            NSString *dispId = [disp[@"Display Identifier"] isKindOfClass:[NSString class]] ? disp[@"Display Identifier"] : @"";
+            uint64_t currentId = ssSpaceIdFromDict(disp[@"Current Space"]);
+            NSMutableArray *spaceList = [NSMutableArray array];
+            NSArray *spaces = [disp[@"Spaces"] isKindOfClass:[NSArray class]] ? disp[@"Spaces"] : nil;
+            for (NSDictionary *sp in spaces) {
+                if (![sp isKindOfClass:[NSDictionary class]]) continue;
+                uint64_t sid = ssSpaceIdFromDict(sp);
+                int typeVal = [sp[@"type"] isKindOfClass:[NSNumber class]] ? [sp[@"type"] intValue] : -1;
+                NSString *uuid = [sp[@"uuid"] isKindOfClass:[NSString class]] ? sp[@"uuid"] : @"";
+                [spaceList addObject:@{
+                    @"id64": @(sid),
+                    @"type": @(typeVal),
+                    @"uuid": uuid,
+                }];
+            }
+            [out addObject:@{
+                @"display_identifier": dispId,
+                @"current_space_id": @(currentId),
+                @"spaces": spaceList,
+            }];
+        }
+        return ssCopyJsonObject(out);
+    }
+}
+
+char *ss_macos_window_placement_json_copy(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !ctrl.window) return NULL;
+        NSRect contentRect = [ctrl.window contentRectForFrameRect:ctrl.window.frame];
+        NSScreen *screen = ctrl.window.screen ?: ssFindTargetScreen(nil, contentRect);
+        NSString *displayUuid = ssDisplayUuidForScreen(screen);
+        uint64_t spaceId = 0;
+        NSString *spaceUuid = nil;
+        ssQueryWindowSpace(ctrl.window, displayUuid, &spaceId, &spaceUuid);
+        NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+        dict[@"content_rect"] = ssRectToJsonDict(contentRect);
+        if (displayUuid.length > 0) dict[@"display_uuid"] = displayUuid;
+        if (screen) dict[@"screen_rect"] = ssRectToJsonDict(screen.frame);
+        if (spaceId > 0) dict[@"space_id"] = @(spaceId);
+        if (spaceUuid.length > 0) dict[@"space_uuid"] = spaceUuid;
+        return ssCopyJsonObject(dict);
+    }
+}
+
+bool ss_macos_window_set_placement(
+    uint64_t win_id,
+    double x,
+    double y,
+    double w,
+    double h,
+    uint64_t space_id
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !ctrl.window) return false;
+        NSRect contentRect = NSMakeRect(x, y, w, h);
+        NSScreen *targetScreen = ssFindTargetScreen(nil, contentRect);
+        NSRect targetFrame = ssFrameForTargetScreen(ctrl.window, contentRect, targetScreen);
+        BOOL prevSuppress = ctrl.suppressGeometryCallbacks;
+        ctrl.suppressGeometryCallbacks = YES;
+        ssApplyExactWindowFrame(ctrl.window, targetFrame);
+        if (space_id > 0) {
+            ssMoveWindowToManagedSpace(ctrl.window, space_id);
+            ssApplyExactWindowFrame(ctrl.window, targetFrame);
+        }
+        [ctrl.rootView layoutSubtreeIfNeeded];
+        [ctrl.window displayIfNeeded];
+        ctrl.suppressGeometryCallbacks = prevSuppress;
+        [ctrl reportPlacementSyncUI:YES scheduleFlush:YES];
+        return true;
     }
 }
 

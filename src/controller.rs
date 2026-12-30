@@ -36,7 +36,7 @@ use crate::{
         VaultRestoreOutcome, VaultSessionContext, VaultSessionResumeMaterial, VaultSyncSnapshot,
         VaultwardenClient, VaultwardenVault,
     },
-    workspace::{WindowId, WindowRect, WorkspaceRegistry},
+    workspace::{WindowDisplayMeta, WindowId, WindowRect, WorkspaceRegistry},
 };
 
 /// Connection target mode selected in the Bitwarden unlock sheet.
@@ -89,6 +89,8 @@ pub enum PlatformEffect {
         window_id: WindowId,
         workspace_id: Uuid,
         rect: WindowRect,
+        placement: WindowDisplayMeta,
+        make_key: bool,
         initial_tab: Option<RestorePlan>,
     },
     SwitchWindowWorkspace {
@@ -313,6 +315,7 @@ impl Drop for VaultManageSession {
 struct WindowSession {
     live: Option<WindowLiveState>,
     window_rect: WindowRect,
+    placement: WindowDisplayMeta,
     settings_open: bool,
     search_edit: SearchEdit,
     overlay: ActiveOverlay,
@@ -1202,9 +1205,11 @@ impl AppController {
             .open_window_ids()
             .into_iter()
             .filter_map(|w| {
+                let session = self.sessions.get(&w)?;
                 Some(PersistedWindowState {
                     workspace_id: registry.workspace_for_window(w)?,
-                    window_rect: self.sessions.get(&w)?.window_rect,
+                    window_rect: session.window_rect,
+                    placement: session.placement.clone().sanitized(),
                     active_tab_id: self.active_tab_id(w),
                     focused: self.focused_window == Some(w),
                 })
@@ -1403,15 +1408,28 @@ impl AppController {
                 .last_workspace_id
                 .and_then(|id| registry.workspace(id))
                 .unwrap_or(&registry.workspaces()[0]);
-            return self.create_window(ws.id(), ws.window_rect(), WindowStart::Restore(None));
+            let id = ws.id();
+            let rect = ws.window_rect();
+            let placement = ws.display_meta().clone();
+            return self.create_window(id, rect, placement, true, WindowStart::Restore(None));
         }
-        windows.sort_by_key(|w| w.focused);
+        let focus_idx = windows
+            .iter()
+            .rposition(|w| w.focused)
+            .unwrap_or(windows.len() - 1);
+        let focused_window = windows.remove(focus_idx);
+        windows.push(focused_window);
+        let total = windows.len();
         windows
             .into_iter()
-            .flat_map(|w| {
+            .enumerate()
+            .flat_map(|(index, w)| {
+                let make_key = index + 1 == total;
                 self.create_window(
                     w.workspace_id,
                     w.window_rect,
+                    w.placement,
+                    make_key,
                     WindowStart::Restore(w.active_tab_id),
                 )
             })
@@ -1445,7 +1463,9 @@ impl AppController {
             }
             ws.tabs_mut().reset_residency();
             let rect = ws.window_rect();
-            let effects = self.create_window(target, rect, WindowStart::Restore(None));
+            let placement = ws.display_meta().clone();
+            let effects =
+                self.create_window(target, rect, placement, true, WindowStart::Restore(None));
             let Some(id) = self.focused_window else {
                 return Vec::new();
             };
@@ -1467,20 +1487,31 @@ impl AppController {
             .iter()
             .map(|w| self.sessions[w].window_rect)
             .collect();
-        let anchor = anchor_window
-            .and_then(|w| self.sessions.get(&w))
-            .map(|s| s.window_rect);
-        self.create_window(
-            target,
-            WorkspaceRegistry::cascaded_rect_for_new_window(anchor, &rects),
-            WindowStart::Blank,
-        )
+        let anchor_session = anchor_window.and_then(|w| self.sessions.get(&w));
+        let anchor = anchor_session.map(|s| s.window_rect);
+        let placement = anchor_session
+            .map(|s| s.placement.clone())
+            .or_else(|| {
+                registry
+                    .workspace(target)
+                    .map(|ws| ws.display_meta().clone())
+            })
+            .unwrap_or_default()
+            .sanitized();
+        let next_rect = WorkspaceRegistry::cascaded_rect_for_new_window_in_screen(
+            anchor,
+            placement.screen_rect,
+            &rects,
+        );
+        self.create_window(target, next_rect, placement, true, WindowStart::Blank)
     }
 
     fn create_window(
         &mut self,
         workspace_id: Uuid,
         rect: WindowRect,
+        placement: WindowDisplayMeta,
+        make_key: bool,
         start: WindowStart,
     ) -> Vec<PlatformEffect> {
         let window_id = self.alloc_window_id();
@@ -1492,8 +1523,10 @@ impl AppController {
         {
             return Vec::new();
         }
-        self.focused_window = Some(window_id);
-        self.last_workspace = Some(workspace_id);
+        if make_key || self.focused_window.is_none() {
+            self.focused_window = Some(window_id);
+            self.last_workspace = Some(workspace_id);
+        }
         let Some(ws) = self.persisted.registry.workspace_mut(workspace_id) else {
             return Vec::new();
         };
@@ -1508,13 +1541,17 @@ impl AppController {
                 .and_then(|id| ws.tabs().tab(id))
                 .unwrap_or_else(|| ws.tabs().active_tab()),
         };
+        let clean_placement = placement.sanitized();
         let session = self.sessions.entry(window_id).or_default();
         session.window_rect = rect;
+        session.placement = clean_placement.clone();
         session.live = Some(WindowLiveState::new(active));
         let mut effects = vec![PlatformEffect::CreateWindow {
             window_id,
             workspace_id,
             rect,
+            placement: clean_placement,
+            make_key,
             initial_tab: (!blank).then(|| active.restore_plan()),
         }];
         if blank {
@@ -1568,28 +1605,62 @@ impl AppController {
         window_id: WindowId,
         rect: WindowRect,
     ) -> Vec<PlatformEffect> {
+        let existing_placement = self
+            .sessions
+            .get(&window_id)
+            .map_or_default(|session| session.placement.clone());
+        self.sync_window_placement(window_id, rect, existing_placement);
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn sync_window_placement(
+        &mut self,
+        window_id: WindowId,
+        rect: WindowRect,
+        placement: WindowDisplayMeta,
+    ) {
         if let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) {
             let normalized = WindowRect::new(rect.x, rect.y, rect.width, rect.height);
+            let clean_placement = placement.sanitized();
             if let Some(session) = self.sessions.get_mut(&window_id) {
-                self.state_dirty |= session.window_rect != normalized;
+                self.state_dirty |=
+                    session.window_rect != normalized || session.placement != clean_placement;
                 session.window_rect = normalized;
+                session.placement = clean_placement.clone();
             }
-            let changed = self
-                .persisted
-                .registry
-                .workspace(ws_id)
-                .is_some_and(|ws| ws.window_rect() != normalized);
+            let changed = self.persisted.registry.workspace(ws_id).is_some_and(|ws| {
+                ws.window_rect() != normalized || ws.display_meta() != &clean_placement
+            });
             if changed
                 && self
                     .persisted
                     .registry
-                    .set_window_rect(ws_id, normalized)
+                    .set_window_placement(ws_id, normalized, clean_placement)
                     .is_ok()
             {
                 self.state_dirty = true;
             }
         }
-        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn handle_window_placement_changed(
+        &mut self,
+        window_id: WindowId,
+        rect: WindowRect,
+        placement: WindowDisplayMeta,
+        sync_ui: bool,
+    ) -> Vec<PlatformEffect> {
+        let normalized = WindowRect::new(rect.x, rect.y, rect.width, rect.height);
+        let size_changed = self.sessions.get(&window_id).is_some_and(|s| {
+            (s.window_rect.width - normalized.width).abs() > 1e-6
+                || (s.window_rect.height - normalized.height).abs() > 1e-6
+        });
+        self.sync_window_placement(window_id, normalized, placement);
+        if sync_ui || size_changed {
+            vec![PlatformEffect::SyncWindowUi { window_id }]
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn set_search_engine_preset(
@@ -2981,8 +3052,10 @@ impl AppController {
         let active = ws.tabs().active_tab();
         let session = self.sessions.entry(window_id).or_default();
         let rect = session.window_rect;
+        let placement = session.placement.clone();
         *session = WindowSession::default();
         session.window_rect = rect;
+        session.placement = placement.clone();
         session.live = Some(WindowLiveState::new(active));
         if self
             .active_vault_unlock_job
@@ -2993,7 +3066,10 @@ impl AppController {
         }
         let tab_id = active.id;
         let plan = active.restore_plan();
-        let _ = self.persisted.registry.set_window_rect(workspace_id, rect);
+        let _ = self
+            .persisted
+            .registry
+            .set_window_placement(workspace_id, rect, placement);
         vec![
             PlatformEffect::SwitchWindowWorkspace {
                 window_id,
@@ -5418,6 +5494,16 @@ mod tests {
         }
     }
 
+    fn create_restored_window(ctrl: &mut AppController, workspace_id: Uuid) {
+        ctrl.create_window(
+            workspace_id,
+            WindowRect::default(),
+            WindowDisplayMeta::default(),
+            true,
+            WindowStart::Restore(None),
+        );
+    }
+
     #[test]
     fn move_tab_to_workspace_uses_callers_page_and_syncs_all_windows() {
         let dir = tempfile::tempdir().unwrap();
@@ -5434,7 +5520,7 @@ mod tests {
             .registry
             .create_workspace("Personal", None)
             .unwrap();
-        c.create_window(target, WindowRect::default(), WindowStart::Restore(None));
+        create_restored_window(&mut c, target);
         c.open_new_window(Some(dest));
         let other = WindowId(4);
         let before = [dest, other].map(|w| c.active_tab_id(w));
@@ -8333,6 +8419,231 @@ mod tests {
         ctrl.open_new_window(Some(first));
         let rect = ctrl.sessions[&WindowId(3)].window_rect;
         assert_eq!((rect.x, rect.y), (128., 128.));
+    }
+
+    fn sample_meta(
+        display_uuid: &str,
+        screen: WindowRect,
+        space_id: u64,
+        space_uuid: Option<&str>,
+    ) -> WindowDisplayMeta {
+        WindowDisplayMeta {
+            display_uuid: Some(display_uuid.into()),
+            screen_rect: Some(screen),
+            space_id: Some(space_id),
+            space_uuid: space_uuid.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn bootstrap_orders_focused_window_last_and_sets_make_key_only_on_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        ctrl.open_new_window(Some(WindowId(1)));
+        ctrl.open_new_window(Some(WindowId(1)));
+
+        let primary_screen = WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let virtual_screen = WindowRect {
+            x: 0.0,
+            y: -1200.0,
+            width: 1920.0,
+            height: 1200.0,
+        };
+        let meta_primary = sample_meta("DISP-PRIMARY", primary_screen, 1, None);
+        let meta_virtual_s2 = sample_meta("DISP-VIRTUAL", virtual_screen, 14, Some("SPACE-14"));
+        let meta_virtual_s1 = sample_meta("DISP-VIRTUAL", virtual_screen, 13, None);
+
+        ctrl.handle_window_placement_changed(
+            WindowId(1),
+            WindowRect::new(40.0, 80.0, 1000.0, 700.0),
+            meta_primary.clone(),
+            false,
+        );
+        ctrl.handle_window_placement_changed(
+            WindowId(2),
+            WindowRect::new(0.0, -1200.0, 960.0, 1142.0),
+            meta_virtual_s2.clone(),
+            false,
+        );
+        ctrl.handle_window_placement_changed(
+            WindowId(3),
+            WindowRect::new(960.0, -1200.0, 960.0, 1142.0),
+            meta_virtual_s1.clone(),
+            false,
+        );
+        ctrl.handle_window_focused(WindowId(2));
+        assert!(ctrl.flush_dirty_state());
+
+        let mut restored = AppController::load_from_disk(path.clone(), SystemAppearance::Dark);
+        let created: Vec<_> = restored
+            .bootstrap_initial_window()
+            .into_iter()
+            .filter_map(|e| match e {
+                PlatformEffect::CreateWindow {
+                    rect,
+                    placement,
+                    make_key,
+                    ..
+                } => Some((rect, placement, make_key)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(created.len(), 3);
+        assert!(!created[0].2 && !created[1].2 && created[2].2);
+        assert_eq!(created[0].1, meta_primary);
+        assert_eq!(created[1].1, meta_virtual_s1);
+        assert_eq!(created[2].1, meta_virtual_s2);
+        assert_eq!(created[2].0, WindowRect::new(0.0, -1200.0, 960.0, 1142.0));
+
+        // Defensive check: even if all persisted windows have focused=true, only the last gets make_key=true.
+        for w in &mut restored.persisted.open_windows {
+            w.focused = true;
+        }
+        save_state_atomic(&path, &restored.persisted).unwrap();
+        let mut defensive = AppController::load_from_disk(path, SystemAppearance::Dark);
+        let make_keys: Vec<_> = defensive
+            .bootstrap_initial_window()
+            .into_iter()
+            .filter_map(|e| match e {
+                PlatformEffect::CreateWindow { make_key, .. } => Some(make_key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(make_keys, [false, false, true]);
+
+        defensive.handle_window_placement_changed(
+            WindowId(3),
+            WindowRect::new(0.0, -1200.0, 960.0, 1142.0),
+            meta_virtual_s1,
+            false,
+        );
+        assert_eq!(defensive.sessions[&WindowId(3)].placement.space_uuid, None);
+        assert_eq!(
+            defensive.sessions[&WindowId(3)].placement.space_id,
+            Some(13)
+        );
+    }
+
+    #[test]
+    fn open_new_window_inherits_anchor_placement_and_cascades_in_anchor_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let virtual_screen = WindowRect {
+            x: 0.0,
+            y: -1200.0,
+            width: 1920.0,
+            height: 1200.0,
+        };
+        let meta = WindowDisplayMeta {
+            display_uuid: Some("DISP-VIRTUAL".into()),
+            screen_rect: Some(virtual_screen),
+            space_id: Some(15),
+            space_uuid: Some("SPACE-15".into()),
+        };
+        ctrl.handle_window_placement_changed(
+            WindowId(1),
+            WindowRect::new(100.0, -1100.0, 1000.0, 700.0),
+            meta.clone(),
+            false,
+        );
+
+        let effects = ctrl.open_new_window(Some(WindowId(1)));
+        let (rect, placement, make_key) = effects
+            .into_iter()
+            .find_map(|e| match e {
+                PlatformEffect::CreateWindow {
+                    rect,
+                    placement,
+                    make_key,
+                    ..
+                } => Some((rect, placement, make_key)),
+                _ => None,
+            })
+            .expect("expected CreateWindow");
+        assert!(make_key);
+        assert_eq!(placement, meta);
+        assert!(
+            rect.y < 0.0 && rect.y >= virtual_screen.y,
+            "new window must cascade inside virtual display: {rect:?}"
+        );
+        assert_eq!((rect.x, rect.y), (128.0, -1072.0));
+
+        // Closing all windows and bootstrapping again uses Workspace fallback display_meta.
+        ctrl.handle_window_closed(WindowId(2));
+        ctrl.handle_window_closed(WindowId(1));
+        let mut reopened =
+            AppController::load_from_disk(ctrl.state_path.clone(), SystemAppearance::Dark);
+        let fallback_fx = reopened.bootstrap_initial_window();
+        let fallback_meta = fallback_fx
+            .into_iter()
+            .find_map(|e| match e {
+                PlatformEffect::CreateWindow {
+                    placement,
+                    make_key,
+                    ..
+                } => Some((placement, make_key)),
+                _ => None,
+            })
+            .expect("expected fallback CreateWindow");
+        assert_eq!(fallback_meta, (meta, true));
+    }
+
+    #[test]
+    fn switching_workspace_preserves_window_placement_and_updates_target_workspace_display_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let virtual_screen = WindowRect {
+            x: 0.0,
+            y: -1200.0,
+            width: 1920.0,
+            height: 1200.0,
+        };
+        let meta = sample_meta("DISP-VIRTUAL", virtual_screen, 10, Some("SPACE-10"));
+        let rect = WindowRect::new(64.0, -1156.0, 960.0, 720.0);
+        ctrl.handle_window_placement_changed(win, rect, meta.clone(), false);
+
+        ctrl.create_and_open_workspace(win, "Work", None);
+        let work_id = ctrl.persisted.registry.workspace_for_window(win).unwrap();
+        assert_eq!(ctrl.sessions[&win].window_rect, rect);
+        assert_eq!(ctrl.sessions[&win].placement, meta);
+        assert_eq!(
+            ctrl.persisted
+                .registry
+                .workspace(work_id)
+                .unwrap()
+                .display_meta(),
+            &meta
+        );
+
+        let default_id = ctrl.persisted.registry.workspaces()[0].id();
+        ctrl.select_workspace_from_sheet(win, default_id);
+        assert_eq!(ctrl.sessions[&win].window_rect, rect);
+        assert_eq!(ctrl.sessions[&win].placement, meta);
+        assert_eq!(
+            ctrl.persisted
+                .registry
+                .workspace(default_id)
+                .unwrap()
+                .display_meta(),
+            &meta
+        );
+
+        let saved = crate::storage::load_state(&path).unwrap();
+        assert_eq!(saved.open_windows.len(), 1);
+        assert_eq!(saved.open_windows[0].window_rect, rect);
+        assert_eq!(saved.open_windows[0].placement, meta);
     }
 
     #[test]

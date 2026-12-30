@@ -1,7 +1,7 @@
 //! Automated macOS real-window (`NSWindow` + `WKWebView`) UI, isolation, LRU, and autofill harness.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fmt::Write as _,
     fs,
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
@@ -27,26 +27,29 @@ use crate::{
         WindowViewModel,
     },
     macos::{
-        execute_effects, install_runtime, perform_live_verified_autofill, shutdown_runtime_now,
-        ss_macos_app_init, ss_macos_app_teardown, ss_macos_capture_window_png,
-        ss_macos_find_running_app_by_executable, ss_macos_finish_launching_count,
-        ss_macos_has_active_state_flush_timer, ss_macos_is_observing_appearance,
+        connected_screens, execute_effects, install_runtime, perform_live_verified_autofill,
+        shutdown_runtime_now, ss_macos_app_init, ss_macos_app_teardown,
+        ss_macos_capture_window_png, ss_macos_find_running_app_by_executable,
+        ss_macos_finish_launching_count, ss_macos_has_active_state_flush_timer,
+        ss_macos_is_observing_appearance, ss_macos_managed_display_spaces_json_copy,
         ss_macos_nsapp_browser_window_count, ss_macos_open_window_count, ss_macos_pid_is_alive,
         ss_macos_pump_runloop_ms, ss_macos_query_onscreen_window_for_pid,
         ss_macos_query_running_app_by_pid, ss_macos_read_pasteboard_string,
         ss_macos_release_custom_pasteboard, ss_macos_remove_datastore_sync,
         ss_macos_request_terminate_running_app, ss_macos_schedule_state_flush,
-        ss_macos_terminate_and_wait_pid, ss_macos_webview_eval_js_sync,
-        ss_macos_webview_live_url_copy, ss_macos_webview_show_active,
-        ss_macos_webview_spawn_or_restore, ss_macos_webview_test_context_menu_json,
-        ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_create,
+        ss_macos_sync_all_window_placements, ss_macos_terminate_and_wait_pid,
+        ss_macos_webview_eval_js_sync, ss_macos_webview_live_url_copy,
+        ss_macos_webview_show_active, ss_macos_webview_spawn_or_restore,
+        ss_macos_webview_test_context_menu_json, ss_macos_window_active_webview_is_loading,
+        ss_macos_window_close, ss_macos_window_create,
         ss_macos_window_fill_and_submit_vault_unlock, ss_macos_window_focus,
         ss_macos_window_focused_overlay_field_copy,
         ss_macos_window_invoke_stack_context_menu_title,
         ss_macos_window_invoke_tab_context_menu_title,
         ss_macos_window_invoke_workspace_plus_menu_item,
         ss_macos_window_invoke_workspace_select_menu_item, ss_macos_window_live_webview_count,
-        ss_macos_window_perform_close, ss_macos_window_set_content_size,
+        ss_macos_window_perform_close, ss_macos_window_placement_json_copy,
+        ss_macos_window_set_content_size, ss_macos_window_set_placement,
         ss_macos_window_sidebar_scroll_offset_y, ss_macos_window_stack_context_menu_titles_json,
         ss_macos_window_tab_context_menu_titles_json,
         ss_macos_window_workspace_select_menu_titles_json, sync_window_ui_now, take_owned_cstring,
@@ -65,7 +68,7 @@ use crate::{
         VaultSessionResumeMaterial, derive_master_key, derive_master_password_hash,
         encrypt_cose_type7_utf8, encrypt_type2, stretch_master_key,
     },
-    workspace::WindowId,
+    workspace::{ConnectedScreen, WindowId, WindowRect},
 };
 
 const SMOKE_PASTEBOARD_NAME: &str = "io.github.miyabisun.starstream-browser.smoke-verify";
@@ -261,6 +264,19 @@ pub struct FormFileUploadDropMetrics {
 }
 
 #[derive(Debug, Serialize)]
+pub struct WindowRestoreMetrics {
+    pub connected_screen_count: usize,
+    pub distinct_displays_tested: usize,
+    pub negative_coord_display_tested: bool,
+    pub distinct_spaces_tested: usize,
+    pub inactive_space_tested: bool,
+    pub max_position_error_pt: f64,
+    pub max_size_error_pt: f64,
+    pub restored_windows_verified: usize,
+    pub active_spaces_unchanged: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SmokeMetrics {
     frontmost_app_pid: i32,
     final_frontmost_app_pid: i32,
@@ -268,6 +284,7 @@ pub struct SmokeMetrics {
     oauth: OAuthMetrics,
     downloads: DownloadMetrics,
     pub form_file_upload_and_drop: FormFileUploadDropMetrics,
+    pub window_restore: WindowRestoreMetrics,
     forbidden_update_requests: usize,
     pub chrome_height_px: u32,
     pub default_window_chrome_ratio: f64,
@@ -2244,13 +2261,313 @@ fn verify_navigation_errors(window_id: WindowId, env: &mut SmokeEnv) -> Result<(
 }
 
 fn shutdown_smoke_windows() {
-    // SAFETY: Use the normal quit path on the main thread, retaining the app delegate for probes.
-    unsafe { super::ss_macos_teardown_windows() };
+    // SAFETY: Sync live native placements then tear down windows on the main thread, matching quit.
+    unsafe {
+        ss_macos_sync_all_window_placements();
+        super::ss_macos_teardown_windows();
+    };
     shutdown_runtime_now();
     pump_ms(80);
 }
 
-fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
+#[derive(Clone, Debug, Deserialize)]
+struct ManagedSpaceEntry {
+    id64: u64,
+    #[serde(rename = "type")]
+    space_type: i32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ManagedDisplaySpacesEntry {
+    display_identifier: String,
+    current_space_id: u64,
+    #[serde(default)]
+    spaces: Vec<ManagedSpaceEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LiveWindowPlacement {
+    content_rect: WindowRect,
+    #[serde(default)]
+    display_uuid: Option<String>,
+    #[serde(default)]
+    screen_rect: Option<WindowRect>,
+    #[serde(default)]
+    space_id: Option<u64>,
+    #[serde(default)]
+    space_uuid: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TargetWindowPlacement {
+    rect: WindowRect,
+    space_id: u64,
+    uses_negative_coord: bool,
+    uses_inactive_space: bool,
+}
+
+fn managed_display_spaces() -> Vec<ManagedDisplaySpacesEntry> {
+    // SAFETY: Main-thread read of `SLSCopyManagedDisplaySpaces` returning an owned JSON string.
+    let Some(raw) = take_owned_cstring(unsafe { ss_macos_managed_display_spaces_json_copy() })
+    else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn live_window_placement(win: WindowId) -> Result<LiveWindowPlacement, String> {
+    // SAFETY: Main-thread query of live window content rect, display UUID, and Space ID.
+    let raw = take_owned_cstring(unsafe { ss_macos_window_placement_json_copy(win.0) })
+        .ok_or_else(|| format!("missing live native placement for {win}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid placement json for {win}: {e}"))
+}
+
+fn snapshot_active_spaces(displays: &[ManagedDisplaySpacesEntry]) -> BTreeMap<String, u64> {
+    displays
+        .iter()
+        .map(|d| (d.display_identifier.clone(), d.current_space_id))
+        .collect()
+}
+
+fn pick_space_for_display(
+    display_uuid: Option<&str>,
+    displays: &[ManagedDisplaySpacesEntry],
+    prefer_inactive: bool,
+) -> (u64, bool) {
+    let Some(matching) = display_uuid
+        .and_then(|uuid| {
+            displays
+                .iter()
+                .find(|d| d.display_identifier.eq_ignore_ascii_case(uuid))
+        })
+        .or_else(|| (displays.len() == 1).then(|| &displays[0]))
+    else {
+        return (0, false);
+    };
+    if prefer_inactive
+        && let Some(sp) = matching
+            .spaces
+            .iter()
+            .find(|sp| sp.space_type == 0 && sp.id64 > 0 && sp.id64 != matching.current_space_id)
+    {
+        return (sp.id64, true);
+    }
+    let active = matching
+        .spaces
+        .iter()
+        .find(|sp| sp.space_type == 0 && sp.id64 == matching.current_space_id)
+        .map_or(0, |sp| sp.id64);
+    (active, false)
+}
+
+fn rect_on_screen(
+    screen: &ConnectedScreen,
+    offset_x: f64,
+    offset_y: f64,
+    width: f64,
+    height: f64,
+) -> WindowRect {
+    let vf = screen.visible_frame;
+    let max_h = (vf.height - 40.0).max(MIN_WINDOW_HEIGHT);
+    let w = width.min(vf.width).max(MIN_WINDOW_WIDTH);
+    let h = height.min(max_h).max(MIN_WINDOW_HEIGHT);
+    let max_x = (vf.x + vf.width - w).max(vf.x);
+    let max_y = (vf.y + max_h - h).max(vf.y);
+    let x = (vf.x + offset_x).clamp(vf.x, max_x).round();
+    let y = (vf.y + offset_y).clamp(vf.y, max_y).round();
+    WindowRect::new(x, y, w.round(), h.round())
+}
+
+fn plan_multi_display_space_targets(
+    screens: &[ConnectedScreen],
+    displays: &[ManagedDisplaySpacesEntry],
+) -> [TargetWindowPlacement; 3] {
+    let primary = screens.first().cloned().unwrap_or(ConnectedScreen {
+        display_uuid: None,
+        frame: WindowRect::new(0.0, 0.0, 1440.0, 900.0),
+        visible_frame: WindowRect::new(0.0, 60.0, 1440.0, 815.0),
+    });
+    let secondary = screens
+        .iter()
+        .skip(1)
+        .find(|s| s.frame.x < 0.0 || s.frame.y < 0.0)
+        .or_else(|| screens.get(1))
+        .cloned()
+        .unwrap_or_else(|| primary.clone());
+    let tertiary = screens
+        .iter()
+        .skip(1)
+        .find(|s| s.display_uuid != secondary.display_uuid)
+        .cloned()
+        .unwrap_or_else(|| secondary.clone());
+
+    let screen_specs = [
+        (&primary, 48.0, 36.0, 880.0, 600.0),
+        (&secondary, 64.0, 44.0, 900.0, 610.0),
+        (&tertiary, 168.0, 84.0, 920.0, 620.0),
+    ];
+
+    let mut assigned_inactive = false;
+    std::array::from_fn(|idx| {
+        let (scr, ox, oy, w, h) = screen_specs[idx];
+        let rect = rect_on_screen(scr, ox, oy, w, h);
+        let (space_id, is_inactive) =
+            pick_space_for_display(scr.display_uuid.as_deref(), displays, !assigned_inactive);
+        if is_inactive {
+            assigned_inactive = true;
+        }
+        TargetWindowPlacement {
+            rect,
+            space_id,
+            uses_negative_coord: rect.x < 0.0 || rect.y < 0.0,
+            uses_inactive_space: is_inactive,
+        }
+    })
+}
+
+fn verify_restored_window_placements(
+    expected: &[(WindowId, Uuid, TabId, LiveWindowPlacement)],
+    screens_count: usize,
+    targets: &[TargetWindowPlacement; 3],
+    initial_active_spaces: &BTreeMap<String, u64>,
+) -> Result<WindowRestoreMetrics, String> {
+    let mut max_pos_err = 0.0_f64;
+    let mut max_size_err = 0.0_f64;
+    let mut distinct_displays = BTreeSet::new();
+    let mut distinct_spaces = BTreeSet::new();
+
+    for (w, workspace, tab, want) in expected {
+        check_binding(*w, *workspace, 3)?;
+        let uuid = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
+        // SAFETY: Valid CString on main thread.
+        let shown = unsafe { super::ss_macos_window_shows_tab(w.0, uuid.as_ptr()) };
+        if !shown || active_tab_of(*w)? != *tab {
+            return Err(format!("restored native window {w} has the wrong tab"));
+        }
+        let got = live_window_placement(*w)?;
+        let dx = (got.content_rect.x - want.content_rect.x).abs();
+        let dy = (got.content_rect.y - want.content_rect.y).abs();
+        let dw = (got.content_rect.width - want.content_rect.width).abs();
+        let dh = (got.content_rect.height - want.content_rect.height).abs();
+        max_pos_err = max_pos_err.max(dx).max(dy);
+        max_size_err = max_size_err.max(dw).max(dh);
+        if dx > 0.5 || dy > 0.5 || dw > 0.5 || dh > 0.5 {
+            return Err(format!(
+                "restored window {w} rect mismatch: want {:?}, got {:?}",
+                want.content_rect, got.content_rect
+            ));
+        }
+        if want.display_uuid.is_some() && got.display_uuid != want.display_uuid {
+            return Err(format!(
+                "restored window {w} display mismatch: want {:?}, got {:?}",
+                want.display_uuid, got.display_uuid
+            ));
+        }
+        if want.screen_rect.is_some() && got.screen_rect != want.screen_rect {
+            return Err(format!(
+                "restored window {w} screen_rect mismatch: want {:?}, got {:?}",
+                want.screen_rect, got.screen_rect
+            ));
+        }
+        if want.space_id.is_some() && got.space_id != want.space_id {
+            return Err(format!(
+                "restored window {w} space mismatch: want {:?}, got {:?}",
+                want.space_id, got.space_id
+            ));
+        }
+        if want.space_uuid.is_some() && got.space_uuid != want.space_uuid {
+            return Err(format!(
+                "restored window {w} space_uuid mismatch: want {:?}, got {:?}",
+                want.space_uuid, got.space_uuid
+            ));
+        }
+        if let Some(d) = &got.display_uuid {
+            distinct_displays.insert(d.clone());
+        }
+        if let Some(s) = got.space_id {
+            distinct_spaces.insert(s);
+        }
+    }
+
+    let final_active_spaces = snapshot_active_spaces(&managed_display_spaces());
+    if &final_active_spaces != initial_active_spaces {
+        return Err(format!(
+            "active spaces changed during restore test: before={initial_active_spaces:?}, after={final_active_spaces:?}"
+        ));
+    }
+
+    Ok(WindowRestoreMetrics {
+        connected_screen_count: screens_count,
+        distinct_displays_tested: distinct_displays.len(),
+        negative_coord_display_tested: targets.iter().any(|t| t.uses_negative_coord),
+        distinct_spaces_tested: distinct_spaces.len(),
+        inactive_space_tested: targets.iter().any(|t| t.uses_inactive_space),
+        max_position_error_pt: max_pos_err,
+        max_size_error_pt: max_size_err,
+        restored_windows_verified: expected.len(),
+        active_spaces_unchanged: true,
+    })
+}
+
+fn apply_and_verify_setup_placements(
+    windows: [WindowId; 3],
+    targets: &[TargetWindowPlacement; 3],
+) -> Result<[LiveWindowPlacement; 3], String> {
+    for (w, target) in windows.iter().zip(targets.iter()) {
+        // SAFETY: Move and optionally assign Space on a background smoke window on main thread.
+        let ok = unsafe {
+            ss_macos_window_set_placement(
+                w.0,
+                target.rect.x,
+                target.rect.y,
+                target.rect.width,
+                target.rect.height,
+                target.space_id,
+            )
+        };
+        if !ok {
+            return Err(format!("failed to set placement for {w}"));
+        }
+    }
+    pump_ms(120);
+    // SAFETY: Batch-sync live native placements before flushing.
+    unsafe { ss_macos_sync_all_window_placements() };
+    let placed = [
+        live_window_placement(windows[0])?,
+        live_window_placement(windows[1])?,
+        live_window_placement(windows[2])?,
+    ];
+    for (idx, (actual, target)) in placed.iter().zip(targets.iter()).enumerate() {
+        if (actual.content_rect.x - target.rect.x).abs() > 0.5
+            || (actual.content_rect.y - target.rect.y).abs() > 0.5
+            || (actual.content_rect.width - target.rect.width).abs() > 0.5
+            || (actual.content_rect.height - target.rect.height).abs() > 0.5
+        {
+            return Err(format!(
+                "setup window {} did not settle at target rect: want {:?}, got {:?}",
+                idx + 1,
+                target.rect,
+                actual.content_rect
+            ));
+        }
+        if target.space_id > 0 && actual.space_id != Some(target.space_id) {
+            return Err(format!(
+                "setup window {} did not move to target space {}: got {:?}",
+                idx + 1,
+                target.space_id,
+                actual.space_id
+            ));
+        }
+    }
+    Ok(placed)
+}
+
+fn verify_window_restart(env: &mut SmokeEnv) -> Result<WindowRestoreMetrics, String> {
+    let initial_screens = connected_screens();
+    let initial_displays = managed_display_spaces();
+    let initial_active_spaces = snapshot_active_spaces(&initial_displays);
+    let targets = plan_multi_display_space_targets(&initial_screens, &initial_displays);
+
     let path = env.temp_dir.join("window-restart.json");
     let ctrl = AppController::new_in_memory(path.clone(), SystemAppearance::Dark);
     install_runtime(ctrl, Some(env.pb_cstr.clone()), true);
@@ -2277,10 +2594,8 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
     if shared == other || tabs[0] == tabs[1] {
         return Err("invalid multi-window restart fixture".into());
     }
-    for (w, width) in [(first, 880.), (second, 900.), (third, 920.)] {
-        // SAFETY: Resize each background window on the main thread.
-        unsafe { ss_macos_window_set_content_size(w.0, width, 600.) };
-    }
+
+    let pre_restart = apply_and_verify_setup_placements([first, second, third], &targets)?;
     with_controller_mut(AppController::flush_pending_save).ok_or("missing runtime")??;
     // Simulate key-window notifications without activating the application.
     super::ss_rust_on_window_focused(second.0);
@@ -2295,6 +2610,7 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
     }
     super::ss_rust_on_window_focused(first.0);
     shutdown_smoke_windows();
+
     let cold = [
         format!("{}/login?cold=1", env.origin_a),
         format!("{}/login?cold=2", env.origin_a),
@@ -2305,33 +2621,25 @@ fn verify_window_restart(env: &mut SmokeEnv) -> Result<(), String> {
     execute_effects(
         with_controller_mut(AppController::bootstrap_initial_window).unwrap_or_default(),
     );
-    for (w, workspace, tab, width) in [
-        (first, shared, tabs[1], 900.0_f64),
-        (second, other, tabs[2], 920.),
-        (third, shared, tabs[0], 880.),
-    ] {
-        check_binding(w, workspace, 3)?;
-        let uuid = CString::new(tab.to_string()).map_err(|e| e.to_string())?;
-        let (mut actual_width, mut height) = (0., 0.);
-        // SAFETY: The UUID and output pointers remain valid for the main-thread queries.
-        let shown = unsafe {
-            super::ss_macos_window_get_content_size(w.0, &raw mut actual_width, &raw mut height);
-            super::ss_macos_window_shows_tab(w.0, uuid.as_ptr())
-        };
-        if !shown
-            || active_tab_of(w)? != tab
-            || (actual_width - width).abs() > 0.5
-            || (height - 600.).abs() > 0.5
-        {
-            return Err(format!(
-                "restored native window {w} has the wrong tab or size"
-            ));
-        }
-    }
+    pump_ms(120);
+
+    let expected = [
+        (first, shared, tabs[1], pre_restart[1].clone()),
+        (second, other, tabs[2], pre_restart[2].clone()),
+        (third, shared, tabs[0], pre_restart[0].clone()),
+    ];
+    let restore_metrics = verify_restored_window_placements(
+        &expected,
+        initial_screens.len(),
+        &targets,
+        &initial_active_spaces,
+    )?;
+
     // SAFETY: The restored windows are ready for queued main-thread delegate callbacks.
     unsafe { super::ss_macos_runtime_ready() };
     verify_external_batch(third, &cold)?;
-    verify_live_links(env, second, other)
+    verify_live_links(env, second, other)?;
+    Ok(restore_metrics)
 }
 
 unsafe extern "C" {
@@ -2738,7 +3046,7 @@ fn execute_smoke_phases(
     let forbidden_update_requests = phase_update(win_work, env)?;
 
     shutdown_smoke_windows();
-    verify_window_restart(env)?;
+    let window_restore = verify_window_restart(env)?;
     shutdown_smoke_windows();
     let app_launch = phase_verify_packaged_and_bare_launch(env)?;
 
@@ -2749,6 +3057,7 @@ fn execute_smoke_phases(
         oauth,
         downloads,
         form_file_upload_and_drop,
+        window_restore,
         forbidden_update_requests,
         chrome_height_px: MAX_CHROME_HEIGHT_PX,
         default_window_chrome_ratio: f64::from(MAX_CHROME_HEIGHT_PX) / DEFAULT_WINDOW_HEIGHT,
@@ -6440,6 +6749,10 @@ fn phase_verify_reinit_safety() -> Result<(ReinitSafetyMetrics, Uuid), String> {
             80.0,
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            false,
         );
         ss_macos_webview_spawn_or_restore(
             REINIT_PROBE_WIN_ID,

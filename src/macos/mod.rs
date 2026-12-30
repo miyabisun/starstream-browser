@@ -34,7 +34,9 @@ use crate::{
     updater::{BASE, Release, Staged, Updater, UpdaterError},
     url_input::{SearchEnginePreset, WebOrigin, sanitize_navigable_url},
     vaultwarden::{SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault},
-    workspace::{WindowId, WindowRect},
+    workspace::{
+        ConnectedScreen, WindowDisplayMeta, WindowId, WindowRect, resolve_restored_window_rect,
+    },
 };
 
 const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
@@ -141,7 +143,23 @@ unsafe extern "C" {
         y: f64,
         w: f64,
         h: f64,
+        display_uuid_or_null: *const c_char,
+        space_id: u64,
+        space_uuid_or_null: *const c_char,
+        make_key: bool,
     );
+    pub(crate) fn ss_macos_sync_all_window_placements();
+    pub(crate) fn ss_macos_connected_screens_json_copy() -> *mut c_char;
+    pub(crate) fn ss_macos_managed_display_spaces_json_copy() -> *mut c_char;
+    pub(crate) fn ss_macos_window_placement_json_copy(win_id: u64) -> *mut c_char;
+    pub(crate) fn ss_macos_window_set_placement(
+        win_id: u64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        space_id: u64,
+    ) -> bool;
     pub(crate) fn ss_macos_window_focus(win_id: u64);
     pub(crate) fn ss_macos_window_close(win_id: u64);
     pub(crate) fn ss_macos_window_perform_close(win_id: u64);
@@ -485,7 +503,20 @@ pub(crate) fn clear_runtime() {
     });
 }
 
+pub(crate) fn connected_screens() -> Vec<ConnectedScreen> {
+    // SAFETY: Main-thread read of `[NSScreen screens]` returning an owned JSON CString.
+    let Some(raw) = take_owned_cstring(unsafe { ss_macos_connected_screens_json_copy() }) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
 pub(crate) fn shutdown_runtime_now() {
+    // SAFETY: Main-thread read of the live window registry count.
+    if unsafe { ss_macos_open_window_count() } > 0 {
+        // SAFETY: Sync live native window frames and spaces before flushing state on shutdown.
+        unsafe { ss_macos_sync_all_window_placements() };
+    }
     let _ = with_controller_mut(|ctrl| {
         let _ = ctrl.flush_dirty_state();
     });
@@ -650,8 +681,17 @@ fn execute_single_effect(effect: PlatformEffect) -> Result<(), String> {
             window_id,
             workspace_id,
             rect,
+            placement,
+            make_key,
             initial_tab,
-        } => execute_create_window(window_id, workspace_id, rect, initial_tab),
+        } => execute_create_window(
+            window_id,
+            workspace_id,
+            rect,
+            &placement,
+            make_key,
+            initial_tab,
+        ),
         PlatformEffect::SwitchWindowWorkspace {
             window_id,
             workspace_id,
@@ -722,18 +762,29 @@ fn execute_create_window(
     window_id: WindowId,
     workspace_id: Uuid,
     rect: WindowRect,
+    placement: &WindowDisplayMeta,
+    make_key: bool,
     initial_tab: Option<crate::tabs::RestorePlan>,
 ) {
+    let screens = connected_screens();
+    let resolved = resolve_restored_window_rect(rect, placement, &screens);
     let ws_c = to_cstring_lossy(&workspace_id.to_string());
+    let display_c = placement.display_uuid.as_deref().map(to_cstring_lossy);
+    let space_c = placement.space_uuid.as_deref().map(to_cstring_lossy);
+    let space_id = placement.space_id.unwrap_or(0);
     // SAFETY: Main thread call creating an `SSBrowserWindowController` for `window_id`.
     unsafe {
         ss_macos_window_create(
             window_id.0,
             ws_c.as_ptr(),
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
+            resolved.x,
+            resolved.y,
+            resolved.width,
+            resolved.height,
+            display_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            space_id,
+            space_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            make_key,
         );
     }
     if let Some(plan) = initial_tab {
@@ -1076,6 +1127,11 @@ pub extern "C" fn ss_rust_on_window_focused(win_id: u64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_sync_window_focused(win_id: u64) {
+    with_controller_mut(|ctrl| ctrl.handle_window_focused(WindowId(win_id)));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_on_window_closed(win_id: u64) {
     let effects =
         with_controller_mut(|ctrl| ctrl.handle_window_closed(WindowId(win_id))).unwrap_or_default();
@@ -1090,6 +1146,71 @@ pub extern "C" fn ss_rust_on_window_resized(win_id: u64, x: f64, y: f64, w: f64,
     .unwrap_or_default();
     execute_effects(effects);
     schedule_state_flush_if_dirty();
+}
+
+#[repr(C)]
+pub struct MacosWindowPlacementEvent {
+    pub win_id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub display_uuid_or_null: *const c_char,
+    pub has_screen_rect: bool,
+    pub sx: f64,
+    pub sy: f64,
+    pub sw: f64,
+    pub sh: f64,
+    pub space_id: u64,
+    pub space_uuid_or_null: *const c_char,
+    pub sync_ui: bool,
+    pub schedule_flush: bool,
+}
+
+/// Handles a native macOS window placement event reported by `bridge.m`.
+///
+/// # Safety
+///
+/// When non-null, `event` must point to a valid, initialized `MacosWindowPlacementEvent` whose
+/// string pointers remain valid NUL-terminated C strings for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_on_window_placement_changed(
+    event: *const MacosWindowPlacementEvent,
+) {
+    if event.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid pointer to a live stack-allocated `SSMacosWindowPlacementEvent`
+    // for the duration of this synchronous main-thread callback.
+    let ev = unsafe { &*event };
+    let placement = WindowDisplayMeta {
+        display_uuid: cstr_to_str(ev.display_uuid_or_null).map(str::to_owned),
+        screen_rect: ev.has_screen_rect.then_some(WindowRect {
+            x: ev.sx,
+            y: ev.sy,
+            width: ev.sw,
+            height: ev.sh,
+        }),
+        space_id: (ev.space_id > 0).then_some(ev.space_id),
+        space_uuid: cstr_to_str(ev.space_uuid_or_null).map(str::to_owned),
+    }
+    .sanitized();
+    let rect = WindowRect::new(ev.x, ev.y, ev.w, ev.h);
+    let effects = with_controller_mut(|ctrl| {
+        if ev.sync_ui {
+            ctrl.handle_window_placement_changed(WindowId(ev.win_id), rect, placement, true)
+        } else {
+            ctrl.sync_window_placement(WindowId(ev.win_id), rect, placement);
+            Vec::new()
+        }
+    })
+    .unwrap_or_default();
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    if ev.schedule_flush {
+        schedule_state_flush_if_dirty();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2498,6 +2619,8 @@ fn start_update(install: bool) {
 }
 
 fn restart(prepared: Staged) -> Result<(), String> {
+    // SAFETY: Capture the latest native window coordinates, displays, and Spaces before saving.
+    unsafe { ss_macos_sync_all_window_placements() };
     let restart_args = with_controller_mut(|c| {
         c.flush_pending_save()?;
         c.restart_cli_args()
