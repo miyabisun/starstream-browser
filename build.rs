@@ -2,11 +2,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/macos/bridge.m");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    if target_os != "macos" {
         // Reference `cc::Build` on non-macOS hosts so Cargo's unused-dependency lint stays clean.
         let _ = cc::Build::new();
         return;
     }
+
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libstarstream_core.dylib");
 
     let mut build = cc::Build::new();
     build

@@ -149,6 +149,7 @@ extern char *ss_rust_set_share_endpoint(const char *);
 extern void ss_rust_share_page(uint64_t, const char *, const char *, const char *);
 extern void ss_rust_share_link(uint64_t, const char *, const char *, const char *);
 extern void ss_rust_update_ready(void);
+extern const char *starstream_core_version_cstr(void);
 extern void ss_rust_on_app_will_terminate(void);
 extern void ss_rust_on_flush_dirty_state(void);
 extern void ss_rust_on_vault_unlock_job_ready(uint64_t job_id);
@@ -8609,6 +8610,19 @@ void ss_macos_request_set_default_browser(void) {
     ss_rust_on_app_will_terminate();
 }
 
+- (void)menuAboutStarstream:(id)sender {
+    (void)sender;
+    const char *raw = starstream_core_version_cstr();
+    NSString *ver = raw ? [NSString stringWithUTF8String:raw] : @"";
+    NSDictionary<NSAboutPanelOptionKey, id> *options = ver.length
+        ? @{
+            NSAboutPanelOptionApplicationVersion: ver,
+            NSAboutPanelOptionVersion: ver,
+        }
+        : @{};
+    [NSApp orderFrontStandardAboutPanelWithOptions:options];
+}
+
 - (void)menuNewWindow:(id)sender {
     (void)sender;
     ss_rust_on_new_window(ssCurrentTargetWindowId());
@@ -8733,7 +8747,10 @@ static void ssBuildMainMenu(SSAppDelegate *target) {
     // 1. Application Menu
     NSMenuItem *appRoot = [[NSMenuItem alloc] initWithTitle:@"Starstream" action:nil keyEquivalent:@""];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Starstream"];
-    [appMenu addItemWithTitle:@"Starstream について" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    NSMenuItem *aboutItem = [appMenu addItemWithTitle:@"Starstream について"
+                                               action:@selector(menuAboutStarstream:)
+                                        keyEquivalent:@""];
+    aboutItem.target = target;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Starstream を隠す" action:@selector(hide:) keyEquivalent:@"h"];
     NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"ほかを隠す" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];

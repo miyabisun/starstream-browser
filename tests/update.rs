@@ -101,3 +101,104 @@ fn check_and_stage_on_loopback() {
     );
     server.join().expect("server");
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn app_bundle_stages_core_dylib_without_modifying_app() {
+    use sha2::{Digest, Sha256};
+    use starstream_browser::runtime_loader;
+
+    let socket = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!(
+        "http://{}/miyabisun/starstream-browser",
+        socket.local_addr().expect("addr")
+    );
+    let payload = b"fake-core-dylib-payload";
+    let digest = hex_digest(&Sha256::digest(payload));
+    let digest_for_server = digest.clone();
+    let server = std::thread::spawn(move || {
+        for index in 0..4 {
+            let (mut stream, _) = socket.accept().expect("accept");
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            while reader.read_line(&mut req).expect("request") > 2 {}
+            let path = match index {
+                0 | 2 => format!("/download/v9.9.0/{CORE_ASSET}.sha256"),
+                _ => format!("/download/v9.9.0/{CORE_ASSET}"),
+            };
+            assert!(
+                req.starts_with(&format!(
+                    "GET /miyabisun/starstream-browser/releases{path} HTTP/"
+                )),
+                "unexpected app bundle update request: {req}"
+            );
+            let body: Vec<u8> = match index {
+                0 => format!("{}  {CORE_ASSET}\n", "0".repeat(64)).into_bytes(),
+                2 => format!("{digest_for_server}  {CORE_ASSET}\n").into_bytes(),
+                _ => payload.to_vec(),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .expect("header");
+            stream.write_all(&body).expect("body");
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("dir");
+    let app = dir.path().join("Starstream.app");
+    let launcher = app.join("Contents/MacOS/starstream-browser");
+    fs::create_dir_all(app.join("Contents/MacOS")).expect("app dirs");
+    fs::write(&launcher, b"immutable-launcher").expect("launcher");
+    let runtime_dir = dir.path().join("runtime");
+
+    let client = Updater::new(&base).expect("client");
+    assert!(
+        matches!(
+            client.stage_with_runtime_dir(&launcher, "v9.9.0", &runtime_dir),
+            Err(UpdaterError::ChecksumMismatch)
+        ),
+        "reject corrupted core dylib"
+    );
+    assert!(
+        !runtime_dir.join(runtime_loader::MANIFEST_FILENAME).exists(),
+        "no active manifest after failed checksum"
+    );
+
+    let staged = client
+        .stage_with_runtime_dir(&launcher, "v9.9.0", &runtime_dir)
+        .expect("stage core dylib");
+    assert_eq!(
+        fs::read(&launcher).expect("launcher bytes"),
+        b"immutable-launcher",
+        "Starstream.app launcher untouched"
+    );
+    assert_eq!(
+        fs::read(staged.path()).expect("staged dylib bytes"),
+        payload,
+        "core dylib placed under versions/9.9.0"
+    );
+    let staged_manifest = staged.staged_manifest_path().expect("staged manifest path");
+    let manifest = runtime_loader::RuntimeManifest::parse(
+        &fs::read_to_string(staged_manifest).expect("read staged manifest"),
+    )
+    .expect("valid staged manifest");
+    assert_eq!(manifest.version, "9.9.0", "manifest version");
+    assert_eq!(manifest.sha256, digest, "manifest sha256");
+
+    // Activating staged manifest makes runtime_loader select the new core over older bundled core.
+    fs::rename(
+        staged_manifest,
+        runtime_dir.join(runtime_loader::MANIFEST_FILENAME),
+    )
+    .expect("activate manifest");
+    let bundled = app.join("Contents/Frameworks/libstarstream_core.dylib");
+    let candidates = runtime_loader::select_core_candidates(&runtime_dir, "0.1.16", &bundled);
+    assert_eq!(candidates.len(), 2, "external core selected first");
+    assert!(candidates[0].is_external, "first candidate is external");
+    assert_eq!(candidates[0].path, staged.path(), "points to staged dylib");
+
+    server.join().expect("server");
+}

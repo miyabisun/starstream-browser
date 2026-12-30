@@ -6583,11 +6583,65 @@ fn run_checked_cmd(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+fn sign_and_verify_two_stage_bundle(
+    temp_dir: &Path,
+    app_bundle: &Path,
+    app_exe: &Path,
+    bundled_core: &Path,
+) -> Result<(), String> {
+    let bundled_core_str = bundled_core.to_str().ok_or("non-UTF-8 bundled_core path")?;
+    let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle path")?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--force", "--sign", "-", bundled_core_str],
+    )?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--strict", bundled_core_str],
+    )?;
+    let _ = run_checked_cmd("/usr/bin/codesign", &["--force", "--sign", "-", bundle_str])?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", bundle_str],
+    )?;
+
+    let empty_runtime = temp_dir.join("bundled-check-runtime");
+    crate::runtime_loader::ensure_secure_dir(&empty_runtime)
+        .map_err(|e| format!("create empty runtime dir failed: {e}"))?;
+    let ver_out = Command::new(app_exe)
+        .arg("--version")
+        .env(crate::runtime_loader::RUNTIME_DIR_ENV, &empty_runtime)
+        .output()
+        .map_err(|e| format!("run bundled launcher --version failed: {e}"))?;
+    let expected_ver = format!("starstream-browser {}\n", crate::version());
+    if !ver_out.status.success() || ver_out.stdout != expected_ver.as_bytes() {
+        return Err(format!(
+            "bundled two-stage launcher --version failed: status={} stdout={:?} stderr={:?}",
+            ver_out.status,
+            String::from_utf8_lossy(&ver_out.stdout),
+            String::from_utf8_lossy(&ver_out.stderr),
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_packaged_bundle_and_bare_binary(
     temp_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("resolve current_exe failed: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or("current_exe has no parent directory")?;
+    let launcher_src = exe_dir.join("starstream-launcher");
+    let core_dylib_src = exe_dir.join("libstarstream_browser.dylib");
+    if !launcher_src.is_file() || !core_dylib_src.is_file() {
+        return Err(format!(
+            "missing two-stage build artifacts in {} (expected starstream-launcher and libstarstream_browser.dylib; run `cargo build --locked`)",
+            exe_dir.display()
+        ));
+    }
+
     let bare_dir = temp_dir.join("bare-launch");
     fs::create_dir_all(&bare_dir).map_err(|e| format!("create bare_dir failed: {e}"))?;
     let bare_bin = bare_dir.join("starstream-browser");
@@ -6601,11 +6655,19 @@ fn prepare_packaged_bundle_and_bare_binary(
 
     let app_bundle = temp_dir.join("Starstream.app");
     let macos_dir = app_bundle.join("Contents").join("MacOS");
+    let frameworks_dir = app_bundle.join("Contents").join("Frameworks");
     fs::create_dir_all(&macos_dir).map_err(|e| format!("create Contents/MacOS failed: {e}"))?;
+    fs::create_dir_all(&frameworks_dir)
+        .map_err(|e| format!("create Contents/Frameworks failed: {e}"))?;
     let app_exe = macos_dir.join("starstream-browser");
-    fs::copy(&bare_bin, &app_exe).map_err(|e| format!("copy app_exe failed: {e}"))?;
+    fs::copy(&launcher_src, &app_exe).map_err(|e| format!("copy app_exe failed: {e}"))?;
     fs::set_permissions(&app_exe, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod app_exe failed: {e}"))?;
+    let bundled_core = frameworks_dir.join(crate::runtime_loader::CORE_DYLIB_NAME);
+    fs::copy(&core_dylib_src, &bundled_core)
+        .map_err(|e| format!("copy bundled core dylib failed: {e}"))?;
+    fs::set_permissions(&bundled_core, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod bundled core dylib failed: {e}"))?;
 
     let plist_bytes = run_checked_cmd(bare_str, &["--print-info-plist"])?;
     let plist_path = app_bundle.join("Contents").join("Info.plist");
@@ -6641,15 +6703,7 @@ fn prepare_packaged_bundle_and_bare_binary(
             return Err(format!("invalid Info.plist array for {key}"));
         }
     }
-    let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle path")?;
-    let _ = run_checked_cmd(
-        "/usr/bin/codesign",
-        &["--force", "--deep", "--sign", "-", bundle_str],
-    )?;
-    let _ = run_checked_cmd(
-        "/usr/bin/codesign",
-        &["--verify", "--deep", "--strict", bundle_str],
-    )?;
+    sign_and_verify_two_stage_bundle(temp_dir, &app_bundle, &app_exe, &bundled_core)?;
 
     Ok((app_bundle, app_exe, bare_bin))
 }
@@ -6713,6 +6767,9 @@ fn verify_open_a_app_bundle_launch(
     let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle")?;
     let state_str = state_path.to_str().ok_or("non-UTF-8 state_path")?;
     let png_str = png_path.to_str().ok_or("non-UTF-8 png_path")?;
+    let isolated_runtime = env.temp_dir.join("launch-app-bundle-runtime");
+    crate::runtime_loader::ensure_secure_dir(&isolated_runtime)
+        .map_err(|e| format!("create launch runtime dir: {e}"))?;
     let _ = run_checked_cmd(
         "/usr/bin/open",
         &[
@@ -6723,6 +6780,12 @@ fn verify_open_a_app_bundle_launch(
             bundle_str,
             "--env",
             &format!("STARSTREAM_KEYCHAIN_FILE={}", env.keychain.path),
+            "--env",
+            &format!(
+                "{}={}",
+                crate::runtime_loader::RUNTIME_DIR_ENV,
+                isolated_runtime.display()
+            ),
             "--args",
             "--smoke-background",
             "--state",
@@ -7056,6 +7119,7 @@ fn run_headless_probe_with_timeout(
     policy: &str,
     exe: &Path,
     state_path: &Path,
+    runtime_dir: &Path,
     timeout: Duration,
     label: &str,
 ) -> Result<(Option<i32>, String), String> {
@@ -7064,6 +7128,7 @@ fn run_headless_probe_with_timeout(
         .arg(exe)
         .env_remove("STARSTREAM_KEYCHAIN_SERVICE")
         .env_remove("STARSTREAM_KEYCHAIN_FILE")
+        .env(crate::runtime_loader::RUNTIME_DIR_ENV, runtime_dir)
         .env("STARSTREAM_SMOKE_BACKGROUND", "1")
         .arg("--smoke-background")
         .arg("--state")
@@ -7122,11 +7187,16 @@ fn verify_headless_rejection_guard(
     let bundled_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active"))"#;
     let bare_policy = r#"(version 1)(allow default)(deny mach-lookup (global-name "com.apple.windowserver.active") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.mapdb"))"#;
 
+    let isolated_runtime = temp_dir.join("headless-empty-runtime");
+    crate::runtime_loader::ensure_secure_dir(&isolated_runtime)
+        .map_err(|e| format!("create headless runtime dir: {e}"))?;
+
     let bundled_state = temp_dir.join("headless-bundled-state.json");
     let (bundled_code, bundled_stderr) = run_headless_probe_with_timeout(
         bundled_policy,
         app_exe,
         &bundled_state,
+        &isolated_runtime,
         HEADLESS_PROBE_TIMEOUT,
         "headless bundled check",
     )?;
@@ -7143,6 +7213,7 @@ fn verify_headless_rejection_guard(
         bare_policy,
         bare_bin,
         &bare_state,
+        &isolated_runtime,
         HEADLESS_PROBE_TIMEOUT,
         "headless bare check",
     )?;
@@ -7178,7 +7249,7 @@ fn phase_verify_packaged_and_bare_launch(
     })
 }
 
-fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServerHandle, String> {
+fn update_server(dylib: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServerHandle, String> {
     use sha2::{Digest, Sha256};
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let handle = LoopbackServerHandle {
@@ -7194,8 +7265,8 @@ fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServe
     let stop = Arc::clone(&handle.stop_flag);
     let paths = Arc::clone(&handle.observed_paths);
     thread::spawn(move || {
-        let digest = crate::updater::hex_digest(&Sha256::digest(&zip));
-        let asset = crate::updater::APP_ASSET;
+        let digest = crate::updater::hex_digest(&Sha256::digest(&dylib));
+        let asset = crate::updater::CORE_ASSET;
         let download = format!("/download/v9.9.0/{asset}");
         for conn in listener.incoming() {
             if stop.load(Ordering::SeqCst) {
@@ -7236,7 +7307,7 @@ fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServe
                         b"",
                     ),
                     Some(".atom") => ("200 OK", atom.as_bytes()),
-                    Some(p) if p == download => ("200 OK", &zip),
+                    Some(p) if p == download => ("200 OK", &dylib),
                     Some(p) if p == format!("{download}.sha256") => ("200 OK", checksum.as_bytes()),
                     _ => ("404 Not Found", b""),
                 };
@@ -7251,44 +7322,87 @@ fn update_server(zip: Vec<u8>, corrupt: Arc<AtomicBool>) -> Result<LoopbackServe
     Ok(handle)
 }
 
-fn signed_fixture(root: &Path) -> Result<Vec<u8>, String> {
-    let app = root.join("Starstream.app");
-    let bin = app.join("Contents/MacOS/starstream-browser");
-    let source = root.join("probe.c");
-    let zip = root.join("release.zip");
-    fs::create_dir_all(app.join("Contents/MacOS")).map_err(|e| e.to_string())?;
-    fs::write(
-        app.join("Contents/Info.plist"),
-        crate::ui_state::macos_info_plist_xml("9.9.0")
-            .replace("</dict>", "<key>LSUIElement</key><true/></dict>"),
-    )
-    .map_err(|e| e.to_string())?;
+fn signed_core_fixture(root: &Path) -> Result<Vec<u8>, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let source = root.join("core_probe.c");
+    let dylib = root.join(crate::runtime_loader::CORE_DYLIB_NAME);
     fs::write(
         &source,
-        r#"#include <stdio.h>
+        r#"#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-int main(int argc, char **argv) {
- if (argc == 2 && !strcmp(argv[1],"--version")) return puts("starstream-browser 9.9.0") < 0;
- if (argc != 5 || strcmp(argv[1],"--smoke-background") || strcmp(argv[3],"--state") || argv[4][0] != '/') return 1;
- FILE *out = fopen(argv[2],"wx");
- if (!out) return 2;
- fprintf(out,"%d",getpid());
- return fclose(out);
-}"#,
+
+uint32_t starstream_core_abi_version(void) {
+    return 1;
+}
+
+const char *starstream_core_version_cstr(void) {
+    return "9.9.0";
+}
+
+int starstream_core_entry(int argc, const char *const *argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        return puts("starstream-browser 9.9.0") < 0 ? 1 : 0;
+    }
+    if (argc != 5 || strcmp(argv[1], "--smoke-background") != 0
+        || strcmp(argv[3], "--state") != 0 || argv[4][0] != '/') {
+        return 1;
+    }
+    FILE *out = fopen(argv[2], "wx");
+    if (!out) return 2;
+    fprintf(out, "%d", getpid());
+    return fclose(out);
+}
+"#,
     )
     .map_err(|e| e.to_string())?;
     let path = |p: &Path| p.to_string_lossy().into_owned();
-    run_checked_cmd("/usr/bin/clang", &[&path(&source), "-o", &path(&bin)])?;
+    run_checked_cmd(
+        "/usr/bin/clang",
+        &[
+            "-dynamiclib",
+            "-Wl,-install_name,@rpath/libstarstream_core.dylib",
+            &path(&source),
+            "-o",
+            &path(&dylib),
+        ],
+    )?;
     run_checked_cmd(
         "/usr/bin/codesign",
-        &["--force", "--deep", "--sign", "-", &path(&app)],
+        &["--force", "--sign", "-", &path(&dylib)],
     )?;
     run_checked_cmd(
-        "/usr/bin/ditto",
-        &["-c", "-k", "--keepParent", &path(&app), &path(&zip)],
+        "/usr/bin/codesign",
+        &["--verify", "--strict", &path(&dylib)],
     )?;
-    fs::read(zip).map_err(|e| e.to_string())
+    fs::read(dylib).map_err(|e| e.to_string())
+}
+
+fn extract_cdhash(app_bundle: &Path) -> Result<String, String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dvvv"])
+        .arg(app_bundle)
+        .output()
+        .map_err(|e| format!("codesign -dvvv failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "codesign -dvvv exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    combined
+        .lines()
+        .find_map(|line| line.strip_prefix("CDHash="))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("CDHash missing from codesign -dvvv output: {combined}"))
 }
 
 fn settings_probe(w: WindowId, action: u32) -> Result<(), String> {
@@ -7803,17 +7917,99 @@ fn settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     settings_probe(w, 1)
 }
 
+fn verify_updated_two_stage_bundle(
+    app_bundle: &Path,
+    exe: &Path,
+    runtime_dir: &Path,
+    old_ver_dir: &Path,
+    original_launcher: &[u8],
+    cdhash_before: &str,
+    marker: &Path,
+) -> Result<(), String> {
+    for _ in 0..100 {
+        pump_ms(50);
+        if let Some(pid) = fs::read_to_string(marker)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            // SAFETY: Only checks whether the PID recorded by the temporary fixture has exited.
+            if !unsafe { ss_macos_pid_is_alive(pid) } {
+                break;
+            }
+        }
+    }
+    let pid = fs::read_to_string(marker)
+        .map_err(|e| e.to_string())?
+        .parse::<i32>()
+        .map_err(|e| e.to_string())?;
+    let ver_out = Command::new(exe)
+        .arg("--version")
+        .env(crate::runtime_loader::RUNTIME_DIR_ENV, runtime_dir)
+        .output()
+        .map_err(|e| format!("run updated --version failed: {e}"))?;
+    // SAFETY: Read-only liveness query for the signed fixture.
+    if unsafe { ss_macos_pid_is_alive(pid) }
+        || !ver_out.status.success()
+        || ver_out.stdout != b"starstream-browser 9.9.0\n"
+    {
+        return Err(format!(
+            "updated core launch failed: status={} stdout={:?} stderr={:?}",
+            ver_out.status,
+            String::from_utf8_lossy(&ver_out.stdout),
+            String::from_utf8_lossy(&ver_out.stderr),
+        ));
+    }
+
+    let cdhash_after = extract_cdhash(app_bundle)?;
+    let launcher_after = fs::read(exe).map_err(|e| e.to_string())?;
+    if cdhash_after != cdhash_before || launcher_after != original_launcher {
+        return Err(format!(
+            "Starstream.app was modified during update: cdhash {cdhash_before} -> {cdhash_after}"
+        ));
+    }
+    let bundle_str = app_bundle.to_str().ok_or("non-UTF-8 app_bundle")?;
+    let _ = run_checked_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", bundle_str],
+    )?;
+    if old_ver_dir.exists() {
+        return Err("obsolete external runtime version was not cleaned up".into());
+    }
+    Ok(())
+}
+
 fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
     let root = env.temp_dir.join("update");
-    let (_, exe, _) = prepare_packaged_bundle_and_bare_binary(&root)?;
-    let original = fs::read(&exe).map_err(|e| e.to_string())?;
+    let runtime_dir = root.join("runtime");
+    let old_ver_dir = runtime_dir
+        .join(crate::runtime_loader::VERSIONS_DIR_NAME)
+        .join("0.1.0");
+    crate::runtime_loader::ensure_secure_dir(&runtime_dir).map_err(|e| e.to_string())?;
+    crate::runtime_loader::ensure_secure_dir(
+        &runtime_dir.join(crate::runtime_loader::VERSIONS_DIR_NAME),
+    )
+    .map_err(|e| e.to_string())?;
+    crate::runtime_loader::ensure_secure_dir(&old_ver_dir).map_err(|e| e.to_string())?;
+    fs::write(
+        old_ver_dir.join(crate::runtime_loader::CORE_DYLIB_NAME),
+        b"obsolete-core",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (app_bundle, exe, _) = prepare_packaged_bundle_and_bare_binary(&root)?;
+    let original_launcher = fs::read(&exe).map_err(|e| e.to_string())?;
+    let cdhash_before = extract_cdhash(&app_bundle)?;
     let marker = root.join("restarted");
     let corrupt = Arc::new(AtomicBool::new(true));
-    let server = update_server(signed_fixture(&root.join("fixture"))?, Arc::clone(&corrupt))?;
+    let server = update_server(
+        signed_core_fixture(&root.join("fixture"))?,
+        Arc::clone(&corrupt),
+    )?;
     super::PROBE_UPDATE.set(Some(super::ProbeUpdate {
         base: format!("{}/miyabisun/starstream-browser", server.base_url),
         exe: exe.clone(),
         marker: marker.clone(),
+        runtime_dir: runtime_dir.clone(),
     }));
     execute_effects(
         with_controller_mut(|c| c.create_and_open_workspace(w, "Update", None)).unwrap_or_default(),
@@ -7839,7 +8035,10 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
     settings_matrix(w, env)?;
     settings_probe(w, 7)?;
     if update_view(w)?.settings.error != crate::updater::UpdaterError::ChecksumMismatch.message()
-        || fs::read(&exe).map_err(|e| e.to_string())? != original
+        || fs::read(&exe).map_err(|e| e.to_string())? != original_launcher
+        || runtime_dir
+            .join(crate::runtime_loader::MANIFEST_FILENAME)
+            .exists()
     {
         return Err("corrupted release not rejected".into());
     }
@@ -7853,29 +8052,15 @@ fn phase_update(w: WindowId, env: &mut SmokeEnv) -> Result<usize, String> {
     if !child.wait().map_err(|e| e.to_string())?.success() {
         return Err("helper failed".into());
     }
-    for _ in 0..100 {
-        pump_ms(50);
-        if let Some(pid) = fs::read_to_string(&marker)
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            // SAFETY: Only checks whether the PID recorded by the temporary fixture has exited.
-            if !unsafe { ss_macos_pid_is_alive(pid) } {
-                break;
-            }
-        }
-    }
-    let pid = fs::read_to_string(marker)
-        .map_err(|e| e.to_string())?
-        .parse::<i32>()
-        .map_err(|e| e.to_string())?;
-    // SAFETY: Read-only liveness query for the signed fixture.
-    if unsafe { ss_macos_pid_is_alive(pid) }
-        || run_checked_cmd(exe.to_str().ok_or("exe")?, &["--version"])?
-            != b"starstream-browser 9.9.0\n"
-    {
-        return Err("replacement failed".into());
-    }
+    verify_updated_two_stage_bundle(
+        &app_bundle,
+        &exe,
+        &runtime_dir,
+        &old_ver_dir,
+        &original_launcher,
+        &cdhash_before,
+        &marker,
+    )?;
     let hits = server.observed_paths.lock().map_err(|e| e.to_string())?;
     Ok(hits
         .iter()

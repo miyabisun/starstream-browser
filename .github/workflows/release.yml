@@ -13,6 +13,7 @@ jobs:
     runs-on: macos-15-intel
     env:
       APP_ARCHIVE: Starstream-universal-apple-darwin.app.zip
+      CORE_ASSET: starstream-core-universal-apple-darwin.dylib
       BIN_ASSET: starstream-browser-universal-apple-darwin
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
@@ -36,29 +37,53 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
-      - name: Build and sign universal binary and Starstream.app
+      - name: Build and sign universal binary, core dylib, and Starstream.app
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
           rm -rf dist
-          mkdir -p dist/Starstream.app/Contents/MacOS
+          mkdir -p dist/Starstream.app/Contents/MacOS dist/Starstream.app/Contents/Frameworks
           lipo -create \
             target/aarch64-apple-darwin/release/starstream-browser \
             target/x86_64-apple-darwin/release/starstream-browser \
             -output "dist/$BIN_ASSET"
           chmod 755 "dist/$BIN_ASSET"
-          cp "dist/$BIN_ASSET" dist/Starstream.app/Contents/MacOS/starstream-browser
+          lipo -create \
+            target/aarch64-apple-darwin/release/libstarstream_browser.dylib \
+            target/x86_64-apple-darwin/release/libstarstream_browser.dylib \
+            -output "dist/$CORE_ASSET"
+          chmod 755 "dist/$CORE_ASSET"
+          lipo -create \
+            target/aarch64-apple-darwin/release/starstream-launcher \
+            target/x86_64-apple-darwin/release/starstream-launcher \
+            -output dist/Starstream.app/Contents/MacOS/starstream-browser
+          chmod 755 dist/Starstream.app/Contents/MacOS/starstream-browser
+          cp "dist/$CORE_ASSET" dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
+          chmod 755 dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
           "./dist/$BIN_ASSET" --print-info-plist > dist/Starstream.app/Contents/Info.plist
           plutil -lint dist/Starstream.app/Contents/Info.plist
           codesign --force --sign - "dist/$BIN_ASSET"
-          codesign --verify --verbose "dist/$BIN_ASSET"
-          codesign --force --deep --sign - dist/Starstream.app
+          codesign --verify --strict --verbose "dist/$BIN_ASSET"
+          codesign --force --sign - "dist/$CORE_ASSET"
+          codesign --verify --strict --verbose "dist/$CORE_ASSET"
+          codesign --force --sign - dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
+          codesign --verify --strict --verbose dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
+          codesign --force --sign - dist/Starstream.app
           codesign --verify --deep --strict --verbose=2 dist/Starstream.app
-          lipo -info "dist/$BIN_ASSET" dist/Starstream.app/Contents/MacOS/starstream-browser
+          lipo -info \
+            "dist/$BIN_ASSET" \
+            "dist/$CORE_ASSET" \
+            dist/Starstream.app/Contents/MacOS/starstream-browser \
+            dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
           "./dist/$BIN_ASSET" --version
+          empty_runtime=$(mktemp -d)
+          trap 'rm -rf "$empty_runtime"' EXIT
+          STARSTREAM_RUNTIME_DIR="$empty_runtime" dist/Starstream.app/Contents/MacOS/starstream-browser --version
+          rm -rf "$empty_runtime"
           cd dist
           ditto -c -k --sequesterRsrc --keepParent Starstream.app "$APP_ARCHIVE"
           shasum -a 256 "$APP_ARCHIVE" > "$APP_ARCHIVE.sha256"
+          shasum -a 256 "$CORE_ASSET" > "$CORE_ASSET.sha256"
           shasum -a 256 "$BIN_ASSET" > "$BIN_ASSET.sha256"
       - name: Upload workflow_dispatch artifact
         if: github.event_name == 'workflow_dispatch'
@@ -68,6 +93,8 @@ jobs:
           path: |
             dist/${{ env.APP_ARCHIVE }}
             dist/${{ env.APP_ARCHIVE }}.sha256
+            dist/${{ env.CORE_ASSET }}
+            dist/${{ env.CORE_ASSET }}.sha256
             dist/${{ env.BIN_ASSET }}
             dist/${{ env.BIN_ASSET }}.sha256
           retention-days: 7
@@ -79,6 +106,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "dist/$APP_ARCHIVE" \
             "dist/$APP_ARCHIVE.sha256" \
+            "dist/$CORE_ASSET" \
+            "dist/$CORE_ASSET.sha256" \
             "dist/$BIN_ASSET" \
             "dist/$BIN_ASSET.sha256" \
             --title "$GITHUB_REF_NAME" \

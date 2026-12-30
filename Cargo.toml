@@ -7,6 +7,19 @@ license = "MIT"
 description = "Bitwarden-integrated lightweight browser with isolated workspace windows"
 repository = "https://github.com/miyabisun/starstream-browser"
 
+[lib]
+name = "starstream_browser"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "starstream-browser"
+path = "src/main.rs"
+
+[[bin]]
+name = "starstream-launcher"
+path = "src/bin/starstream_launcher.rs"
+
 [dependencies]
 aes = "0.9.4"
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }

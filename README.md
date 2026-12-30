@@ -41,13 +41,15 @@ Xcode Command Line Tools と Rust を用意し、リポジトリのルートで�
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --locked
 ```
 
-`Starstream.app` バンドルを手元で組み立てる場合は、生成されたバイナリと `--print-info-plist` を使います。
+`Starstream.app` バンドルを手元で組み立てる場合は、固定ランチャー（`starstream-launcher`）、コア動的ライブラリ（`libstarstream_browser.dylib`）、および `--print-info-plist` を使います。
 
 ```sh
-mkdir -p dist/Starstream.app/Contents/MacOS
-cp target/release/starstream-browser dist/Starstream.app/Contents/MacOS/starstream-browser
+mkdir -p dist/Starstream.app/Contents/MacOS dist/Starstream.app/Contents/Frameworks
+cp target/release/starstream-launcher dist/Starstream.app/Contents/MacOS/starstream-browser
+cp target/release/libstarstream_browser.dylib dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
 ./target/release/starstream-browser --print-info-plist > dist/Starstream.app/Contents/Info.plist
-codesign --force --deep --sign - dist/Starstream.app
+codesign --force --sign - dist/Starstream.app/Contents/Frameworks/libstarstream_core.dylib
+codesign --force --sign - dist/Starstream.app
 ```
 
 ## 基本操作
@@ -137,9 +139,9 @@ Web ページ内の編集可能なパスワード入力欄を右クリックす�
 
 起動時に GitHub の `releases/latest` の転送先から安定バージョンを確認し、`releases.atom` からリリースノートを取得します。GitHub API は使用しません。新しいバージョンがあると全ウィンドウのハンバーガーボタンが黄色に点灯します。
 
-設定で変更点を読み、「今すぐ更新して再起動」を選ぶと、実行形態に合った配布物の SHA-256 を照合します。`.app` ではさらに署名とバージョンを検証します。
+設定で変更点を読み、「今すぐ更新して再起動」を選ぶと、実行形態に合った配布物の SHA-256 を照合します。`.app` バンドル実行時は `Starstream.app` 本体（ランチャー）を書き換えずに、コア動的ライブラリ（`starstream-core-universal-apple-darwin.dylib`）の署名・読み込み・バージョンを検証したうえで `~/Library/Application Support/starstream-browser/runtime/` へ配置して再起動するため、更新後も macOS のアクセス権限設定が維持されます。単体実行ファイル実行時は、実行ファイルと同じディレクトリで新しいバイナリを検証して置き換えます。
 
-インストール先の親ディレクトリに書き込めない場合や検証に失敗した場合は、アプリを終了せずにエラーを表示します。
+保存先に書き込めない場合や検証に失敗した場合は、アプリを終了せずにエラーを表示します。
 
 ### 外観テーマ
 
@@ -194,6 +196,8 @@ Web ページのフォームにあるファイル参照ボタンを押すと、F
 構成ファイルは既定で `~/Library/Application Support/starstream-browser/state.json` に所有者限定権限（`0600`）でアトミック保存されます。このファイルに記録するのはテーマ設定、URL コピーのルールと同期先・リビジョン、URL 共有の送信先エンドポイント URL、検索エンジンとカスタム URL テンプレート、接続先設定（Bitwarden リージョンまたは独自サーバー URL）、解錠状態を維持するかどうか、メールアドレスの入力補助、非秘密の端末識別 UUID、Workspace 名とウィンドウ位置、仮想タブの URL・タイトル・スクロール位置・固定状態・ファビコンの保存キー、およびタブスタックの構成と開閉状態のみです。
 
 ページのファビコンは 32×32px の PNG に変換し、設定ファイルと同じ階層の `favicons/` に保存します。休止中のタブや再起動直後のタブにも保存済みの画像を表示します。
+
+`.app` バンドルの自己更新で取得したコア動的ライブラリとマニフェスト（`active.manifest`）は、既定で `~/Library/Application Support/starstream-browser/runtime/` に所有者限定権限で保存します（環境変数 `STARSTREAM_RUNTIME_DIR` で保存先を変更できます）。ランチャーは起動時にシンボリックリンクの有無・所有者・権限・SHA-256・同梱バージョンとの比較を検証したうえで外部コアを読み込み、条件を満たさない場合は `.app` 同梱の `Contents/Frameworks/libstarstream_core.dylib` へフォールバックします。
 
 マスターパスワード、暗号鍵、アクセストークン、更新トークン、復号したログイン項目、TOTP シード、生成したパスワード、および入力途中の資格情報は `state.json` に書き込まず、施錠時および終了時にメモリからゼロ消去します。また、アドレスバーの入力やページ内のリンク遷移では `http://`、`https://`、`about:blank` 以外の URL 形式（`javascript:`、`data:`、`file:` など）を拒否します。
 

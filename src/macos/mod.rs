@@ -2452,6 +2452,7 @@ struct ProbeUpdate {
     base: String,
     exe: PathBuf,
     marker: PathBuf,
+    runtime_dir: PathBuf,
 }
 thread_local! {
     static PROBE_UPDATE: RefCell<Option<ProbeUpdate>> = const { RefCell::new(None) };
@@ -2472,8 +2473,14 @@ fn start_update(install: bool) {
             );
             let updater = Updater::new(&base)?;
             if let Some(tag) = tag {
-                let exe = probe.map_or_else(std::env::current_exe, |p| Ok(p.exe))?;
-                updater.stage(&exe, &tag).map(UpdateResult::Prepared)
+                if let Some(probe) = probe {
+                    updater
+                        .stage_with_runtime_dir(&probe.exe, &tag, &probe.runtime_dir)
+                        .map(UpdateResult::Prepared)
+                } else {
+                    let exe = std::env::current_exe()?;
+                    updater.stage(&exe, &tag).map(UpdateResult::Prepared)
+                }
             } else {
                 updater
                     .check_for_updates(crate::version())
