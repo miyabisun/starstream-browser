@@ -30,6 +30,7 @@ use crate::{
     controller::{
         AppController, DefaultBrowserState, PlatformEffect, StatusTone, VaultConnectionMode,
         VaultCrudWorkOutcome, VaultEditorFormValues, VaultSessionStore, WebViewStateUpdate,
+        format_autofill_report_notice,
     },
     mcp::{
         McpAutofillLoginResult, McpBackendError, McpBrowserBackend, McpCleanUrlResult,
@@ -122,6 +123,40 @@ unsafe extern "C" {
     fn ss_macos_popup_count(win_id: u64) -> usize;
     fn ss_macos_webview_upgrades_known_hosts(win_id: u64, tab_uuid: *const c_char) -> i32;
     fn ss_macos_popup_shows_origin(win_id: u64, origin: *const c_char) -> bool;
+    pub(crate) fn ss_macos_first_popup_id(win_id: u64) -> u64;
+    pub(crate) fn ss_macos_popup_live_url_copy(win_id: u64, popup_id: u64) -> *mut c_char;
+    pub(crate) fn ss_macos_popup_show_notice(
+        win_id: u64,
+        popup_id: u64,
+        tone: *const c_char,
+        message: *const c_char,
+    );
+    pub(crate) fn ss_macos_popup_autofill_async(
+        win_id: u64,
+        popup_id: u64,
+        js_body: *const c_char,
+        expected_origin: *const c_char,
+        username_or_null: *const c_char,
+        password_or_null: *const c_char,
+        totp_or_null: *const c_char,
+        totp_remaining_secs: u32,
+        copied_totp: bool,
+    );
+    pub(crate) fn ss_macos_popup_toggle_candidate_popover(
+        win_id: u64,
+        popup_id: u64,
+        view_model_json: *const c_char,
+    );
+    pub(crate) fn ss_macos_popup_dismiss_candidate_popover(win_id: u64, popup_id: u64);
+    pub(crate) fn ss_macos_sync_popups_vault_ui(win_id: u64);
+    pub(crate) fn ss_macos_popup_vault_badge_copy(win_id: u64, popup_id: u64) -> *mut c_char;
+    pub(crate) fn ss_macos_popup_popover_candidate_count(win_id: u64, popup_id: u64) -> i32;
+    pub(crate) fn ss_macos_popup_press_vault_button(win_id: u64, popup_id: u64) -> bool;
+    pub(crate) fn ss_macos_popup_click_candidate_index(
+        win_id: u64,
+        popup_id: u64,
+        index: usize,
+    ) -> bool;
     fn ss_macos_pending_opener(win_id: u64) -> *const c_char;
     fn ss_macos_attach_pending_tab(win_id: u64, tab_id: *const c_char);
     fn ss_macos_dispatch_update();
@@ -811,7 +846,7 @@ fn execute_single_effect(effect: PlatformEffect) -> Result<(), String> {
             tab_id,
             cipher_id,
         } => {
-            perform_live_verified_autofill(window_id, tab_id, &cipher_id);
+            perform_live_verified_autofill(window_id, AutofillTarget::Tab(tab_id), &cipher_id);
         }
         PlatformEffect::FillGeneratedPassword {
             window_id,
@@ -1000,43 +1035,103 @@ pub(crate) fn sync_window_ui_now(window_id: WindowId) {
         // SAFETY: Valid NUL-terminated JSON string passed synchronously to `bridge.m`.
         unsafe {
             ss_macos_window_sync_ui(window_id.0, c_json.as_ptr());
+            ss_macos_sync_popups_vault_ui(window_id.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutofillTarget {
+    Tab(TabId),
+    Popup(u64),
+}
+
+fn show_popup_notice(win_id: u64, popup_id: u64, tone: StatusTone, message: &str) {
+    let tone_c = to_cstring_lossy(tone.as_str());
+    let msg_c = to_cstring_lossy(message);
+    // SAFETY: Main-thread call passing NUL-terminated UTF-8 strings synchronously copied by AppKit.
+    unsafe {
+        ss_macos_popup_show_notice(win_id, popup_id, tone_c.as_ptr(), msg_c.as_ptr());
+    }
+}
+
+fn resolve_live_verified_autofill_payload(
+    window_id: WindowId,
+    target: AutofillTarget,
+    cipher_id: &str,
+) -> Option<crate::autofill::AutofillPayload> {
+    match target {
+        AutofillTarget::Tab(tab_id) => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Reads committed live URL from main-thread `SSTabWebViewEntry`, returning NULL
+            // while any uncommitted provisional navigation is in flight.
+            let Some(live_url) = take_owned_cstring(unsafe {
+                ss_macos_webview_live_url_copy(window_id.0, tab_c.as_ptr())
+            }) else {
+                let _ = with_controller_mut(|ctrl| {
+                    ctrl.set_window_notice(
+                        window_id,
+                        StatusTone::Danger,
+                        "自動入力を拒否しました: 遷移未確定のページには入力できません".into(),
+                    );
+                });
+                sync_window_ui_now(window_id);
+                return None;
+            };
+            let verified = with_controller_mut(|ctrl| {
+                ctrl.verify_autofill_against_live_url(window_id, cipher_id, &live_url, None)
+            });
+            let Some(Ok(payload)) = verified else {
+                sync_window_ui_now(window_id);
+                return None;
+            };
+            Some(payload)
+        }
+        AutofillTarget::Popup(popup_id) => {
+            // SAFETY: Reads committed live URL from main-thread `SSPopupWindowController`,
+            // returning NULL while uncommitted, `about:blank`, or provisional navigation is active.
+            let Some(live_url) =
+                take_owned_cstring(unsafe { ss_macos_popup_live_url_copy(window_id.0, popup_id) })
+            else {
+                show_popup_notice(
+                    window_id.0,
+                    popup_id,
+                    StatusTone::Danger,
+                    "自動入力を拒否しました: 遷移未確定のページには入力できません",
+                );
+                return None;
+            };
+            let verified = with_controller(|ctrl| {
+                ctrl.verify_autofill_against_live_url_quiet(cipher_id, &live_url, None)
+            });
+            match verified {
+                Some(Ok(payload)) => Some(payload),
+                Some(Err(err)) => {
+                    show_popup_notice(
+                        window_id.0,
+                        popup_id,
+                        StatusTone::Danger,
+                        &format!("自動入力を拒否しました: {err}"),
+                    );
+                    None
+                }
+                None => None,
+            }
         }
     }
 }
 
 pub(crate) fn perform_live_verified_autofill(
     window_id: WindowId,
-    tab_id: TabId,
+    target: AutofillTarget,
     cipher_id: &str,
 ) -> bool {
-    let tab_c = to_cstring_lossy(&tab_id.to_string());
-    // SAFETY: Reads committed live URL from main-thread `SSTabWebViewEntry`, returning NULL while
-    // any uncommitted provisional navigation is in flight.
-    let Some(live_url) =
-        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(window_id.0, tab_c.as_ptr()) })
-    else {
-        let _ = with_controller_mut(|ctrl| {
-            ctrl.set_window_notice(
-                window_id,
-                StatusTone::Danger,
-                "自動入力を拒否しました: 遷移未確定のページには入力できません".into(),
-            );
-        });
-        sync_window_ui_now(window_id);
-        return false;
-    };
-
-    let verified = with_controller_mut(|ctrl| {
-        ctrl.verify_autofill_against_live_url(window_id, cipher_id, &live_url, None)
-    });
-
-    let Some(Ok(payload)) = verified else {
-        sync_window_ui_now(window_id);
+    let Some(payload) = resolve_live_verified_autofill_payload(window_id, target, cipher_id) else {
         return false;
     };
 
     let (custom_pb, _) = runtime_options();
-    let pb_ptr = custom_pb.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let pasteboard_ptr = custom_pb.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
 
     let mut copied_totp = false;
     let mut totp_rem = 0_u32;
@@ -1048,7 +1143,7 @@ pub(crate) fn perform_live_verified_autofill(
     if let Some(code_c) = &totp_c {
         // SAFETY: Copies generated NUL-terminated TOTP code to `NSPasteboard` with concealed markers.
         unsafe {
-            ss_macos_copy_concealed_totp(code_c.as_ptr().cast::<c_char>(), pb_ptr);
+            ss_macos_copy_concealed_totp(code_c.as_ptr().cast::<c_char>(), pasteboard_ptr);
         }
     }
 
@@ -1064,26 +1159,52 @@ pub(crate) fn perform_live_verified_autofill(
         .as_ref()
         .map(SecretString::expose_secret)
         .map(to_zeroizing_cbytes);
+    let user_ptr = user_c
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>());
+    let password_ptr = pw_c
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>());
+    let totp_ptr = totp_c
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>());
 
-    // SAFETY: All NUL-terminated byte buffers remain alive for the synchronous `callAsyncJavaScript`
-    // invocation, which copies them into Objective-C `NSString` arguments for `defaultClientWorld`.
-    unsafe {
-        ss_macos_webview_autofill_async(
-            window_id.0,
-            tab_c.as_ptr(),
-            js_c.as_ptr(),
-            origin_c.as_ptr(),
-            user_c
-                .as_ref()
-                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
-            pw_c.as_ref()
-                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
-            totp_c
-                .as_ref()
-                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
-            totp_rem,
-            copied_totp,
-        );
+    match target {
+        AutofillTarget::Tab(tab_id) => {
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: All NUL-terminated byte buffers remain alive for the synchronous
+            // `callAsyncJavaScript` call, which copies them into `NSString` arguments.
+            unsafe {
+                ss_macos_webview_autofill_async(
+                    window_id.0,
+                    tab_c.as_ptr(),
+                    js_c.as_ptr(),
+                    origin_c.as_ptr(),
+                    user_ptr,
+                    password_ptr,
+                    totp_ptr,
+                    totp_rem,
+                    copied_totp,
+                );
+            }
+        }
+        AutofillTarget::Popup(popup_id) => {
+            // SAFETY: All NUL-terminated byte buffers remain alive for the synchronous
+            // `callAsyncJavaScript` call on the popup `WKWebView`.
+            unsafe {
+                ss_macos_popup_autofill_async(
+                    window_id.0,
+                    popup_id,
+                    js_c.as_ptr(),
+                    origin_c.as_ptr(),
+                    user_ptr,
+                    password_ptr,
+                    totp_ptr,
+                    totp_rem,
+                    copied_totp,
+                );
+            }
+        }
     }
     true
 }
@@ -2606,6 +2727,122 @@ pub extern "C" fn ss_rust_on_autofill_finished(
         with_controller_mut(|ctrl| ctrl.record_autofill_report(WindowId(win_id), &report))
             .unwrap_or_default();
     execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_autofill_finished(
+    win_id: u64,
+    popup_id: u64,
+    report_json: *const c_char,
+    copied_totp: bool,
+    totp_remaining_secs: u32,
+) {
+    let raw = cstr_to_str(report_json).unwrap_or("{}");
+    let rem = (totp_remaining_secs > 0).then_some(totp_remaining_secs);
+    let Ok(report) = parse_autofill_report_json(raw, copied_totp, rem) else {
+        return;
+    };
+    let (tone, message) = format_autofill_report_notice(&report);
+    show_popup_notice(win_id, popup_id, tone, &message);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_popup_vault_json_copy(
+    win_id: u64,
+    committed_url_or_null: *const c_char,
+) -> *mut c_char {
+    let committed_url = cstr_to_str(committed_url_or_null);
+    with_controller(|ctrl| {
+        let vm = ctrl.build_popup_vault_view_model(WindowId(win_id), committed_url);
+        serde_json::to_string(&vm).ok()
+    })
+    .flatten()
+    .and_then(|json| CString::new(json).ok())
+    .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_vault_button_pressed(
+    win_id: u64,
+    popup_id: u64,
+    committed_url_or_null: *const c_char,
+) {
+    let wid = WindowId(win_id);
+    let committed_url = cstr_to_str(committed_url_or_null);
+    let Some(vm) = with_controller(|ctrl| ctrl.build_popup_vault_view_model(wid, committed_url))
+    else {
+        return;
+    };
+    if !vm.is_unlocked {
+        // SAFETY: Main-thread dismissal of any popup candidate popover before opening unlock sheet.
+        unsafe {
+            ss_macos_popup_dismiss_candidate_popover(win_id, popup_id);
+        }
+        let effects =
+            with_controller_mut(|ctrl| ctrl.open_overlay(wid, ActiveOverlay::VaultUnlockSheet))
+                .unwrap_or_default();
+        execute_effects(effects);
+        // SAFETY: Main-thread activation of parent window (no-op in background smoke mode).
+        unsafe {
+            ss_macos_activate_window(win_id);
+        }
+        return;
+    }
+    if committed_url.is_none_or(|u| WebOrigin::from_url_str(u).is_none()) {
+        // SAFETY: Main-thread dismissal of any open popup candidate popover.
+        unsafe {
+            ss_macos_popup_dismiss_candidate_popover(win_id, popup_id);
+        }
+        show_popup_notice(
+            win_id,
+            popup_id,
+            StatusTone::Info,
+            "ページの URL 確定後に自動入力できます",
+        );
+        return;
+    }
+    if let [only] = vm.candidates.as_slice() {
+        // SAFETY: Main-thread dismissal of any open popup candidate popover before direct autofill.
+        unsafe {
+            ss_macos_popup_dismiss_candidate_popover(win_id, popup_id);
+        }
+        perform_live_verified_autofill(wid, AutofillTarget::Popup(popup_id), &only.cipher_id);
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(&vm) {
+        let json_c = to_cstring_lossy(&json);
+        // SAFETY: Main-thread toggle of popup floating candidate popover with valid JSON string.
+        unsafe {
+            ss_macos_popup_toggle_candidate_popover(win_id, popup_id, json_c.as_ptr());
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_select_autofill_candidate(
+    win_id: u64,
+    popup_id: u64,
+    cipher_id: *const c_char,
+) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    // SAFETY: Main-thread dismissal of popup candidate popover before autofill execution.
+    unsafe {
+        ss_macos_popup_dismiss_candidate_popover(win_id, popup_id);
+    }
+    perform_live_verified_autofill(WindowId(win_id), AutofillTarget::Popup(popup_id), cid);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_on_popup_open_vault_manage(win_id: u64) {
+    let effects = with_controller_mut(|ctrl| ctrl.open_vault_list_sheet(WindowId(win_id)))
+        .unwrap_or_default();
+    execute_effects(effects);
+    // SAFETY: Main-thread activation of parent window (no-op in background smoke mode).
+    unsafe {
+        ss_macos_activate_window(win_id);
+    }
 }
 
 #[unsafe(no_mangle)]

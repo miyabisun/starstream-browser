@@ -364,6 +364,25 @@ extern void ss_rust_on_autofill_finished(
     bool copied_totp,
     uint32_t totp_remaining_secs
 );
+extern void ss_rust_on_popup_autofill_finished(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *report_json,
+    bool copied_totp,
+    uint32_t totp_remaining_secs
+);
+extern char *ss_rust_popup_vault_json_copy(uint64_t win_id, const char *committed_url_or_null);
+extern void ss_rust_on_popup_vault_button_pressed(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *committed_url_or_null
+);
+extern void ss_rust_on_popup_select_autofill_candidate(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *cipher_id
+);
+extern void ss_rust_on_popup_open_vault_manage(uint64_t win_id);
 
 // Toolbar action codes shared with `src/macos/mod.rs`.
 enum {
@@ -1996,12 +2015,23 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic, weak) SSBrowserWindowController *ownerWindow;
 @end
 
+@class SSPopupCandidateRowView;
+
 @interface SSPopupWindowController : SSWebDelegate <NSWindowDelegate>
+@property (nonatomic) uint64_t popupId;
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) SSWebView *webView;
 @property (nonatomic, strong) SSSurfaceBandView *originBar;
 @property (nonatomic, strong) NSTextField *originLabel;
+@property (nonatomic, strong) SSButton *vaultButton;
 @property (nonatomic, strong) SSToastBannerView *errorBanner;
+@property (nonatomic, strong) SSOverlayBackdropView *popoverBackdrop;
+@property (nonatomic, strong) SSSurfaceBandView *popoverCard;
+@property (nonatomic, strong) NSScrollView *popoverScrollView;
+@property (nonatomic, strong) NSMutableArray<SSPopupCandidateRowView *> *popoverRows;
+@property (nonatomic, strong) SSButton *popoverManageButton;
+@property (nonatomic, strong) SSButton *popoverCloseButton;
+@property (nonatomic) NSInteger selectedCandidateIndex;
 @property (nonatomic) BOOL isProvisionalNavigation;
 @property (nonatomic, strong) WKNavigation *provisionalNavigation;
 @property (nonatomic, copy) NSString *committedURL;
@@ -2010,6 +2040,12 @@ static void ssNormalizeMenuSeparators(NSMenu *menu) {
 @property (nonatomic) uint64_t originChangeCount;
 - (void)presentView:(SSWebView *)view features:(WKWindowFeatures *)features;
 - (void)applyPalette:(SSPalette *)palette;
+- (void)syncVaultUi;
+- (void)triggerVaultButton;
+- (void)toggleCandidatePopoverWithJson:(NSString *)jsonStr;
+- (void)dismissCandidatePopover;
+- (void)showPopupNoticeTone:(NSString *)tone message:(NSString *)message;
+- (BOOL)handlePopoverKeyDown:(NSEvent *)event;
 @end
 
 // --- Custom Window routing Cmd-shortcuts cleanly to Rust ---
@@ -5409,7 +5445,182 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     return webView.URL.absoluteString;
 }
 
+static uint64_t gNextPopupId = 1;
+
+@interface SSPopupWindow : NSWindow
+@property (nonatomic, weak) SSPopupWindowController *popupController;
+@end
+
+@implementation SSPopupWindow
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && self.popupController &&
+        [self.popupController handlePopoverKeyDown:event]) {
+        return;
+    }
+    [super sendEvent:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (self.popupController && [self.popupController handlePopoverKeyDown:event]) {
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@interface SSPopupCandidateRowView : NSView
+@property (nonatomic, copy) NSString *cipherId;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, strong) NSTextField *nameLabel;
+@property (nonatomic, strong) NSTextField *hintLabel;
+@property (nonatomic) BOOL isSelected;
+@property (nonatomic) BOOL hovered;
+@property (nonatomic) BOOL pressed;
+@property (nonatomic, copy) void (^onSelect)(void);
+@end
+
+@implementation SSPopupCandidateRowView {
+    NSTrackingArea *_trackingArea;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)canBecomeKeyView { return YES; }
+
+- (NSView *)hitTest:(NSPoint)point {
+    return (!self.hidden && NSPointInRect(point, self.frame)) ? self : nil;
+}
+
+- (BOOL)becomeFirstResponder {
+    [self setNeedsDisplay:YES];
+    return [super becomeFirstResponder];
+}
+
+- (BOOL)resignFirstResponder {
+    [self setNeedsDisplay:YES];
+    return [super resignFirstResponder];
+}
+
+- (void)setIsSelected:(BOOL)isSelected {
+    _isSelected = isSelected;
+    if (self.palette && self.hintLabel) {
+        self.hintLabel.textColor = isSelected ? self.palette.onSurface : self.palette.muted;
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) [self removeTrackingArea:_trackingArea];
+    _trackingArea = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    self.pressed = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    self.pressed = YES;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL inside = NSPointInRect(local, self.bounds);
+    BOOL wasPressed = self.pressed;
+    self.pressed = NO;
+    [self setNeedsDisplay:YES];
+    if (wasPressed && inside && self.onSelect) {
+        self.onSelect();
+    }
+}
+
+- (void)keyDown:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL hasCmdOrCtrlOrAlt =
+        (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) != 0;
+    if (!hasCmdOrCtrlOrAlt && event.keyCode == 48) {
+        if ((flags & NSEventModifierFlagShift) != 0) {
+            [self.window selectPreviousKeyView:self];
+        } else {
+            [self.window selectNextKeyView:self];
+        }
+        return;
+    }
+    NSString *chars = event.charactersIgnoringModifiers ?: @"";
+    if ([chars isEqualToString:@" "] || [chars isEqualToString:@"\r"] || [chars isEqualToString:@"\n"]) {
+        if (self.onSelect) self.onSelect();
+        return;
+    }
+    [super keyDown:event];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    SSPalette *p = self.palette;
+    if (!p) return;
+
+    NSRect box = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:box xRadius:8.0 yRadius:8.0];
+    [self.isSelected ? p.primarySubtle : p.surface setFill];
+    [bgPath fill];
+    if (self.pressed) {
+        [p.active setFill];
+        [bgPath fill];
+    } else if (self.hovered) {
+        [p.hover setFill];
+        [bgPath fill];
+    }
+
+    BOOL focused = (self.window.firstResponder == self);
+    if (focused) {
+        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.0, 1.0)
+                                                             xRadius:8.0
+                                                             yRadius:8.0];
+        ring.lineWidth = 2.0;
+        [p.primary setStroke];
+        [ring stroke];
+    } else if (self.isSelected) {
+        NSBezierPath *sel = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.75, 0.75)
+                                                            xRadius:8.0
+                                                            yRadius:8.0];
+        sel.lineWidth = 1.5;
+        [p.primary setStroke];
+        [sel stroke];
+    } else {
+        bgPath.lineWidth = 1.0;
+        [p.borderSubtle setStroke];
+        [bgPath stroke];
+    }
+}
+@end
+
 @implementation SSPopupWindowController
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _popupId = gNextPopupId++;
+        _popoverRows = [NSMutableArray array];
+        _selectedCandidateIndex = -1;
+    }
+    return self;
+}
+
 - (BOOL)isChildContext { return YES; }
 - (void)closeEmptyChild { [self.window close]; }
 
@@ -5417,9 +5628,10 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     SSPopupSize size = ss_rust_popup_size(features.width ? features.width.doubleValue : NAN,
                                          features.height ? features.height.doubleValue : NAN);
     NSWindow *parent = self.ownerWindow.window;
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+    SSPopupWindow *win = [[SSPopupWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
+    win.popupController = self;
     win.releasedWhenClosed = NO;
     win.delegate = self;
     win.contentMinSize = NSMakeSize(420, 520);
@@ -5432,36 +5644,407 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
         NSMakeRect(0, size.height - barHeight, size.width, barHeight)];
     self.originBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [win.contentView addSubview:self.originBar];
+
     NSTextField *label = [NSTextField labelWithString:@"about:blank"];
     label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     CGFloat labelHeight = ceil(label.intrinsicContentSize.height);
-    label.frame = NSMakeRect(12, floor((barHeight - labelHeight) / 2), size.width - 24, labelHeight);
+    label.frame = NSMakeRect(12, floor((barHeight - labelHeight) / 2), size.width - 12 - 28 - 16, labelHeight);
     label.autoresizingMask = NSViewWidthSizable;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
     label.usesSingleLineMode = YES;
     label.selectable = YES;
     self.originLabel = label;
     [self.originBar addSubview:label];
+
+    __weak SSPopupWindowController *weakSelf = self;
+    SSButton *vBtn = [[SSButton alloc] initWithFrame:NSMakeRect(size.width - 36, 3, 28, 28)];
+    vBtn.autoresizingMask = NSViewMinXMargin;
+    [vBtn setAccessibilityElement:YES];
+    vBtn.accessibilityRole = NSAccessibilityButtonRole;
+    vBtn.leadingIcon = SSIconShield;
+    vBtn.tier = SSButtonTierQuiet;
+    vBtn.onClick = ^{
+        [weakSelf triggerVaultButton];
+    };
+    self.vaultButton = vBtn;
+    [self.originBar addSubview:vBtn];
+
     view.frame = NSMakeRect(0, 0, size.width, size.height - barHeight);
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     view.navigationDelegate = self;
     view.UIDelegate = self;
     [win.contentView addSubview:view];
+
     self.errorBanner = [[SSToastBannerView alloc] initWithFrame:
-        NSMakeRect(10, size.height - barHeight - 44, size.width - 20, 34)];
-    self.errorBanner.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        NSMakeRect(10, 10, size.width - 20, 34)];
+    self.errorBanner.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
     self.errorBanner.tone = @"danger";
     self.errorBanner.hidden = YES;
     __weak SSToastBannerView *banner = self.errorBanner;
     self.errorBanner.onDismiss = ^{ banner.hidden = YES; };
     [win.contentView addSubview:self.errorBanner];
+
+    self.popoverBackdrop = [[SSOverlayBackdropView alloc] initWithFrame:
+        NSMakeRect(0, 0, size.width, size.height - barHeight)];
+    self.popoverBackdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.popoverBackdrop.hidden = YES;
+    self.popoverBackdrop.onBackdropClick = ^{
+        [weakSelf dismissCandidatePopover];
+    };
+    [win.contentView addSubview:self.popoverBackdrop];
+
     [self applyPalette:self.ownerWindow.palette];
     for (NSString *key in @[@"URL", @"title"]) {
         [view addObserver:self forKeyPath:key options:0 context:kSSWebViewKVOContext];
     }
     [self updateOrigin];
+    [self syncVaultUi];
     if (!gBackgroundSmokeMode) [parent addChildWindow:win ordered:NSWindowAbove];
     ssPresentWindow(win);
+}
+
+- (NSString *)effectiveCommittedUrlForVault {
+    if (self.isProvisionalNavigation || !self.hasCommittedDocument || self.committedURL.length == 0) {
+        return nil;
+    }
+    NSURL *liveURL = self.webView.URL;
+    NSURL *committed = [NSURL URLWithString:self.committedURL];
+    if (!liveURL || !committed || !ssUrlsShareHttpOrigin(liveURL, committed)) {
+        return nil;
+    }
+    return self.committedURL;
+}
+
+- (void)triggerVaultButton {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    if (!owner) return;
+    NSString *effUrl = [self effectiveCommittedUrlForVault];
+    ss_rust_on_popup_vault_button_pressed(owner.windowId, self.popupId, effUrl.UTF8String);
+}
+
+- (void)showPopupNoticeTone:(NSString *)tone message:(NSString *)message {
+    if (!self.errorBanner || message.length == 0) return;
+    self.errorBanner.tone = tone.length ? tone : @"info";
+    self.errorBanner.message = message;
+    self.errorBanner.toolTip = message;
+    self.errorBanner.hidden = NO;
+    self.errorBanner.needsDisplay = YES;
+}
+
+- (void)dismissCandidatePopover {
+    if (!self.popoverBackdrop) return;
+    self.popoverBackdrop.hidden = YES;
+    self.popoverBackdrop.cardView = nil;
+    for (NSView *sub in [self.popoverBackdrop.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    self.popoverCard = nil;
+    self.popoverScrollView = nil;
+    [self.popoverRows removeAllObjects];
+    self.popoverManageButton = nil;
+    self.popoverCloseButton = nil;
+    self.selectedCandidateIndex = -1;
+}
+
+- (void)presentCandidatePopoverWithVm:(NSDictionary *)vm {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    SSPalette *p = owner.palette;
+    if (!owner || !p || !self.popoverBackdrop || !self.window.contentView) return;
+
+    for (NSView *sub in [self.popoverBackdrop.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    [self.popoverRows removeAllObjects];
+
+    NSArray<NSDictionary *> *candidates =
+        [vm[@"candidates"] isKindOfClass:NSArray.class] ? vm[@"candidates"] : @[];
+    NSSize contentSz = self.window.contentView.bounds.size;
+    CGFloat barHeight = 34.0;
+    CGFloat backdropH = MAX(120.0, contentSz.height - barHeight);
+    self.popoverBackdrop.frame = NSMakeRect(0.0, 0.0, contentSz.width, backdropH);
+
+    CGFloat cardW = MIN(320.0, MAX(220.0, contentSz.width - 16.0));
+    CGFloat maxCardH = MIN(280.0, MAX(140.0, contentSz.height - barHeight - 20.0));
+    CGFloat headerH = 38.0;
+    CGFloat footerH = 42.0;
+    CGFloat rowH = 54.0;
+    CGFloat rowGap = 6.0;
+
+    CGFloat bodyH = 60.0;
+    CGFloat docH = 0.0;
+    if (candidates.count > 0) {
+        docH = (CGFloat)candidates.count * rowH +
+               (CGFloat)(candidates.count > 1 ? (candidates.count - 1) : 0) * rowGap;
+        CGFloat maxScrollH = MAX(rowH, maxCardH - headerH - footerH - 16.0);
+        bodyH = MIN(docH, maxScrollH);
+    }
+    CGFloat cardH = MIN(maxCardH, headerH + 8.0 + bodyH + 8.0 + footerH);
+    CGFloat cardX = MAX(8.0, contentSz.width - cardW - 8.0);
+    // `popoverBackdrop` is flipped (`y = 0` sits immediately below `originBar`), matching
+    // non-flipped `win.contentView` `y = height - barHeight - cardH - 4`.
+    SSSurfaceBandView *card = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(cardX, 4.0, cardW, cardH)];
+    card.fillColor = p.surfaceRaised;
+    card.boxBorderColor = p.borderSubtle;
+    card.cornerRadius = 12.0;
+    card.castsFloatingShadow = YES;
+    self.popoverCard = card;
+    self.popoverBackdrop.cardView = card;
+    [self.popoverBackdrop addSubview:card];
+
+    [card addSubview:ssMakeLabel(NSMakeRect(14.0, 10.0, cardW - 48.0, 18.0),
+                                 @"このオリジンのログイン情報", 13.0, NSFontWeightSemibold, p.onSurface)];
+
+    __weak SSPopupWindowController *weakSelf = self;
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - 34.0, 7.0, 24.0, 24.0)];
+    closeBtn.tier = SSButtonTierQuiet;
+    closeBtn.leadingIcon = SSIconClose;
+    closeBtn.palette = p;
+    closeBtn.accessibilityLabel = @"候補一覧を閉じる";
+    closeBtn.onClick = ^{
+        [weakSelf dismissCandidatePopover];
+    };
+    self.popoverCloseButton = closeBtn;
+    [card addSubview:closeBtn];
+
+    SSSurfaceBandView *headDiv = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(12.0, headerH - 1.0, cardW - 24.0, 1.0)];
+    headDiv.fillColor = p.borderSubtle;
+    [card addSubview:headDiv];
+
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+    if (candidates.count == 0) {
+        self.selectedCandidateIndex = -1;
+        self.popoverScrollView = nil;
+        NSTextField *emptyLbl = ssMakeWrappingLabel(
+            NSMakeRect(16.0, headerH + 14.0, cardW - 32.0, bodyH - 8.0),
+            @"このオリジンに一致するログイン情報はありません",
+            12.5,
+            NSFontWeightRegular,
+            p.muted
+        );
+        [card addSubview:emptyLbl];
+    } else {
+        if (self.selectedCandidateIndex < 0 ||
+            (NSUInteger)self.selectedCandidateIndex >= candidates.count) {
+            self.selectedCandidateIndex = 0;
+        }
+        BOOL needsScroll = (docH > bodyH + 0.5);
+        NSScrollView *scrollView = [[NSScrollView alloc]
+            initWithFrame:NSMakeRect(12.0, headerH + 8.0, cardW - 24.0, bodyH)];
+        scrollView.drawsBackground = NO;
+        scrollView.borderType = NSNoBorder;
+        scrollView.hasVerticalScroller = needsScroll;
+        scrollView.hasHorizontalScroller = NO;
+        scrollView.autohidesScrollers = YES;
+        scrollView.scrollerStyle = NSScrollerStyleOverlay;
+        self.popoverScrollView = scrollView;
+
+        CGFloat rowW = scrollView.bounds.size.width - (needsScroll ? 8.0 : 0.0);
+        SSFlippedView *docView = [[SSFlippedView alloc]
+            initWithFrame:NSMakeRect(0.0, 0.0, scrollView.bounds.size.width, docH)];
+        scrollView.documentView = docView;
+        [card addSubview:scrollView];
+
+        CGFloat y = 0.0;
+        for (NSUInteger i = 0; i < candidates.count; i++) {
+            NSDictionary *c = candidates[i];
+            NSString *cipherId = [c[@"cipher_id"] isKindOfClass:NSString.class] ? c[@"cipher_id"] : @"";
+            NSString *name = [c[@"name"] isKindOfClass:NSString.class] ? c[@"name"] : @"Login";
+            NSString *userHint = [c[@"username_hint"] isKindOfClass:NSString.class] ? c[@"username_hint"] : @"";
+            NSString *folder = [c[@"folder_name"] isKindOfClass:NSString.class] ? c[@"folder_name"] : nil;
+            BOOL prefMatched = [c[@"preferred_folder_matched"] boolValue];
+            BOOL hasTotp = [c[@"has_totp"] boolValue];
+            BOOL selected = ((NSInteger)i == self.selectedCandidateIndex);
+
+            SSPopupCandidateRowView *row = [[SSPopupCandidateRowView alloc]
+                initWithFrame:NSMakeRect(0.0, y, rowW, rowH)];
+            row.cipherId = cipherId;
+            row.palette = p;
+            [row setAccessibilityElement:YES];
+            row.accessibilityRole = NSAccessibilityButtonRole;
+            row.accessibilityLabel = userHint.length
+                ? [NSString stringWithFormat:@"%@, %@", name, userHint]
+                : name;
+
+            CGFloat rightInset = 10.0;
+            if (prefMatched) {
+                NSString *badgeText = folder.length ? folder : @"優先";
+                CGFloat bW = ssMeasureBadgeWidth(badgeText, 44.0, 96.0);
+                SSBadgeView *fb = [[SSBadgeView alloc]
+                    initWithFrame:NSMakeRect(rowW - bW - 10.0, 8.0, bW, 18.0)];
+                fb.text = badgeText;
+                fb.fillColor = p.surfaceSunken;
+                fb.borderColor = p.primary;
+                fb.textColor = p.primary;
+                [row addSubview:fb];
+                rightInset = bW + 18.0;
+            }
+            if (hasTotp) {
+                CGFloat tbW = ssMeasureBadgeWidth(@"TOTP", 44.0, 64.0);
+                SSBadgeView *tb = [[SSBadgeView alloc]
+                    initWithFrame:NSMakeRect(rowW - tbW - 10.0, 29.0, tbW, 17.0)];
+                tb.text = @"TOTP";
+                tb.fillColor = p.surfaceSunken;
+                tb.borderColor = p.borderSubtle;
+                tb.textColor = p.muted;
+                [row addSubview:tb];
+                if (tbW + 18.0 > rightInset) rightInset = tbW + 18.0;
+            }
+
+            CGFloat textW = MAX(80.0, rowW - 12.0 - rightInset);
+            NSTextField *nameLbl = ssMakeLabel(NSMakeRect(12.0, 8.0, textW, 18.0),
+                                               name, 13.5, NSFontWeightSemibold, p.onSurface);
+            NSString *displayHint = userHint.length ? userHint : @"（ユーザー名なし）";
+            NSTextField *hintLbl = ssMakeLabel(NSMakeRect(12.0, 29.0, textW, 16.0),
+                                               displayHint, 12.0, NSFontWeightRegular,
+                                               selected ? p.onSurface : p.muted);
+            row.nameLabel = nameLbl;
+            row.hintLabel = hintLbl;
+            [row addSubview:nameLbl];
+            [row addSubview:hintLbl];
+            row.isSelected = selected;
+
+            uint64_t winId = owner.windowId;
+            uint64_t popId = self.popupId;
+            row.onSelect = ^{
+                ss_rust_on_popup_select_autofill_candidate(winId, popId, cipherId.UTF8String);
+            };
+            [docView addSubview:row];
+            [self.popoverRows addObject:row];
+            [loopViews addObject:row];
+            y += rowH + rowGap;
+        }
+    }
+
+    CGFloat footTop = cardH - footerH;
+    SSSurfaceBandView *footDiv = [[SSSurfaceBandView alloc]
+        initWithFrame:NSMakeRect(12.0, footTop, cardW - 24.0, 1.0)];
+    footDiv.fillColor = p.borderSubtle;
+    [card addSubview:footDiv];
+
+    uint64_t winId = owner.windowId;
+    SSButton *manageBtn = [[SSButton alloc]
+        initWithFrame:NSMakeRect(12.0, footTop + 7.0, cardW - 24.0, 28.0)];
+    manageBtn.tier = SSButtonTierQuiet;
+    manageBtn.title = @"Bitwarden 管理を開く…";
+    manageBtn.palette = p;
+    manageBtn.accessibilityLabel = @"Bitwarden 管理を開く";
+    manageBtn.onClick = ^{
+        [weakSelf dismissCandidatePopover];
+        ss_rust_on_popup_open_vault_manage(winId);
+    };
+    self.popoverManageButton = manageBtn;
+    [card addSubview:manageBtn];
+    [loopViews addObject:manageBtn];
+    [loopViews addObject:closeBtn];
+    ssWireClosedKeyViewLoop(loopViews);
+
+    self.popoverBackdrop.hidden = NO;
+    if (self.selectedCandidateIndex >= 0 &&
+        (NSUInteger)self.selectedCandidateIndex < self.popoverRows.count) {
+        [self.window makeFirstResponder:self.popoverRows[(NSUInteger)self.selectedCandidateIndex]];
+    } else {
+        [self.window makeFirstResponder:manageBtn];
+    }
+}
+
+- (void)toggleCandidatePopoverWithJson:(NSString *)jsonStr {
+    if (self.popoverBackdrop && !self.popoverBackdrop.hidden) {
+        [self dismissCandidatePopover];
+        return;
+    }
+    if (jsonStr.length == 0) return;
+    NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![obj isKindOfClass:NSDictionary.class]) return;
+    self.selectedCandidateIndex = 0;
+    [self presentCandidatePopoverWithVm:(NSDictionary *)obj];
+}
+
+- (void)moveCandidateSelectionBy:(NSInteger)delta {
+    NSUInteger count = self.popoverRows.count;
+    if (count == 0) return;
+    NSInteger cur = self.selectedCandidateIndex;
+    if (cur < 0) {
+        cur = 0;
+    } else {
+        cur += delta;
+        if (cur < 0) cur = 0;
+        if ((NSUInteger)cur >= count) cur = (NSInteger)count - 1;
+    }
+    self.selectedCandidateIndex = cur;
+    for (NSUInteger i = 0; i < count; i++) {
+        self.popoverRows[i].isSelected = ((NSInteger)i == cur);
+    }
+    SSPopupCandidateRowView *selectedRow = self.popoverRows[(NSUInteger)cur];
+    [selectedRow scrollRectToVisible:selectedRow.bounds];
+    [self.window makeFirstResponder:selectedRow];
+}
+
+- (BOOL)handlePopoverKeyDown:(NSEvent *)event {
+    if (!self.popoverBackdrop || self.popoverBackdrop.hidden) return NO;
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL hasMods = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                             NSEventModifierFlagControl | NSEventModifierFlagShift)) != 0;
+    if (!hasMods && event.keyCode == 53) {
+        [self dismissCandidatePopover];
+        return YES;
+    }
+    if (!hasMods && event.keyCode == 126) {
+        [self moveCandidateSelectionBy:-1];
+        return YES;
+    }
+    if (!hasMods && event.keyCode == 125) {
+        [self moveCandidateSelectionBy:1];
+        return YES;
+    }
+    if (!hasMods && (event.keyCode == 36 || event.keyCode == 76)) {
+        if (self.window.firstResponder == self.popoverManageButton && self.popoverManageButton.onClick) {
+            self.popoverManageButton.onClick();
+            return YES;
+        }
+        if (self.window.firstResponder == self.popoverCloseButton && self.popoverCloseButton.onClick) {
+            self.popoverCloseButton.onClick();
+            return YES;
+        }
+        if (self.selectedCandidateIndex >= 0 &&
+            (NSUInteger)self.selectedCandidateIndex < self.popoverRows.count) {
+            SSPopupCandidateRowView *row = self.popoverRows[(NSUInteger)self.selectedCandidateIndex];
+            if (row.onSelect) row.onSelect();
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)syncVaultUi {
+    SSBrowserWindowController *owner = self.ownerWindow;
+    if (!owner || !self.vaultButton) return;
+    SSPalette *p = owner.palette;
+    NSString *effUrl = [self effectiveCommittedUrlForVault];
+    NSString *jsonStr = ssTakeRustString(
+        ss_rust_popup_vault_json_copy(owner.windowId, effUrl.UTF8String)
+    );
+    NSDictionary *vm = nil;
+    if (jsonStr.length > 0) {
+        NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([obj isKindOfClass:NSDictionary.class]) vm = obj;
+    }
+    BOOL unlocked = [vm[@"is_unlocked"] boolValue];
+    self.vaultButton.palette = p;
+    self.vaultButton.leadingIcon = unlocked ? SSIconKey : SSIconShield;
+    self.vaultButton.tier = [vm[@"tier"] isEqual:@"secondary"] ? SSButtonTierSecondary : SSButtonTierQuiet;
+    self.vaultButton.badge = [vm[@"badge"] isKindOfClass:NSString.class] ? vm[@"badge"] : nil;
+    NSString *tip = [vm[@"tooltip"] isKindOfClass:NSString.class] ? vm[@"tooltip"] : @"Bitwarden";
+    self.vaultButton.toolTip = tip;
+    self.vaultButton.accessibilityLabel = tip;
+    [self.vaultButton setNeedsDisplay:YES];
+
+    if (!unlocked || !effUrl) {
+        [self dismissCandidatePopover];
+    } else if (self.popoverBackdrop && !self.popoverBackdrop.hidden && vm) {
+        [self presentCandidatePopoverWithVm:vm];
+    }
 }
 
 - (void)applyPalette:(SSPalette *)palette {
@@ -5471,9 +6054,14 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     self.originBar.bottomBorderColor = palette.borderSubtle;
     self.originBar.needsDisplay = YES;
     self.originLabel.textColor = palette.onSurface;
+    self.vaultButton.palette = palette;
+    self.vaultButton.needsDisplay = YES;
     self.errorBanner.palette = palette;
     self.errorBanner.needsDisplay = YES;
     self.webView.underPageBackgroundColor = palette.surface;
+    if (self.popoverBackdrop && !self.popoverBackdrop.hidden) {
+        [self syncVaultUi];
+    }
 }
 
 - (void)updateOrigin {
@@ -5483,10 +6071,21 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
         NSString *port = url.port ? [@":" stringByAppendingString:url.port.stringValue] : @"";
         origin = [NSString stringWithFormat:@"%@://%@%@", url.scheme, url.host, port];
     }
-    if (![self.originLabel.stringValue isEqualToString:origin]) self.originChangeCount++;
+    if (![self.originLabel.stringValue isEqualToString:origin]) {
+        self.originChangeCount++;
+        [self dismissCandidatePopover];
+    }
     self.originLabel.stringValue = origin;
     self.originLabel.toolTip = origin;
     self.window.title = origin;
+    [self syncVaultUi];
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+    (void)notification;
+    if (self.popoverBackdrop && !self.popoverBackdrop.hidden) {
+        [self syncVaultUi];
+    }
 }
 
 - (void)observeValueForKeyPath:(NSString *)key ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
@@ -5507,6 +6106,8 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     [self.webView clearContextMenuCapture];
     self.provisionalNavigation = navigation;
     self.isProvisionalNavigation = YES;
+    [self dismissCandidatePopover];
+    [self syncVaultUi];
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
@@ -5533,6 +6134,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     if (!ss_rust_on_popup_navigation_failed(error.domain.UTF8String, (int64_t)error.code,
             ssFailedNavigationURL(error, webView).UTF8String, error.localizedDescription.UTF8String,
             message, sizeof(message))) return;
+    self.errorBanner.tone = @"danger";
     self.errorBanner.message = [NSString stringWithUTF8String:message];
     self.errorBanner.toolTip = self.errorBanner.message;
     self.errorBanner.hidden = NO;
@@ -5544,6 +6146,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
     if (navigation != self.provisionalNavigation) return;
     self.provisionalNavigation = nil;
     self.isProvisionalNavigation = NO;
+    [self syncVaultUi];
     [self showNavigationError:error webView:webView];
 }
 
@@ -5576,6 +6179,7 @@ static NSString *ssFailedNavigationURL(NSError *error, WKWebView *webView) {
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    [self dismissCandidatePopover];
     self.window.delegate = nil;
     [self.window.parentWindow removeChildWindow:self.window];
     SSWebView *view = self.webView;
@@ -10095,6 +10699,10 @@ void ss_macos_request_set_default_browser(void) {
 
 - (void)menuVaultPrimary:(id)sender {
     (void)sender;
+    if ([NSApp.keyWindow.delegate isKindOfClass:SSPopupWindowController.class]) {
+        [(SSPopupWindowController *)NSApp.keyWindow.delegate triggerVaultButton];
+        return;
+    }
     uint64_t wid = ssCurrentTargetWindowId();
     if (wid) ss_rust_on_shortcut_key(wid, "L", 0x03);
 }
@@ -10967,6 +11575,15 @@ bool ss_macos_window_has_workspace(uint64_t win_id, const char *workspace_uuid) 
     }
 }
 
+static SSPopupWindowController *ssFindPopupController(uint64_t win_id, uint64_t popup_id) {
+    SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+    if (!ctrl || popup_id == 0) return nil;
+    for (SSPopupWindowController *popup in ctrl.popupControllers) {
+        if (popup.popupId == popup_id) return popup;
+    }
+    return nil;
+}
+
 char *ss_macos_webview_live_url_copy(uint64_t win_id, const char *tab_uuid) {
     @autoreleasepool {
         SSBrowserWindowController *ctrl = gWindows[@(win_id)];
@@ -10980,6 +11597,22 @@ char *ss_macos_webview_live_url_copy(uint64_t win_id, const char *tab_uuid) {
         }
         NSURL *liveURL = entry.webView.URL;
         NSURL *committedURL = [NSURL URLWithString:entry.committedURL];
+        if (!liveURL || !committedURL || !ssUrlsShareHttpOrigin(liveURL, committedURL)) {
+            return NULL;
+        }
+        return ssCopyUTF8StringOrNull(liveURL.absoluteString);
+    }
+}
+
+char *ss_macos_popup_live_url_copy(uint64_t win_id, uint64_t popup_id) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.webView || popup.isProvisionalNavigation ||
+            !popup.hasCommittedDocument || popup.committedURL.length == 0) {
+            return NULL;
+        }
+        NSURL *liveURL = popup.webView.URL;
+        NSURL *committedURL = [NSURL URLWithString:popup.committedURL];
         if (!liveURL || !committedURL || !ssUrlsShareHttpOrigin(liveURL, committedURL)) {
             return NULL;
         }
@@ -11031,6 +11664,43 @@ void ss_macos_release_custom_pasteboard(const char *custom_pasteboard_name) {
     }
 }
 
+static void ssPerformWebViewAutofillAsync(
+    WKWebView *webView,
+    const char *js_body,
+    const char *expected_origin,
+    const char *username_or_null,
+    const char *password_or_null,
+    const char *totp_or_null,
+    void (^onReport)(const char *report_json)
+) {
+    if (!webView || !js_body || !expected_origin) return;
+    NSString *bodyStr = [NSString stringWithUTF8String:js_body];
+    NSMutableDictionary<NSString *, id> *args = [NSMutableDictionary dictionary];
+    args[@"expectedOrigin"] = [NSString stringWithUTF8String:expected_origin];
+    args[@"username"] = username_or_null ? [NSString stringWithUTF8String:username_or_null] : @"";
+    args[@"password"] = password_or_null ? [NSString stringWithUTF8String:password_or_null] : @"";
+    args[@"totp"] = totp_or_null ? [NSString stringWithUTF8String:totp_or_null] : @"";
+
+    // Execute autofill inside isolated `defaultClientWorld` so page-side Prototype pollution
+    // (`String.prototype.toLowerCase`, `HTMLInputElement.prototype`, `JSON.stringify`, etc.)
+    // cannot tamper with origin re-verification or DOM input injection.
+    [webView callAsyncJavaScript:bodyStr
+                       arguments:args
+                         inFrame:nil
+                  inContentWorld:WKContentWorld.defaultClientWorld
+               completionHandler:^(id result, NSError *error) {
+        if (!onReport) return;
+        if (error || ![result isKindOfClass:[NSString class]]) {
+            const char *fallback =
+                "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"js_eval_error\"}";
+            onReport(fallback);
+            return;
+        }
+        NSString *jsonRes = (NSString *)result;
+        onReport(jsonRes.UTF8String);
+    }];
+}
+
 void ss_macos_webview_autofill_async(
     uint64_t win_id,
     const char *tab_uuid,
@@ -11047,31 +11717,51 @@ void ss_macos_webview_autofill_async(
         if (!ctrl || !tab_uuid || !js_body || !expected_origin) return;
         SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
         if (!entry.webView) return;
-
-        NSString *bodyStr = [NSString stringWithUTF8String:js_body];
-        NSMutableDictionary<NSString *, id> *args = [NSMutableDictionary dictionary];
-        args[@"expectedOrigin"] = [NSString stringWithUTF8String:expected_origin];
-        args[@"username"] = username_or_null ? [NSString stringWithUTF8String:username_or_null] : @"";
-        args[@"password"] = password_or_null ? [NSString stringWithUTF8String:password_or_null] : @"";
-        args[@"totp"] = totp_or_null ? [NSString stringWithUTF8String:totp_or_null] : @"";
-
-        // Execute autofill inside isolated `defaultClientWorld` so page-side Prototype pollution
-        // (`String.prototype.toLowerCase`, `HTMLInputElement.prototype`, `JSON.stringify`, etc.)
-        // cannot tamper with origin re-verification or DOM input injection.
-        [entry.webView callAsyncJavaScript:bodyStr
-                                 arguments:args
-                                   inFrame:nil
-                            inContentWorld:WKContentWorld.defaultClientWorld
-                         completionHandler:^(id result, NSError *error) {
-            if (error || ![result isKindOfClass:[NSString class]]) {
-                const char *fallback =
-                    "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"js_eval_error\"}";
-                ss_rust_on_autofill_finished(win_id, fallback, copied_totp, totp_remaining_secs);
-                return;
+        ssPerformWebViewAutofillAsync(
+            entry.webView,
+            js_body,
+            expected_origin,
+            username_or_null,
+            password_or_null,
+            totp_or_null,
+            ^(const char *report_json) {
+                ss_rust_on_autofill_finished(win_id, report_json, copied_totp, totp_remaining_secs);
             }
-            NSString *jsonRes = (NSString *)result;
-            ss_rust_on_autofill_finished(win_id, jsonRes.UTF8String, copied_totp, totp_remaining_secs);
-        }];
+        );
+    }
+}
+
+void ss_macos_popup_autofill_async(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *js_body,
+    const char *expected_origin,
+    const char *username_or_null,
+    const char *password_or_null,
+    const char *totp_or_null,
+    uint32_t totp_remaining_secs,
+    bool copied_totp
+) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.webView || !js_body || !expected_origin) return;
+        ssPerformWebViewAutofillAsync(
+            popup.webView,
+            js_body,
+            expected_origin,
+            username_or_null,
+            password_or_null,
+            totp_or_null,
+            ^(const char *report_json) {
+                ss_rust_on_popup_autofill_finished(
+                    win_id,
+                    popup_id,
+                    report_json,
+                    copied_totp,
+                    totp_remaining_secs
+                );
+            }
+        );
     }
 }
 
@@ -11260,26 +11950,17 @@ void ss_macos_webview_autofill_async_for_mcp(const SSMacosMcpAutofillRequest *re
             ss_rust_complete_mcp_autofill(req_id, fallback);
             return;
         }
-        NSString *bodyStr = [NSString stringWithUTF8String:req->js_body];
-        NSMutableDictionary<NSString *, id> *args = [NSMutableDictionary dictionary];
-        args[@"expectedOrigin"] = [NSString stringWithUTF8String:req->expected_origin];
-        args[@"username"] = req->username_or_null ? [NSString stringWithUTF8String:req->username_or_null] : @"";
-        args[@"password"] = req->password_or_null ? [NSString stringWithUTF8String:req->password_or_null] : @"";
-        args[@"totp"] = req->totp_or_null ? [NSString stringWithUTF8String:req->totp_or_null] : @"";
-        [entry.webView callAsyncJavaScript:bodyStr
-                                 arguments:args
-                                   inFrame:nil
-                            inContentWorld:WKContentWorld.defaultClientWorld
-                         completionHandler:^(id result, NSError *error) {
-            if (error || ![result isKindOfClass:[NSString class]]) {
-                const char *fallback =
-                    "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"js_eval_error\"}";
-                ss_rust_complete_mcp_autofill(req_id, fallback);
-                return;
+        ssPerformWebViewAutofillAsync(
+            entry.webView,
+            req->js_body,
+            req->expected_origin,
+            req->username_or_null,
+            req->password_or_null,
+            req->totp_or_null,
+            ^(const char *report_json) {
+                ss_rust_complete_mcp_autofill(req_id, report_json);
             }
-            NSString *jsonRes = (NSString *)result;
-            ss_rust_complete_mcp_autofill(req_id, jsonRes.UTF8String);
-        }];
+        );
     }
 }
 
@@ -11415,6 +12096,100 @@ bool ss_macos_popup_shows_origin(uint64_t win_id, const char *origin) {
     return [popup.originLabel.stringValue isEqualToString:[NSString stringWithUTF8String:origin]];
 }
 
+uint64_t ss_macos_first_popup_id(uint64_t win_id) {
+    SSPopupWindowController *popup = gWindows[@(win_id)].popupControllers.firstObject;
+    return popup ? popup.popupId : 0;
+}
+
+void ss_macos_popup_show_notice(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *tone,
+    const char *message
+) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !message) return;
+        NSString *toneStr = tone ? [NSString stringWithUTF8String:tone] : @"info";
+        NSString *msgStr = [NSString stringWithUTF8String:message];
+        [popup showPopupNoticeTone:toneStr message:msgStr];
+    }
+}
+
+void ss_macos_popup_toggle_candidate_popover(
+    uint64_t win_id,
+    uint64_t popup_id,
+    const char *view_model_json
+) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !view_model_json) return;
+        [popup toggleCandidatePopoverWithJson:[NSString stringWithUTF8String:view_model_json]];
+    }
+}
+
+void ss_macos_popup_dismiss_candidate_popover(uint64_t win_id, uint64_t popup_id) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (popup) [popup dismissCandidatePopover];
+    }
+}
+
+void ss_macos_sync_popups_vault_ui(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl) return;
+        for (SSPopupWindowController *popup in [ctrl.popupControllers copy]) {
+            [popup syncVaultUi];
+        }
+    }
+}
+
+char *ss_macos_popup_vault_badge_copy(uint64_t win_id, uint64_t popup_id) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.vaultButton) return NULL;
+        return ssCopyUTF8StringOrNull(popup.vaultButton.badge);
+    }
+}
+
+int32_t ss_macos_popup_popover_candidate_count(uint64_t win_id, uint64_t popup_id) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.popoverBackdrop || popup.popoverBackdrop.hidden || !popup.popoverCard) {
+            return -1;
+        }
+        NSView *content = popup.window.contentView;
+        if (!content) return -1;
+        NSRect cardInContent = [popup.popoverBackdrop convertRect:popup.popoverCard.frame
+                                                           toView:content];
+        if (!NSContainsRect(content.bounds, cardInContent)) return -1;
+        if (ssCountPrimaryButtonsInTree(popup.popoverCard) > 1) return -1;
+        return (int32_t)popup.popoverRows.count;
+    }
+}
+
+bool ss_macos_popup_press_vault_button(uint64_t win_id, uint64_t popup_id) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.vaultButton || !popup.vaultButton.onClick) return false;
+        popup.vaultButton.onClick();
+        return true;
+    }
+}
+
+bool ss_macos_popup_click_candidate_index(uint64_t win_id, uint64_t popup_id, size_t index) {
+    @autoreleasepool {
+        SSPopupWindowController *popup = ssFindPopupController(win_id, popup_id);
+        if (!popup || !popup.popoverBackdrop || popup.popoverBackdrop.hidden) return false;
+        if (index >= popup.popoverRows.count) return false;
+        SSPopupCandidateRowView *row = popup.popoverRows[index];
+        if (!row.onSelect) return false;
+        row.onSelect();
+        return true;
+    }
+}
+
 const char *ss_macos_pending_opener(uint64_t win_id) {
     return gWindows[@(win_id)].pendingOpener.UTF8String;
 }
@@ -11523,7 +12298,7 @@ static bool ssCaptureContentPNG(uint64_t win_id, bool capturePopup, const char *
             standIn.imageScaling = NSImageScaleAxesIndependently;
             standIn.image = wvImage;
             activeWV.hidden = YES;
-            [activeWV.superview addSubview:standIn];
+            [activeWV.superview addSubview:standIn positioned:NSWindowAbove relativeTo:activeWV];
         }
 
         [root layoutSubtreeIfNeeded];

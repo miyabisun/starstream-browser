@@ -36,8 +36,8 @@ use crate::{
         resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
     },
     url_input::{
-        SearchEnginePreset, normalize_user_input_with_search, sanitize_external_http_url,
-        sanitize_vault_login_uri, validate_custom_search_template,
+        SearchEnginePreset, WebOrigin, normalize_user_input_with_search,
+        sanitize_external_http_url, sanitize_vault_login_uri, validate_custom_search_template,
     },
     vaultwarden::{
         BITWARDEN_EU_VAULT_URL, BITWARDEN_US_VAULT_URL, BitwardenRegion, LoginCipherInput,
@@ -189,6 +189,26 @@ pub enum StatusTone {
     Success,
     Warning,
     Danger,
+}
+
+impl StatusTone {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+pub fn format_autofill_report_notice(report: &AutofillExecutionReport) -> (StatusTone, String) {
+    let tone = if report.rejection_reason.is_some() || (!report.applied && !report.copied_totp) {
+        StatusTone::Danger
+    } else {
+        StatusTone::Success
+    };
+    (tone, format_autofill_status_badge(report))
 }
 
 /// Transient feedback banner displayed without adding permanent chrome rows.
@@ -620,6 +640,15 @@ pub struct VaultCandidateViewModel {
     #[serde(flatten)]
     pub capabilities: VaultItemCapabilities,
     pub is_recommended_primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PopupVaultViewModel {
+    pub is_unlocked: bool,
+    pub tier: &'static str,
+    pub badge: Option<String>,
+    pub tooltip: String,
+    pub candidates: Vec<VaultCandidateViewModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4456,6 +4485,20 @@ impl AppController {
         ]
     }
 
+    pub fn verify_autofill_against_live_url_quiet(
+        &self,
+        cipher_id: &str,
+        live_webview_url: &str,
+        unix_timestamp_secs: Option<u64>,
+    ) -> Result<AutofillPayload, AutofillError> {
+        prepare_autofill_for_webview(
+            &self.vault,
+            cipher_id,
+            live_webview_url,
+            unix_timestamp_secs,
+        )
+    }
+
     pub fn verify_autofill_against_live_url(
         &mut self,
         window_id: WindowId,
@@ -4463,8 +4506,7 @@ impl AppController {
         live_webview_url: &str,
         unix_timestamp_secs: Option<u64>,
     ) -> Result<AutofillPayload, AutofillError> {
-        match prepare_autofill_for_webview(
-            &self.vault,
+        match self.verify_autofill_against_live_url_quiet(
             cipher_id,
             live_webview_url,
             unix_timestamp_secs,
@@ -4486,15 +4528,47 @@ impl AppController {
         window_id: WindowId,
         report: &AutofillExecutionReport,
     ) -> Vec<PlatformEffect> {
-        let tone = if report.rejection_reason.is_some() || (!report.applied && !report.copied_totp)
-        {
-            StatusTone::Danger
-        } else {
-            StatusTone::Success
-        };
-        let badge = format_autofill_status_badge(report);
+        let (tone, badge) = format_autofill_report_notice(report);
         self.set_window_notice(window_id, tone, badge);
         vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn build_popup_vault_view_model(
+        &self,
+        window_id: WindowId,
+        committed_url: Option<&str>,
+    ) -> PopupVaultViewModel {
+        let is_unlocked = self.vault.is_unlocked();
+        let preferred_folder = self
+            .persisted
+            .registry
+            .workspace_for_window(window_id)
+            .and_then(|ws_id| self.persisted.registry.workspace(ws_id))
+            .and_then(|ws| ws.preferred_vault_folder());
+        let candidates = match committed_url {
+            Some(url) if is_unlocked && WebOrigin::from_url_str(url).is_some() => self
+                .vault
+                .candidates_for_url(url, preferred_folder)
+                .map_or_else(
+                    |_| Vec::new(),
+                    |matched| Self::build_candidate_view_models(&matched),
+                ),
+            _ => Vec::new(),
+        };
+        let control = resolve_vault_toolbar_control(is_unlocked, candidates.len());
+        let tier = match control.tier {
+            ButtonTier::Primary => "primary",
+            ButtonTier::Secondary => "secondary",
+            ButtonTier::Quiet => "quiet",
+            ButtonTier::Destructive => "destructive",
+        };
+        PopupVaultViewModel {
+            is_unlocked,
+            tier,
+            badge: control.badge,
+            tooltip: control.tooltip,
+            candidates,
+        }
     }
 
     pub const fn is_vault_crud_in_progress(&self) -> bool {
@@ -10093,6 +10167,370 @@ mod tests {
                 PlatformEffect::WebViewNavigate { url, .. } if url == "https://example.com/stale-old-page"
             )),
             "once unprotected, normal workspace sync applies again"
+        );
+    }
+
+    fn build_oauth_popup_test_vault(
+        email: &str,
+        pw: &str,
+        oauth_candidate_count: usize,
+    ) -> VaultwardenVault {
+        use crate::vaultwarden::{
+            KdfConfig, SymmetricKey, SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile,
+            SyncUri, derive_master_key, stretch_master_key,
+        };
+
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+        let master_key = derive_master_key(pw, email, kdf).unwrap();
+        let user_key = SymmetricKey::xaes256_gcm([0x31; 16], [0x42; 32]);
+        let enc_user_key = crate::vaultwarden::encrypt_type2(
+            &user_key.to_encoded_bytes(),
+            &[0x05; 16],
+            &stretch_master_key(&master_key),
+        )
+        .unwrap();
+        let enc = |s: &str, iv: u8| {
+            crate::vaultwarden::encrypt_cose_type7_utf8(s, &[iv; 24], &user_key).unwrap()
+        };
+        let make =
+            |id: String, folder: &str, name: &str, user: &str, url: &str, totp: bool, iv: u8| {
+                SyncCipher {
+                id,
+                cipher_type: 1,
+                folder_id: Some(folder.into()),
+                name: Some(enc(name, iv)),
+                key: None,
+                organization_id: None,
+                deleted_date: None,
+                login: Some(SyncLogin {
+                    username: Some(enc(user, iv.wrapping_add(1))),
+                    password: Some(enc("oauth-secret", iv.wrapping_add(2))),
+                    totp: totp.then(|| {
+                        enc(
+                            "otpauth://totp/OAuth:work?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+                            iv.wrapping_add(3),
+                        )
+                    }),
+                    uris: Some(vec![SyncUri {
+                        uri: Some(enc(url, iv.wrapping_add(4))),
+                        match_mode: Some(1),
+                    }]),
+                }),
+            }
+            };
+        let mut ciphers = vec![make(
+            "cipher-parent-app".into(),
+            "f-work",
+            "Parent App Account",
+            "parent@app.example.net",
+            "https://app.example.net/login",
+            false,
+            0x10,
+        )];
+        for idx in 0..oauth_candidate_count {
+            let is_work = idx == 1;
+            let iv = u8::try_from(0x20 + idx * 5).unwrap_or(0x70);
+            ciphers.push(make(
+                format!("cipher-oauth-{idx}"),
+                if is_work { "f-work" } else { "f-personal" },
+                &format!("OAuth Account {idx}"),
+                &format!("oauth-{idx}@accounts.example.com"),
+                "https://accounts.example.com/o/oauth2/auth",
+                is_work,
+                iv,
+            ));
+        }
+        let payload = SyncPayload {
+            profile: SyncProfile {
+                id: Some("u-oauth".into()),
+                email: email.into(),
+                key: Some(enc_user_key),
+                private_key: None,
+                account_keys: None,
+                organizations: Vec::new(),
+                kdf: Some(0),
+                kdf_iterations: Some(2_000),
+                kdf_memory: None,
+                kdf_parallelism: None,
+            },
+            folders: vec![
+                SyncFolder {
+                    id: "f-work".into(),
+                    name: Some(enc("Work", 0x02)),
+                },
+                SyncFolder {
+                    id: "f-personal".into(),
+                    name: Some(enc("Personal", 0x03)),
+                },
+            ],
+            ciphers,
+        };
+        let mut vault = VaultwardenVault::new();
+        vault
+            .unlock_from_sync_payload(
+                "https://vault.example.com",
+                &payload,
+                None,
+                pw.to_owned(),
+                kdf,
+            )
+            .unwrap();
+        vault
+    }
+
+    #[test]
+    fn popup_vault_view_model_returns_quiet_without_candidates_when_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+
+        let vm = ctrl.build_popup_vault_view_model(
+            WindowId(1),
+            Some("https://accounts.example.com/o/oauth2/auth?client_id=demo"),
+        );
+        assert!(
+            !vm.is_unlocked,
+            "locked vault must report is_unlocked=false"
+        );
+        assert_eq!(vm.tier, "quiet", "locked vault popup control must be quiet");
+        assert_eq!(
+            vm.badge, None,
+            "locked vault popup control must have no badge"
+        );
+        assert_eq!(
+            vm.candidates.len(),
+            0,
+            "locked vault must not expose candidates"
+        );
+        assert_eq!(
+            vm.tooltip, "Bitwarden 施錠中・解錠（候補 0 件） Cmd+Shift+L",
+            "locked popup tooltip matches toolbar resolution"
+        );
+    }
+
+    #[test]
+    fn popup_vault_view_model_handles_uncommitted_blank_and_non_http_urls_when_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let resume = VaultSessionResumeMaterial::test_resume(ctrl.persisted.vault_device_id);
+        let vault = build_oauth_popup_test_vault(&resume.email_lower, "master-secret", 2);
+        ctrl.install_unlocked(vault, Some(resume));
+
+        for non_http in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("about:blank"),
+            Some("javascript:alert(1)"),
+            Some("data:text/html,<h1>hi</h1>"),
+            Some("file:///etc/passwd"),
+        ] {
+            let vm = ctrl.build_popup_vault_view_model(WindowId(1), non_http);
+            assert!(vm.is_unlocked, "expected unlocked for {non_http:?}");
+            assert_eq!(vm.tier, "secondary", "expected secondary for {non_http:?}");
+            assert_eq!(vm.badge, None, "expected no badge for {non_http:?}");
+            assert_eq!(
+                vm.candidates.len(),
+                0,
+                "expected zero candidates for {non_http:?}"
+            );
+            assert_eq!(
+                vm.tooltip, "Bitwarden 解錠済み・管理（候補 0 件） Cmd+Shift+L",
+                "unexpected tooltip for {non_http:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_vault_view_model_isolates_cross_origin_oauth_candidates_and_respects_preferred_folder()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted.registry.workspace_for_window(win).unwrap();
+        ctrl.configure_workspace(ws_id, "Work", Some("Work".into()))
+            .unwrap();
+        let parent_tab = ctrl.active_tab_id(win).unwrap();
+        ctrl.on_webview_state_changed(
+            win,
+            parent_tab,
+            WebViewStateUpdate {
+                url: Some("https://app.example.net/login"),
+                title: Some("Parent App Login"),
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            },
+        );
+
+        let resume = VaultSessionResumeMaterial::test_resume(ctrl.persisted.vault_device_id);
+        let vault = build_oauth_popup_test_vault(&resume.email_lower, "master-secret", 2);
+        ctrl.install_unlocked(vault, Some(resume));
+
+        let parent_vm = ctrl.build_window_view_model(win, 1280.0, 800.0).unwrap();
+        assert_eq!(parent_vm.candidates.len(), 1, "parent tab has 1 candidate");
+        assert_eq!(
+            parent_vm.candidates[0].cipher_id, "cipher-parent-app",
+            "parent tab matches app.example.net"
+        );
+
+        let popup_vm = ctrl.build_popup_vault_view_model(
+            win,
+            Some("https://accounts.example.com/o/oauth2/auth?client_id=demo&redirect_uri=https%3A%2F%2Fapp.example.net%2Fcb"),
+        );
+        assert!(popup_vm.is_unlocked, "popup vm reports unlocked");
+        assert_eq!(popup_vm.tier, "secondary", "popup vm tier is secondary");
+        assert_eq!(popup_vm.badge.as_deref(), Some("2"), "popup badge is 2");
+        assert_eq!(popup_vm.candidates.len(), 2, "popup resolves 2 candidates");
+        assert!(
+            popup_vm
+                .candidates
+                .iter()
+                .all(|c| c.cipher_id != "cipher-parent-app"),
+            "parent tab origin candidates must never leak into cross-origin OAuth popup"
+        );
+        assert_eq!(
+            popup_vm.candidates[0].cipher_id, "cipher-oauth-1",
+            "preferred Work folder candidate ranked first"
+        );
+        assert!(
+            popup_vm.candidates[0].preferred_folder_matched
+                && popup_vm.candidates[0].is_recommended_primary
+                && popup_vm.candidates[0].capabilities.has_totp,
+            "first candidate carries preferred, primary, and TOTP flags"
+        );
+        assert_eq!(
+            popup_vm.candidates[1].cipher_id, "cipher-oauth-0",
+            "non-preferred candidate ranked second"
+        );
+        assert!(
+            !popup_vm.candidates[1].preferred_folder_matched
+                && !popup_vm.candidates[1].is_recommended_primary,
+            "second candidate is neither preferred nor primary"
+        );
+    }
+
+    #[test]
+    fn popup_vault_view_model_handles_unmatched_origin_and_unknown_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let ws_id = ctrl.persisted.registry.workspace_for_window(win).unwrap();
+        ctrl.configure_workspace(ws_id, "Work", Some("Work".into()))
+            .unwrap();
+        let resume = VaultSessionResumeMaterial::test_resume(ctrl.persisted.vault_device_id);
+        let vault = build_oauth_popup_test_vault(&resume.email_lower, "master-secret", 2);
+        ctrl.install_unlocked(vault, Some(resume));
+
+        let unmatched_vm = ctrl
+            .build_popup_vault_view_model(win, Some("https://unmatched.example.org/oauth/login"));
+        assert!(unmatched_vm.is_unlocked, "unmatched popup stays unlocked");
+        assert_eq!(unmatched_vm.tier, "secondary", "0-match tier is secondary");
+        assert_eq!(unmatched_vm.badge, None, "0-match popup omits badge");
+        assert_eq!(unmatched_vm.candidates.len(), 0, "unmatched yields 0");
+
+        let unknown_win_vm = ctrl.build_popup_vault_view_model(
+            WindowId(999),
+            Some("https://accounts.example.com/o/oauth2/auth"),
+        );
+        assert_eq!(unknown_win_vm.candidates.len(), 2, "unknown window safe");
+        assert!(
+            unknown_win_vm
+                .candidates
+                .iter()
+                .all(|c| !c.preferred_folder_matched),
+            "unknown window has no preferred folder match"
+        );
+    }
+
+    #[test]
+    fn popup_vault_view_model_caps_badge_at_nine_plus_and_quiet_verify_preserves_window_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        ctrl.bootstrap_initial_window();
+        let win = WindowId(1);
+        let resume = VaultSessionResumeMaterial::test_resume(ctrl.persisted.vault_device_id);
+        let vault = build_oauth_popup_test_vault(&resume.email_lower, "master-secret", 11);
+        ctrl.install_unlocked(vault, Some(resume));
+
+        let vm = ctrl.build_popup_vault_view_model(
+            win,
+            Some("https://accounts.example.com/o/oauth2/auth?client_id=1"),
+        );
+        assert_eq!(vm.candidates.len(), 11, "all 11 candidates returned");
+        assert_eq!(vm.badge.as_deref(), Some("9+"), "badge capped at 9+");
+        assert!(
+            vm.tooltip.contains("候補 11 件"),
+            "tooltip reports uncapped candidate count"
+        );
+
+        ctrl.set_window_notice(win, StatusTone::Info, "keep parent notice".into());
+        let mismatch = ctrl.verify_autofill_against_live_url_quiet(
+            "cipher-oauth-1",
+            "https://phishing.example.org/login",
+            None,
+        );
+        assert!(mismatch.is_err(), "cross-origin live URL must be rejected");
+        let after_notice = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .unwrap()
+            .status_notice
+            .unwrap();
+        assert_eq!(
+            after_notice.tone,
+            StatusTone::Info,
+            "quiet verify leaves parent window notice tone intact"
+        );
+        assert_eq!(
+            after_notice.message, "keep parent notice",
+            "quiet verify leaves parent window notice message intact"
+        );
+
+        let ok_report = AutofillExecutionReport {
+            applied: true,
+            fields: crate::autofill::FilledFields {
+                username: true,
+                password: true,
+                totp: true,
+            },
+            copied_totp: true,
+            totp_remaining_seconds: Some(21),
+            rejection_reason: None,
+        };
+        assert_eq!(
+            format_autofill_report_notice(&ok_report),
+            (
+                StatusTone::Success,
+                "自動入力完了・TOTP コピー済み (残り 21s)".to_owned()
+            ),
+            "applied report with TOTP formats success notice"
+        );
+        let empty_report = AutofillExecutionReport {
+            applied: false,
+            fields: crate::autofill::FilledFields {
+                username: false,
+                password: false,
+                totp: false,
+            },
+            copied_totp: false,
+            totp_remaining_seconds: None,
+            rejection_reason: None,
+        };
+        assert_eq!(
+            format_autofill_report_notice(&empty_report),
+            (
+                StatusTone::Danger,
+                "一致する入力欄が見つかりません".to_owned()
+            ),
+            "unapplied report formats danger notice"
         );
     }
 }

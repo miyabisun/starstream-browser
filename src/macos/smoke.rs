@@ -27,21 +27,21 @@ use crate::{
         WindowViewModel,
     },
     macos::{
-        connected_screens, execute_effects, install_runtime, perform_live_verified_autofill,
-        shutdown_runtime_now, ss_macos_app_init, ss_macos_app_teardown,
-        ss_macos_capture_window_png, ss_macos_find_running_app_by_executable,
-        ss_macos_finish_launching_count, ss_macos_has_active_state_flush_timer,
-        ss_macos_is_observing_appearance, ss_macos_managed_display_spaces_json_copy,
-        ss_macos_nsapp_browser_window_count, ss_macos_open_window_count, ss_macos_pid_is_alive,
-        ss_macos_pump_runloop_ms, ss_macos_query_onscreen_window_for_pid,
-        ss_macos_query_running_app_by_pid, ss_macos_read_pasteboard_string,
-        ss_macos_release_custom_pasteboard, ss_macos_remove_datastore_sync,
-        ss_macos_request_terminate_running_app, ss_macos_schedule_state_flush,
-        ss_macos_sync_all_window_placements, ss_macos_terminate_and_wait_pid,
-        ss_macos_webview_eval_js_sync, ss_macos_webview_live_url_copy,
-        ss_macos_webview_show_active, ss_macos_webview_spawn_or_restore,
-        ss_macos_webview_test_context_menu_json, ss_macos_window_active_webview_is_loading,
-        ss_macos_window_close, ss_macos_window_create,
+        AutofillTarget, connected_screens, execute_effects, install_runtime,
+        perform_live_verified_autofill, shutdown_runtime_now, ss_macos_app_init,
+        ss_macos_app_teardown, ss_macos_capture_window_png,
+        ss_macos_find_running_app_by_executable, ss_macos_finish_launching_count,
+        ss_macos_has_active_state_flush_timer, ss_macos_is_observing_appearance,
+        ss_macos_managed_display_spaces_json_copy, ss_macos_nsapp_browser_window_count,
+        ss_macos_open_window_count, ss_macos_pid_is_alive, ss_macos_pump_runloop_ms,
+        ss_macos_query_onscreen_window_for_pid, ss_macos_query_running_app_by_pid,
+        ss_macos_read_pasteboard_string, ss_macos_release_custom_pasteboard,
+        ss_macos_remove_datastore_sync, ss_macos_request_terminate_running_app,
+        ss_macos_schedule_state_flush, ss_macos_sync_all_window_placements,
+        ss_macos_terminate_and_wait_pid, ss_macos_webview_eval_js_sync,
+        ss_macos_webview_live_url_copy, ss_macos_webview_show_active,
+        ss_macos_webview_spawn_or_restore, ss_macos_webview_test_context_menu_json,
+        ss_macos_window_active_webview_is_loading, ss_macos_window_close, ss_macos_window_create,
         ss_macos_window_fill_and_submit_vault_unlock, ss_macos_window_focus,
         ss_macos_window_focused_overlay_field_copy,
         ss_macos_window_invoke_stack_context_menu_title,
@@ -1237,6 +1237,8 @@ fn build_mock_web_response(
     } else if let Some(num_str) = raw_target.strip_prefix("/article/") {
         let idx = num_str.parse::<usize>().unwrap_or(1);
         (String::new(), article_page_html(idx))
+    } else if raw_target == "/oauth" || raw_target.starts_with("/oauth?") {
+        (String::new(), oauth_popup_login_page_html())
     } else if raw_target.starts_with("/single-login") {
         (String::new(), login_page_html("Single Account Console"))
     } else if raw_target.starts_with("/form-upload-popup") {
@@ -3045,6 +3047,7 @@ fn execute_smoke_phases(
     let form_file_upload_and_drop = verify_form_file_upload_and_drop(win_work, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
+    verify_macos_oauth_popup_autofill(win_work, env)?;
     verify_macos_mcp_live_session(win_work, env)?;
 
     verify_navigation_errors(win_work, env)?;
@@ -6681,7 +6684,8 @@ fn verify_origin_provisional_and_lock(
         format!("String.prototype.toLowerCase = function(){{ return '{origin_a}'; }}; 'ok';");
     let _ = eval_js(win_work, untrusted_tab, &spoof_js);
 
-    let allowed_cross = perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
+    let allowed_cross =
+        perform_live_verified_autofill(win_work, AutofillTarget::Tab(untrusted_tab), "cipher-work");
     pump_ms(100);
 
     // Initiate stalled cross-origin provisional navigation from `origin_b` -> `origin_a/stall-provisional`
@@ -6703,7 +6707,7 @@ fn verify_origin_provisional_and_lock(
     .flatten()
     .unwrap_or(false);
     let allowed_provisional =
-        perform_live_verified_autofill(win_work, untrusted_tab, "cipher-work");
+        perform_live_verified_autofill(win_work, AutofillTarget::Tab(untrusted_tab), "cipher-work");
 
     let untrusted_val: serde_json::Value = serde_json::from_str(&eval_js(
         win_work,
@@ -10081,6 +10085,370 @@ fn capture_mcp_settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), St
         ss_macos_window_set_content_size(w.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     }
     sync_window_ui_now(w);
+    Ok(())
+}
+
+fn oauth_popup_login_page_html() -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>OAuth Sign-In</title><style>
+{LOGIN_PAGE_CSS}
+body {{ padding: 20px; }}
+.oauth-stack {{ display: flex; flex-direction: column; gap: 14px; max-width: 420px; margin: 0 auto; }}
+.card, .side {{ width: auto; padding: 18px; }}
+</style></head>
+<body>
+  <div class="oauth-stack">
+    <form class="card" id="oauth-form" onsubmit="return false;">
+      <h1>外部アカウント認証</h1>
+      <p class="sub">OAuth ポップアップログイン</p>
+      <label for="login-user">メールアドレス</label>
+      <input id="login-user" name="username" type="email" autocomplete="username" placeholder="name@work.example">
+      <label for="login-pass">パスワード</label>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="パスワード">
+      <label for="login-totp">ワンタイムコード (TOTP)</label>
+      <input id="login-totp" name="totp" type="text" autocomplete="one-time-code" placeholder="6 桁コード">
+    </form>
+    <div class="side">
+      <div id="sync-status" class="badge">Controlled Input 待機中</div>
+      <div class="state-row" id="state-user">User: (未入力)</div>
+      <div class="state-row" id="state-pass">Password: 0 文字</div>
+      <div class="state-row" id="state-totp">TOTP: (未入力)</div>
+      <div class="state-row" id="state-events">Events: input=0 / change=0</div>
+    </div>
+  </div>
+  <script>{LOGIN_PAGE_SCRIPT}</script>
+</body>
+</html>"#
+    )
+}
+
+fn build_oauth_popup_smoke_cipher(
+    user_key: &SymmetricKey,
+    spec: (&str, &str, &str, &str, &str, &str),
+    with_totp: bool,
+    iv: u8,
+) -> Result<SyncCipher, String> {
+    let (id, folder, name, user, pw, url) = spec;
+    let enc = |plain: &str, iv_byte: u8| -> Result<String, String> {
+        encrypt_cose_type7_utf8(plain, &[iv_byte; 24], user_key).map_err(|e| e.to_string())
+    };
+    let totp = if with_totp {
+        Some(enc(
+            "otpauth://totp/OAuth:work?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+            iv + 3,
+        )?)
+    } else {
+        None
+    };
+    Ok(SyncCipher {
+        id: id.into(),
+        cipher_type: 1,
+        folder_id: Some(folder.into()),
+        name: Some(enc(name, iv)?),
+        key: None,
+        organization_id: None,
+        deleted_date: None,
+        login: Some(SyncLogin {
+            username: Some(enc(user, iv + 1)?),
+            password: Some(enc(pw, iv + 2)?),
+            totp,
+            uris: Some(vec![SyncUri {
+                uri: Some(enc(url, iv + 4)?),
+                match_mode: Some(3),
+            }]),
+        }),
+    })
+}
+
+fn build_oauth_popup_smoke_vault_payload(
+    origin_a: &str,
+    origin_b: &str,
+    email: &str,
+    master_password: &str,
+) -> Result<SyncPayload, String> {
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let master_key =
+        derive_master_key(master_password, email, kdf).map_err(|e| format!("kdf: {e}"))?;
+    let user_key = SymmetricKey::xaes256_gcm([0x61; 16], [0x72; 32]);
+    let enc_user_key = encrypt_type2(
+        &user_key.to_encoded_bytes(),
+        &[0x06; 16],
+        &stretch_master_key(&master_key),
+    )
+    .map_err(|e| e.to_string())?;
+    let enc = |plain: &str, iv_byte: u8| -> Result<String, String> {
+        encrypt_cose_type7_utf8(plain, &[iv_byte; 24], &user_key).map_err(|e| e.to_string())
+    };
+    let parent_uri = format!("{origin_a}/parent");
+    let oauth_uri = format!("{origin_b}/oauth");
+    Ok(SyncPayload {
+        profile: SyncProfile {
+            id: Some("u-oauth-smoke".into()),
+            email: email.to_owned(),
+            key: Some(enc_user_key),
+            private_key: None,
+            account_keys: None,
+            organizations: Vec::new(),
+            kdf: Some(0),
+            kdf_iterations: Some(2_000),
+            kdf_memory: None,
+            kdf_parallelism: None,
+        },
+        folders: vec![
+            SyncFolder {
+                id: "f-work".into(),
+                name: Some(enc("Work", 0x11)?),
+            },
+            SyncFolder {
+                id: "f-personal".into(),
+                name: Some(enc("Personal", 0x12)?),
+            },
+        ],
+        ciphers: vec![
+            build_oauth_popup_smoke_cipher(
+                &user_key,
+                (
+                    "cipher-parent-origin-a",
+                    "f-work",
+                    "Parent Portal Account",
+                    "parent@work.example",
+                    "Parent-Only-Pass-11!",
+                    &parent_uri,
+                ),
+                false,
+                0x20,
+            )?,
+            build_oauth_popup_smoke_cipher(
+                &user_key,
+                (
+                    "cipher-oauth-personal",
+                    "f-personal",
+                    "OAuth Personal Account",
+                    "personal-oauth@work.example",
+                    "OAuth-Personal-Pass-22!",
+                    &oauth_uri,
+                ),
+                false,
+                0x30,
+            )?,
+            build_oauth_popup_smoke_cipher(
+                &user_key,
+                (
+                    "cipher-oauth-work",
+                    "f-work",
+                    "OAuth Work SSO",
+                    "work-oauth@work.example",
+                    "OAuth-Work-Pass-2026!",
+                    &oauth_uri,
+                ),
+                true,
+                0x40,
+            )?,
+        ],
+    })
+}
+
+fn cleanup_oauth_popup_smoke(w: WindowId) {
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+    // SAFETY: Stop any provisional load and close any open popup window cleanly on the main thread.
+    unsafe {
+        if super::ss_macos_popup_count(w.0) > 0 {
+            super::ss_macos_stop_popup_loading(w.0);
+            super::ss_macos_close_first_popup(w.0);
+        }
+    }
+    pump_ms(100);
+    execute_effects(with_controller_mut(|c| c.lock_vault(Some(w))).unwrap_or_default());
+    execute_effects(with_controller_mut(|c| c.clear_window_notice(w)).unwrap_or_default());
+    sync_window_ui_now(w);
+}
+
+fn open_oauth_popup_for_smoke(w: WindowId, env: &SmokeEnv) -> Result<(TabId, u64), String> {
+    let parent_url = format!("{}/parent", env.origin_a);
+    execute_effects(
+        with_controller_mut(|c| c.submit_address_bar(w, &parent_url)).unwrap_or_default(),
+    );
+    wait_until_loaded(w, 4_000);
+    let parent_tab = active_tab_of(w)?;
+
+    let open_script = format!(
+        "window.__oauthChild = window.open('{}/oauth', 'oauth', 'width=460,height=540'); String(!!window.__oauthChild)",
+        env.origin_b
+    );
+    if eval_js(w, parent_tab, &open_script) != "true" {
+        return Err("window.open failed for cross-origin OAuth popup".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump_ms(30);
+        // SAFETY: Main-thread query of popup count and provisional state.
+        let ready = unsafe {
+            super::ss_macos_popup_count(w.0) == 1 && !super::ss_macos_popup_is_provisional(w.0)
+        } && eval_js(
+            w,
+            None,
+            "String(Boolean(document.getElementById('login-user')))",
+        ) == "true";
+        if ready {
+            break;
+        }
+        if Instant::now() >= deadline {
+            cleanup_oauth_popup_smoke(w);
+            return Err("timed out waiting for cross-origin OAuth popup document".into());
+        }
+    }
+    // SAFETY: Main-thread query of first popup unique ID.
+    let popup_id = unsafe { super::ss_macos_first_popup_id(w.0) };
+    if popup_id == 0 {
+        cleanup_oauth_popup_smoke(w);
+        return Err("missing popupId on open OAuth popup".into());
+    }
+    Ok((parent_tab, popup_id))
+}
+
+fn verify_oauth_popup_autofill_dom_and_provisional(
+    w: WindowId,
+    parent_tab: TabId,
+    popup_id: u64,
+    env: &SmokeEnv,
+) -> Result<(), String> {
+    // SAFETY: Main-thread selection of first candidate row in open popup popover.
+    if !unsafe { super::ss_macos_popup_click_candidate_index(w.0, popup_id, 0) } {
+        return Err("failed to click OAuth popup candidate index 0".into());
+    }
+    // SAFETY: Main-thread query verifying popup candidate popover auto-dismissed on selection.
+    if unsafe { super::ss_macos_popup_popover_candidate_count(w.0, popup_id) } != -1 {
+        return Err("OAuth popup candidate popover did not dismiss after selection".into());
+    }
+    pump_ms(220);
+
+    let popup_dom: serde_json::Value =
+        serde_json::from_str(&eval_js(w, None, "JSON.stringify(window.__controlled)"))
+            .map_err(|e| format!("bad popup controlled json: {e}"))?;
+    let filled_totp = popup_dom["totp"].as_str().unwrap_or("");
+    // SAFETY: Read TOTP copied to isolated smoke pasteboard.
+    let pasted_totp =
+        take_owned_cstring(unsafe { ss_macos_read_pasteboard_string(env.pb_cstr.as_ptr()) })
+            .unwrap_or_default();
+    let popup_filled = popup_dom["username"].as_str() == Some("work-oauth@work.example")
+        && popup_dom["password"].as_str() == Some("OAuth-Work-Pass-2026!")
+        && filled_totp.chars().filter(char::is_ascii_digit).count() == 6
+        && pasted_totp == filled_totp
+        && popup_dom["inputEvents"].as_u64().unwrap_or(0) >= 3
+        && popup_dom["changeEvents"].as_u64().unwrap_or(0) >= 3;
+    if !popup_filled {
+        return Err(format!("OAuth popup autofill failed: {popup_dom}"));
+    }
+
+    let parent_dom: serde_json::Value = serde_json::from_str(&eval_js(
+        w,
+        parent_tab,
+        "JSON.stringify(window.__controlled)",
+    ))
+    .map_err(|e| format!("bad parent controlled json: {e}"))?;
+    let parent_untouched = parent_dom["username"].as_str() == Some("")
+        && parent_dom["password"].as_str() == Some("")
+        && parent_dom["totp"].as_str() == Some("")
+        && parent_dom["inputEvents"].as_u64() == Some(0);
+    if !parent_untouched {
+        return Err("parent tab inputs were modified by OAuth popup autofill".into());
+    }
+
+    let stall_js = format!(
+        "window.location.href = '{}/stall-provisional'; 'nav'",
+        env.origin_a
+    );
+    let _ = eval_js(w, None, &stall_js);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    // SAFETY: Main-thread read of popup provisional navigation flag.
+    while !unsafe { super::ss_macos_popup_is_provisional(w.0) } {
+        if Instant::now() >= deadline {
+            return Err("OAuth popup did not enter provisional navigation".into());
+        }
+        pump_ms(15);
+    }
+    if perform_live_verified_autofill(w, AutofillTarget::Popup(popup_id), "cipher-oauth-work") {
+        return Err("provisional OAuth popup must refuse perform_live_verified_autofill".into());
+    }
+    Ok(())
+}
+
+fn run_oauth_popup_autofill_checks(
+    w: WindowId,
+    parent_tab: TabId,
+    popup_id: u64,
+    env: &mut SmokeEnv,
+) -> Result<(), String> {
+    let payload = build_oauth_popup_smoke_vault_payload(
+        &env.origin_a,
+        &env.origin_b,
+        &env.vault_email,
+        &env.vault_pw,
+    )?;
+    let unlocked_count = with_controller_mut(|c| {
+        c.vault_mut().unlock_from_sync_payload(
+            &env.vault_url,
+            &payload,
+            None,
+            env.vault_pw.clone(),
+            KdfConfig::Pbkdf2Sha256 { iterations: 2_000 },
+        )
+    })
+    .ok_or("controller missing for OAuth popup vault unlock")?
+    .map_err(|e| format!("OAuth popup vault unlock failed: {e}"))?;
+    if unlocked_count != 3 {
+        return Err(format!(
+            "expected 3 OAuth test vault items, got {unlocked_count}"
+        ));
+    }
+    sync_window_ui_now(w);
+
+    let origin_b_c = CString::new(env.origin_b.as_str()).map_err(|e| e.to_string())?;
+    // SAFETY: Main-thread checks on popup origin label and Vault toolbar badge.
+    let (origin_ok, badge) = unsafe {
+        (
+            super::ss_macos_popup_shows_origin(w.0, origin_b_c.as_ptr()),
+            take_owned_cstring(super::ss_macos_popup_vault_badge_copy(w.0, popup_id)),
+        )
+    };
+    if !origin_ok || badge.as_deref() != Some("2") {
+        return Err(format!(
+            "OAuth popup origin/badge mismatch: origin_ok={origin_ok}, badge={badge:?}"
+        ));
+    }
+
+    // SAFETY: Main-thread click on popup origin-bar vaultButton and open-popover row count query.
+    let popover_opened = unsafe {
+        super::ss_macos_popup_press_vault_button(w.0, popup_id)
+            && super::ss_macos_popup_popover_candidate_count(w.0, popup_id) == 2
+    };
+    if !popover_opened {
+        return Err("OAuth popup candidate popover did not open with 2 candidates".into());
+    }
+
+    for (mode, png_name) in [
+        (ThemeMode::Sumi, "sumi-oauth-popup-vault.png"),
+        (ThemeMode::Yuki, "yuki-oauth-popup-vault.png"),
+    ] {
+        execute_effects(with_controller_mut(|c| c.set_theme_mode(mode)).unwrap_or_default());
+        capture_content_png(w, env, png_name, Some((460, 540)))?;
+    }
+    execute_effects(with_controller_mut(|c| c.set_theme_mode(ThemeMode::Sumi)).unwrap_or_default());
+
+    verify_oauth_popup_autofill_dom_and_provisional(w, parent_tab, popup_id, env)
+}
+
+fn verify_macos_oauth_popup_autofill(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let (parent_tab, popup_id) = open_oauth_popup_for_smoke(w, env)?;
+    let outcome = run_oauth_popup_autofill_checks(w, parent_tab, popup_id, env);
+    cleanup_oauth_popup_smoke(w);
+    outcome?;
+    // SAFETY: Verify OAuth popup window closed cleanly.
+    if unsafe { super::ss_macos_popup_count(w.0) } != 0 {
+        return Err("OAuth popup failed to close cleanly".into());
+    }
     Ok(())
 }
 
