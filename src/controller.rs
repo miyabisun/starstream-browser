@@ -2647,6 +2647,7 @@ impl AppController {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn apply_admin_sync_results(
         &mut self,
         rules_result: Result<crate::url_clean_sync::Outcome, String>,

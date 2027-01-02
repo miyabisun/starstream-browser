@@ -9501,6 +9501,275 @@ fn run_mcp_live_protocol_sequence(
     Ok((session_id, mcp_ws_id))
 }
 
+struct SmokeRemoteRelayState {
+    status: String,
+    frame_count: usize,
+    events: Vec<serde_json::Value>,
+}
+
+struct SmokeRemoteSyncServer {
+    base_url: String,
+    state: Arc<Mutex<SmokeRemoteRelayState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SmokeRemoteSyncServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_smoke_remote_login_sync_server() -> Result<SmokeRemoteSyncServer, String> {
+    let state = Arc::new(Mutex::new(SmokeRemoteRelayState {
+        status: "active".to_owned(),
+        frame_count: 0,
+        events: Vec::new(),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("bind smoke remote-login sync server: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking smoke sync listener: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("smoke sync local_addr: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let state_bg = Arc::clone(&state);
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let st = Arc::clone(&state_bg);
+            thread::spawn(move || handle_smoke_remote_sync_conn(&mut stream, &st));
+        }
+    });
+    Ok(SmokeRemoteSyncServer {
+        base_url: format!("http://{addr}"),
+        state,
+        stop,
+        handle: Some(handle),
+    })
+}
+
+struct SmokeHttpParts {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+fn read_smoke_http_parts(stream: &mut std::net::TcpStream) -> Option<SmokeHttpParts> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    let end = header_end?;
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut first = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = first.next()?.to_owned();
+    let target = first.next()?.to_owned();
+    let body = buf[end..buf.len().min(end + content_len)].to_vec();
+    Some(SmokeHttpParts {
+        method,
+        target,
+        body,
+    })
+}
+
+fn handle_smoke_remote_sync_conn(
+    stream: &mut std::net::TcpStream,
+    state: &Arc<Mutex<SmokeRemoteRelayState>>,
+) {
+    let Some(parts) = read_smoke_http_parts(stream) else {
+        return;
+    };
+    let (path, query) = parts
+        .target
+        .split_once('?')
+        .unwrap_or((parts.target.as_str(), ""));
+    let method = parts.method.as_str();
+    let body = parts.body.as_slice();
+
+    let (status_line, resp_body) = if method == "POST" && path == "/api/v1/remote-login/sessions" {
+        (
+            "201 Created",
+            serde_json::json!({
+                "session_id": "smoke-rl-1",
+                "host_token": "smoke-host-token",
+                "viewer_path": "/login/smoke-rl-1",
+                "status": "active",
+                "created_at": "2027-01-01T00:00:00Z",
+                "expires_at": "2027-01-01T00:15:00Z",
+                "ttl_seconds": 900
+            })
+            .to_string(),
+        )
+    } else if method == "PUT" && path.ends_with("/frame") {
+        if parse_png_dimensions(body).is_err() {
+            ("400 Bad Request", r#"{"error":"invalid_frame"}"#.to_owned())
+        } else {
+            let mut g = state.lock().expect("smoke relay lock");
+            g.frame_count += 1;
+            (
+                "200 OK",
+                serde_json::json!({
+                    "frame_seq": g.frame_count,
+                    "status": g.status,
+                    "viewer_connected": true
+                })
+                .to_string(),
+            )
+        }
+    } else if method == "GET" && path.ends_with("/events") {
+        let after: u64 = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("after="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let g = state.lock().expect("smoke relay lock");
+        let pending: Vec<serde_json::Value> = g
+            .events
+            .iter()
+            .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
+            .cloned()
+            .collect();
+        let last_seq = g.events.len() as u64;
+        (
+            "200 OK",
+            serde_json::json!({
+                "status": g.status,
+                "viewer_connected": true,
+                "last_seq": last_seq,
+                "events": pending
+            })
+            .to_string(),
+        )
+    } else if method == "POST" && path.ends_with("/cancel") {
+        let mut g = state.lock().expect("smoke relay lock");
+        "cancelled".clone_into(&mut g.status);
+        (
+            "200 OK",
+            serde_json::json!({ "session_id": "smoke-rl-1", "status": "cancelled" }).to_string(),
+        )
+    } else {
+        ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+    };
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn verify_macos_remote_login_relay(
+    mcp_base_url: &str,
+    session_id: &str,
+    mcp_ws_id: Uuid,
+) -> Result<(), String> {
+    let sync_srv = spawn_smoke_remote_login_sync_server()?;
+    let sync_url = sync_srv.base_url.clone();
+    let prev_sync_url = with_controller_mut(|c| {
+        let prev = c.persisted().url_clean_sync_url.clone();
+        c.set_sync_url_for_admin(Some(sync_url)).map(|()| prev)
+    })
+    .ok_or("controller missing for remote login sync url")??;
+
+    let mcp_url = format!("{mcp_base_url}/mcp");
+    let sid = session_id.to_owned();
+    let ws_id_str = mcp_ws_id.to_string();
+    let relay_state_bg = Arc::clone(&sync_srv.state);
+    let run_res = run_on_bg_while_pumping(move || {
+        let agent = smoke_mcp_agent();
+        let (req_res, req_raw) = smoke_mcp_tool(
+            &agent,
+            &mcp_url,
+            &sid,
+            160,
+            "browser_request_remote_login",
+            &serde_json::json!({
+                "workspace_id": ws_id_str,
+                "reason": "macOS smoke remote login verification"
+            }),
+        )?;
+        if req_res["isError"] == true || req_raw.contains("smoke-host-token") {
+            return Err(format!("browser_request_remote_login failed: {req_res}"));
+        }
+        let rl_sid = req_res["structuredContent"]["session_id"]
+            .as_str()
+            .ok_or("missing remote login session_id")?
+            .to_owned();
+        if relay_state_bg.lock().expect("smoke relay lock").frame_count < 1 {
+            return Err("mock sync server did not receive initial PNG frame".into());
+        }
+        {
+            let mut g = relay_state_bg.lock().expect("smoke relay lock");
+            g.events.push(serde_json::json!({
+                "seq": 1,
+                "action": { "type": "click", "x": 40.0, "y": 40.0, "button": "left" }
+            }));
+            g.events.push(serde_json::json!({
+                "seq": 2,
+                "action": { "type": "insert_text", "text": "remote-smoke", "submit": false }
+            }));
+        }
+        thread::sleep(Duration::from_millis(350));
+        "completed".clone_into(&mut relay_state_bg.lock().expect("smoke relay lock").status);
+
+        let (wait_res, _) = smoke_mcp_tool(
+            &agent,
+            &mcp_url,
+            &sid,
+            161,
+            "browser_wait_remote_login",
+            &serde_json::json!({ "session_id": rl_sid, "timeout_ms": 5000 }),
+        )?;
+        if wait_res["isError"] == true || wait_res["structuredContent"]["status"] != "completed" {
+            return Err(format!("browser_wait_remote_login failed: {wait_res}"));
+        }
+        Ok(())
+    });
+
+    let _ = with_controller_mut(|c| {
+        let _ = c.set_sync_url_for_admin(prev_sync_url);
+    });
+    drop(sync_srv);
+    run_res
+}
+
 fn capture_mcp_settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     for (theme_code, name) in [(0, "sumi"), (1, "yuki")] {
         super::ss_rust_on_menu_theme(theme_code);
@@ -9550,7 +9819,7 @@ fn verify_macos_mcp_live_session(w: WindowId, env: &mut SmokeEnv) -> Result<(), 
 
     let mut server = crate::mcp::McpHttpServer::start(
         "127.0.0.1:0".parse().expect("loopback socket addr"),
-        Arc::new(super::MacosMcpBackend),
+        Arc::new(super::MacosMcpBackend::new()),
     )
     .map_err(|e| format!("failed to start macOS MCP HTTP server: {e}"))?;
     let base_url = format!("http://{}", server.local_addr());
@@ -9560,6 +9829,8 @@ fn verify_macos_mcp_live_session(w: WindowId, env: &mut SmokeEnv) -> Result<(), 
     let (session_id, mcp_ws_id) =
         run_on_bg_while_pumping(move || run_mcp_live_protocol_sequence(&bg_base, &login_url))?;
     env.created_workspaces.push(mcp_ws_id);
+
+    verify_macos_remote_login_relay(&base_url, &session_id, mcp_ws_id)?;
 
     // Verify settings UI for Bitwarden MCP folders & Workspace MCP allow toggle, and capture 4 PNGs.
     settings_probe(w, 1)?;

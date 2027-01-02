@@ -239,9 +239,24 @@ starstream-browser vault disallow-folder Personal
 # Workspace の作成と MCP 操作許可の切り替え
 starstream-browser workspace create Automation --preferred-folder AI
 starstream-browser workspace set-mcp-access Automation allow
+
+# 同期サーバー（URL クリーンルール・Workspace 構成・遠隔ログイン中継）の設定と同期
+starstream-browser sync set-url https://sync.example.com
+starstream-browser sync status
+starstream-browser sync now
+starstream-browser sync clear-url
 ```
 
 MCP クライアントは `http://127.0.0.1:45921/mcp`（Streamable HTTP）へ直接接続するか、stdio トランスポートを使う場合は `starstream-browser mcp`（任意で `--url` または環境変数 `STARSTREAM_MCP_URL`）を接続コマンドに指定します。
+
+### 遠隔ログイン代行（MCP 4 ツール）
+
+同期サーバー URL（`starstream-browser sync set-url <URL>` または設定画面の同期 URL）が設定されているとき、AI エージェントが 2FA や CAPTCHA などの認証壁に遭遇したら、以下の MCP ツールで別端末のブラウザから画面操作を代行してもらい、元の Workspace セッションのまま作業を続行できます。
+
+- `browser_request_remote_login`: 対象 Workspace の現在のタブ画面を同期サーバーへ中継開始し、人間がブラウザで開く `viewer_url` と `session_id` を返します（`mcp_allowed` が無効な Workspace は拒否）。
+- `browser_remote_login_status`: 指定セッション（または対象 Workspace の最新セッション）の状態・視聴者接続有無・現在の URL / タイトルを返します。
+- `browser_wait_remote_login`: セッションが `completed` / `cancelled` / `expired` に遷移するまで待機し、終了時のページ状態を返します（タイムアウト時はセッションをキャンセルせずタイムアウトエラーを返します）。
+- `browser_cancel_remote_login`: 進行中の遠隔ログイン中継セッションをキャンセルしてフレーム送信と入力転送を停止します。
 
 ## データの保存と保護
 
@@ -263,6 +278,7 @@ Linux 版では同じディレクトリに Workspace ごとのサイトデータ
 | `status [--state <PATH>]` | デーモン・Bitwarden・Workspace の状態を表示 |
 | `vault <status\|unlock\|lock\|sync\|allow-folder\|disallow-folder>` | Bitwarden 解錠・施錠・再同期・MCP 許可フォルダを管理 |
 | `workspace <list\|create\|delete\|set-mcp-access>` | Workspace の一覧・作成・削除・MCP 操作許可を管理 |
+| `sync <status\|set-url\|clear-url\|now>` | 同期サーバー URL の設定・確認・手動同期を管理 |
 | `--state <path>` | 状態保存 JSON のパスを指定（環境変数 `STARSTREAM_STATE_PATH`） |
 | `--mcp-listen <HOST:PORT\|off>` | ローカル MCP HTTP サーバーの待ち受けアドレスを指定（既定 `127.0.0.1:45921`） |
 | `--smoke-background` | ウィンドウを透明にして背面に置く（`STARSTREAM_SMOKE_BACKGROUND=1` と同じ） |

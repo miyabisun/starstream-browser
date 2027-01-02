@@ -37,6 +37,11 @@ use crate::{
         McpWorkspaceInfo, McpWorkspaceList,
     },
     password_gen::{PasswordCharFlags, PasswordGeneratorOptions},
+    remote_login::{
+        McpRemoteLoginCancelResult, McpRemoteLoginRequestResult, McpRemoteLoginStatusResult,
+        McpRemoteLoginWaitResult, RemoteLoginHost, RemoteLoginManager, RemoteLoginPageSnapshot,
+        RemoteTabSummary,
+    },
     tabs::{ScrollPosition, TabId, TabStackId},
     theme::{SystemAppearance, ThemeMode},
     ui_state::{
@@ -697,7 +702,7 @@ pub fn run_native_app(
     unsafe { ss_macos_runtime_ready() };
 
     if let Some(addr) = mcp_addr {
-        match McpHttpServer::start(addr, Arc::new(MacosMcpBackend)) {
+        match McpHttpServer::start(addr, Arc::new(MacosMcpBackend::new())) {
             Ok(server) => {
                 RUNTIME.with(|cell| {
                     if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -2917,8 +2922,95 @@ pub extern "C" fn ss_rust_clean_action(action: *const c_char, value: *const c_ch
 
 // --- macOS live WKWebView MCP backend (main-thread non-blocking dispatch) ---
 
+struct MacosRemoteLoginHost;
+
+impl RemoteLoginHost for MacosRemoteLoginHost {
+    fn sync_server_url(&self) -> Result<Option<String>, McpBackendError> {
+        dispatch_mcp_request(McpRequest::SyncServerUrl)
+    }
+
+    fn resolve_workspace_id(&self, workspace_id: Option<Uuid>) -> Result<Uuid, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::RemoteLoginPageSnapshot { workspace_id, tx })
+            .map(|snap| snap.workspace_id)
+    }
+
+    fn capture_page_snapshot(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>), McpBackendError> {
+        let png = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotPng {
+            workspace_id: Some(workspace_id),
+            tx,
+        })?;
+        let snap = self.read_page_snapshot(workspace_id)?;
+        Ok((snap, png))
+    }
+
+    fn read_page_snapshot(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<RemoteLoginPageSnapshot, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::RemoteLoginPageSnapshot {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+    }
+
+    fn eval_page_js(&self, workspace_id: Uuid, script: &str) -> Result<String, McpBackendError> {
+        let script_body = script.to_owned();
+        dispatch_mcp_request(|tx| McpRequest::EvalPageJs {
+            workspace_id: Some(workspace_id),
+            script_body,
+            tx,
+        })
+    }
+
+    fn go_back(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoBack {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn go_forward(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoForward {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn reload(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::Reload {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn switch_tab(&self, workspace_id: Uuid, tab_id: TabId) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::TabSwitch {
+            workspace_id: Some(workspace_id),
+            tab_id,
+            tx,
+        })
+        .map(|_| ())
+    }
+}
+
 /// Thread-safe `McpBrowserBackend` dispatching requests onto the macOS `AppKit` main queue.
-pub(crate) struct MacosMcpBackend;
+pub(crate) struct MacosMcpBackend {
+    remote_login: RemoteLoginManager,
+}
+
+impl MacosMcpBackend {
+    pub(crate) fn new() -> Self {
+        Self {
+            remote_login: RemoteLoginManager::new(Arc::new(MacosRemoteLoginHost)),
+        }
+    }
+}
 
 enum McpRequest {
     WorkspaceList(SyncSender<Result<McpWorkspaceList, McpBackendError>>),
@@ -2991,6 +3083,11 @@ enum McpRequest {
         workspace_id: Option<Uuid>,
         cipher_id: Option<String>,
         tx: SyncSender<Result<McpAutofillLoginResult, McpBackendError>>,
+    },
+    SyncServerUrl(SyncSender<Result<Option<String>, McpBackendError>>),
+    RemoteLoginPageSnapshot {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<RemoteLoginPageSnapshot, McpBackendError>>,
     },
 }
 
@@ -3219,6 +3316,38 @@ impl McpBrowserBackend for MacosMcpBackend {
             cipher_id,
             tx,
         })
+    }
+
+    fn request_remote_login(
+        &self,
+        workspace_id: Option<Uuid>,
+        reason: Option<&str>,
+    ) -> Result<McpRemoteLoginRequestResult, McpBackendError> {
+        self.remote_login.request_remote_login(workspace_id, reason)
+    }
+
+    fn remote_login_status(
+        &self,
+        session_id: Option<&str>,
+        workspace_id: Option<Uuid>,
+    ) -> Result<McpRemoteLoginStatusResult, McpBackendError> {
+        self.remote_login
+            .remote_login_status(session_id, workspace_id)
+    }
+
+    fn wait_remote_login(
+        &self,
+        session_id: &str,
+        timeout_ms: u64,
+    ) -> Result<McpRemoteLoginWaitResult, McpBackendError> {
+        self.remote_login.wait_remote_login(session_id, timeout_ms)
+    }
+
+    fn cancel_remote_login(
+        &self,
+        session_id: &str,
+    ) -> Result<McpRemoteLoginCancelResult, McpBackendError> {
+        self.remote_login.cancel_remote_login(session_id)
     }
 }
 
@@ -3911,8 +4040,68 @@ fn handle_mcp_page_and_vault_request(req: McpRequest) {
         } => {
             handle_mcp_autofill_login(workspace_id, cipher_id.as_deref(), tx);
         }
+        McpRequest::SyncServerUrl(tx) => {
+            let res = with_controller(|ctrl| ctrl.persisted().url_clean_sync_url.clone())
+                .ok_or_else(|| McpBackendError::Internal("macOS runtime unavailable".into()));
+            let _ = tx.send(res);
+        }
+        McpRequest::RemoteLoginPageSnapshot { workspace_id, tx } => {
+            handle_mcp_remote_login_snapshot(workspace_id, &tx);
+        }
         _ => {}
     }
+}
+
+fn handle_mcp_remote_login_snapshot(
+    workspace_id: Option<Uuid>,
+    tx: &SyncSender<Result<RemoteLoginPageSnapshot, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        let summary = read_mcp_page_summary(ctrl, win, ws_id, tab_id);
+        let ws = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))?;
+        let tabs = ws
+            .tabs()
+            .tabs()
+            .iter()
+            .map(|t| RemoteTabSummary {
+                id: t.id.to_string(),
+                url: if t.id == tab_id {
+                    summary.url.clone()
+                } else {
+                    t.url.clone()
+                },
+                title: if t.id == tab_id {
+                    summary.title.clone()
+                } else {
+                    t.title.clone()
+                },
+                is_active: t.id == tab_id,
+            })
+            .collect();
+        Ok(RemoteLoginPageSnapshot {
+            workspace_id: ws_id,
+            workspace_name: ws.name().to_owned(),
+            tab_id,
+            url: summary.url,
+            title: summary.title,
+            tabs,
+        })
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
 }
 
 fn handle_mcp_autofill_login(
@@ -4049,7 +4238,9 @@ pub extern "C" fn ss_rust_process_mcp_queue() {
             | McpRequest::CaptureScreenshotPng { .. }
             | McpRequest::VaultStatus(_)
             | McpRequest::ListLoginCandidates { .. }
-            | McpRequest::AutofillLogin { .. } => handle_mcp_page_and_vault_request(req),
+            | McpRequest::AutofillLogin { .. }
+            | McpRequest::SyncServerUrl(_)
+            | McpRequest::RemoteLoginPageSnapshot { .. } => handle_mcp_page_and_vault_request(req),
         }
     }
 }

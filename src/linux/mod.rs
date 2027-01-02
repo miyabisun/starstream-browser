@@ -42,6 +42,11 @@ use crate::{
         McpHttpServer, McpPageSummary, McpTabCloseResult, McpTabInfo, McpTabList, McpVaultStatus,
         McpWorkspaceInfo, McpWorkspaceList,
     },
+    remote_login::{
+        McpRemoteLoginCancelResult, McpRemoteLoginRequestResult, McpRemoteLoginStatusResult,
+        McpRemoteLoginWaitResult, RemoteLoginHost, RemoteLoginManager, RemoteLoginPageSnapshot,
+        RemoteTabSummary,
+    },
     storage::{
         DEFAULT_MCP_LISTEN_ADDR, load_state_or_recover, normalize_mcp_allowed_vault_folders,
         save_state_atomic,
@@ -459,6 +464,11 @@ enum McpRequest {
         cipher_id: Option<String>,
         tx: SyncSender<Result<McpAutofillLoginResult, McpBackendError>>,
     },
+    SyncServerUrl(SyncSender<Result<Option<String>, McpBackendError>>),
+    RemoteLoginPageSnapshot {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<RemoteLoginPageSnapshot, McpBackendError>>,
+    },
 }
 
 enum MainTask {
@@ -661,7 +671,7 @@ pub fn run_headless_daemon(state_path: &Path, mcp_listen: Option<&str>) -> Resul
     let admin_server = AdminSocketServer::start(&state_dir)?;
     let mcp_server = match mcp_addr {
         Some(addr) => Some(
-            McpHttpServer::start(addr, Arc::new(LinuxMcpBackend))
+            McpHttpServer::start(addr, Arc::new(LinuxMcpBackend::new()))
                 .map_err(|err| format!("failed to start MCP HTTP server on {addr}: {err}"))?,
         ),
         None => None,
@@ -1214,7 +1224,94 @@ extern "C" fn ss_linux_rust_on_idle_tick() {
 
 // --- LinuxMcpBackend ---
 
-struct LinuxMcpBackend;
+struct LinuxRemoteLoginHost;
+
+impl RemoteLoginHost for LinuxRemoteLoginHost {
+    fn sync_server_url(&self) -> Result<Option<String>, McpBackendError> {
+        dispatch_mcp_request(McpRequest::SyncServerUrl)
+    }
+
+    fn resolve_workspace_id(&self, workspace_id: Option<Uuid>) -> Result<Uuid, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::RemoteLoginPageSnapshot { workspace_id, tx })
+            .map(|snap| snap.workspace_id)
+    }
+
+    fn capture_page_snapshot(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>), McpBackendError> {
+        let png = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotPng {
+            workspace_id: Some(workspace_id),
+            tx,
+        })?;
+        let snap = self.read_page_snapshot(workspace_id)?;
+        Ok((snap, png))
+    }
+
+    fn read_page_snapshot(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<RemoteLoginPageSnapshot, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::RemoteLoginPageSnapshot {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+    }
+
+    fn eval_page_js(&self, workspace_id: Uuid, script: &str) -> Result<String, McpBackendError> {
+        let script_body = script.to_owned();
+        dispatch_mcp_request(|tx| McpRequest::EvalPageJs {
+            workspace_id: Some(workspace_id),
+            script_body,
+            tx,
+        })
+    }
+
+    fn go_back(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoBack {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn go_forward(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoForward {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn reload(&self, workspace_id: Uuid) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::Reload {
+            workspace_id: Some(workspace_id),
+            tx,
+        })
+        .map(|_| ())
+    }
+
+    fn switch_tab(&self, workspace_id: Uuid, tab_id: TabId) -> Result<(), McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::TabSwitch {
+            workspace_id: Some(workspace_id),
+            tab_id,
+            tx,
+        })
+        .map(|_| ())
+    }
+}
+
+struct LinuxMcpBackend {
+    remote_login: RemoteLoginManager,
+}
+
+impl LinuxMcpBackend {
+    fn new() -> Self {
+        Self {
+            remote_login: RemoteLoginManager::new(Arc::new(LinuxRemoteLoginHost)),
+        }
+    }
+}
 
 fn dispatch_mcp_request<T>(
     build: impl FnOnce(SyncSender<Result<T, McpBackendError>>) -> McpRequest,
@@ -1382,6 +1479,38 @@ impl McpBrowserBackend for LinuxMcpBackend {
             cipher_id,
             tx,
         })
+    }
+
+    fn request_remote_login(
+        &self,
+        workspace_id: Option<Uuid>,
+        reason: Option<&str>,
+    ) -> Result<McpRemoteLoginRequestResult, McpBackendError> {
+        self.remote_login.request_remote_login(workspace_id, reason)
+    }
+
+    fn remote_login_status(
+        &self,
+        session_id: Option<&str>,
+        workspace_id: Option<Uuid>,
+    ) -> Result<McpRemoteLoginStatusResult, McpBackendError> {
+        self.remote_login
+            .remote_login_status(session_id, workspace_id)
+    }
+
+    fn wait_remote_login(
+        &self,
+        session_id: &str,
+        timeout_ms: u64,
+    ) -> Result<McpRemoteLoginWaitResult, McpBackendError> {
+        self.remote_login.wait_remote_login(session_id, timeout_ms)
+    }
+
+    fn cancel_remote_login(
+        &self,
+        session_id: &str,
+    ) -> Result<McpRemoteLoginCancelResult, McpBackendError> {
+        self.remote_login.cancel_remote_login(session_id)
     }
 }
 
@@ -1570,7 +1699,9 @@ fn handle_mcp_request(req: McpRequest) {
         | McpRequest::CaptureScreenshotPng { .. }
         | McpRequest::VaultStatus(_)
         | McpRequest::ListLoginCandidates { .. }
-        | McpRequest::AutofillLogin { .. } => handle_mcp_page_and_vault_request(req),
+        | McpRequest::AutofillLogin { .. }
+        | McpRequest::SyncServerUrl(_)
+        | McpRequest::RemoteLoginPageSnapshot { .. } => handle_mcp_page_and_vault_request(req),
     }
 }
 
@@ -1964,8 +2095,69 @@ fn handle_mcp_page_and_vault_request(req: McpRequest) {
             cipher_id,
             tx,
         } => handle_mcp_autofill_login(workspace_id, cipher_id.as_deref(), tx),
+        McpRequest::SyncServerUrl(tx) => {
+            let res = with_runtime(|rt| rt.controller.persisted().url_clean_sync_url.clone())
+                .ok_or_else(|| McpBackendError::Internal("Linux runtime unavailable".into()));
+            let _ = tx.send(res);
+        }
+        McpRequest::RemoteLoginPageSnapshot { workspace_id, tx } => {
+            handle_mcp_remote_login_snapshot(workspace_id, &tx);
+        }
         _ => {}
     }
+}
+
+fn handle_mcp_remote_login_snapshot(
+    workspace_id: Option<Uuid>,
+    tx: &SyncSender<Result<RemoteLoginPageSnapshot, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_runtime_mut(|rt| {
+        let ctrl = &mut rt.controller;
+        let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        let summary = read_mcp_page_summary(ctrl, win, ws_id, tab_id);
+        let ws = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))?;
+        let tabs = ws
+            .tabs()
+            .tabs()
+            .iter()
+            .map(|t| RemoteTabSummary {
+                id: t.id.to_string(),
+                url: if t.id == tab_id {
+                    summary.url.clone()
+                } else {
+                    t.url.clone()
+                },
+                title: if t.id == tab_id {
+                    summary.title.clone()
+                } else {
+                    t.title.clone()
+                },
+                is_active: t.id == tab_id,
+            })
+            .collect();
+        Ok(RemoteLoginPageSnapshot {
+            workspace_id: ws_id,
+            workspace_name: ws.name().to_owned(),
+            tab_id,
+            url: summary.url,
+            title: summary.title,
+            tabs,
+        })
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
 }
 
 fn handle_mcp_eval_js(
@@ -4302,5 +4494,555 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    struct E2eRemoteRelayState {
+        host_token: String,
+        status: String,
+        frames: Vec<(Vec<u8>, Value)>,
+        events: Vec<Value>,
+        next_seq: u64,
+    }
+
+    struct ParsedE2eHttpReq {
+        method: String,
+        target: String,
+        headers: std::collections::HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn read_e2e_http_req(stream: &mut TcpStream) -> Option<ParsedE2eHttpReq> {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        let end = header_end?;
+        let head = String::from_utf8_lossy(&buf[..end]);
+        let mut lines = head.lines();
+        let mut first = lines.next()?.split_whitespace();
+        let method = first.next()?.to_owned();
+        let target = first.next()?.to_owned();
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let body = buf[end..buf.len().min(end + content_len)].to_vec();
+        Some(ParsedE2eHttpReq {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    fn write_e2e_http(
+        stream: &mut TcpStream,
+        status: &str,
+        content_type: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    fn handle_e2e_site_route(stream: &mut TcpStream, req: &ParsedE2eHttpReq, path: &str) -> bool {
+        if req.method == "GET" && path == "/login" {
+            let html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Remote Login Wall</title></head>
+<body style="margin:0;padding:0;background:#111;color:#fff;font-family:sans-serif;">
+  <form id="login-form" method="POST" action="/do-login">
+    <input id="rl-user" name="user" type="text" style="position:fixed;left:40px;top:40px;width:240px;height:32px;" />
+    <input id="rl-pass" name="pass" type="password" style="position:fixed;left:40px;top:92px;width:240px;height:32px;" />
+    <button id="rl-submit" type="submit" style="position:fixed;left:40px;top:144px;width:120px;height:36px;">Sign In</button>
+  </form>
+</body>
+</html>"#;
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                html.as_bytes(),
+            );
+            return true;
+        }
+        if req.method == "POST" && path == "/do-login" {
+            let form = String::from_utf8_lossy(&req.body);
+            if form.contains("user=operator%40example.com") && form.contains("pass=2fa-pass-9876") {
+                write_e2e_http(
+                    stream,
+                    "302 Found",
+                    "text/plain",
+                    "Location: /dashboard\r\nSet-Cookie: rl_session=verified-token-42; HttpOnly; Path=/\r\n",
+                    b"",
+                );
+            } else {
+                write_e2e_http(
+                    stream,
+                    "401 Unauthorized",
+                    "text/plain",
+                    "",
+                    b"invalid credentials",
+                );
+            }
+            return true;
+        }
+        if req.method == "GET" && path == "/dashboard" {
+            let authed = req
+                .headers
+                .get("cookie")
+                .is_some_and(|c| c.contains("rl_session=verified-token-42"));
+            if authed {
+                let html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Authenticated Dashboard</title></head>
+<body style="margin:0;padding:24px;background:#0a2a1a;color:#eafff2;font-family:sans-serif;">
+  <h1>Welcome Authenticated Operator</h1>
+  <p id="secret-banner">Remote login session active</p>
+</body>
+</html>"#;
+                write_e2e_http(
+                    stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "",
+                    html.as_bytes(),
+                );
+            } else {
+                write_e2e_http(
+                    stream,
+                    "401 Unauthorized",
+                    "text/html; charset=utf-8",
+                    "",
+                    b"<h1>Login Required</h1>",
+                );
+            }
+            return true;
+        }
+        if path == "/api/v1/url-clean-rules" {
+            let payload =
+                json!({ "revision": 1, "updated_at": "2027-01-01T00:00:00Z", "rules": [] })
+                    .to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return true;
+        }
+        if path == "/api/v1/workspaces" {
+            let payload =
+                json!({ "revision": 1, "updated_at": "2027-01-01T00:00:00Z", "workspaces": [] })
+                    .to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return true;
+        }
+        false
+    }
+
+    fn handle_e2e_remote_login_conn(
+        stream: &mut TcpStream,
+        state: &Arc<Mutex<E2eRemoteRelayState>>,
+    ) {
+        let Some(req) = read_e2e_http_req(stream) else {
+            return;
+        };
+        let (path, query) = req
+            .target
+            .split_once('?')
+            .unwrap_or((req.target.as_str(), ""));
+        if handle_e2e_site_route(stream, &req, path) {
+            return;
+        }
+
+        if req.method == "POST" && path == "/api/v1/remote-login/sessions" {
+            let token = state.lock().expect("lock").host_token.clone();
+            let payload = json!({
+                "session_id": "e2e-rl-session-1",
+                "host_token": token,
+                "viewer_path": "/login/e2e-rl-session-1",
+                "status": "active",
+                "created_at": "2027-01-01T00:00:00Z",
+                "expires_at": "2027-01-01T00:15:00Z",
+                "ttl_seconds": 900
+            })
+            .to_string();
+            write_e2e_http(
+                stream,
+                "201 Created",
+                "application/json",
+                "",
+                payload.as_bytes(),
+            );
+            return;
+        }
+        if req.method == "PUT" && path.ends_with("/frame") {
+            handle_e2e_put_frame(stream, &req, state);
+            return;
+        }
+        if req.method == "GET" && path.ends_with("/events") {
+            handle_e2e_get_events(stream, &req, query, state);
+            return;
+        }
+        if req.method == "POST" && path.ends_with("/input") {
+            let action: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            let mut g = state.lock().expect("lock");
+            g.next_seq += 1;
+            let seq = g.next_seq;
+            g.events.push(json!({ "seq": seq, "action": action }));
+            let payload = json!({ "seq": seq, "status": g.status }).to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return;
+        }
+        if req.method == "POST" && (path.ends_with("/complete") || path.ends_with("/cancel")) {
+            let next = if path.ends_with("/complete") {
+                "completed"
+            } else {
+                "cancelled"
+            };
+            state.lock().expect("lock").status = next.to_owned();
+            let payload = json!({ "session_id": "e2e-rl-session-1", "status": next }).to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return;
+        }
+
+        write_e2e_http(stream, "404 Not Found", "text/plain", "", b"not found");
+    }
+
+    fn handle_e2e_put_frame(
+        stream: &mut TcpStream,
+        req: &ParsedE2eHttpReq,
+        state: &Arc<Mutex<E2eRemoteRelayState>>,
+    ) {
+        let mut g = state.lock().expect("lock");
+        let expected = format!("Bearer {}", g.host_token);
+        if req.headers.get("authorization").map(String::as_str) != Some(expected.as_str()) {
+            write_e2e_http(
+                stream,
+                "403 Forbidden",
+                "application/json",
+                "",
+                br#"{"error":"invalid_host_token"}"#,
+            );
+            return;
+        }
+        let meta = req
+            .headers
+            .get("x-starstream-meta")
+            .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw).ok())
+            .and_then(|bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_else(|| json!({}));
+        g.frames.push((req.body.clone(), meta));
+        let payload = json!({
+            "frame_seq": g.frames.len(),
+            "status": g.status,
+            "viewer_connected": true
+        })
+        .to_string();
+        write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+    }
+
+    fn handle_e2e_get_events(
+        stream: &mut TcpStream,
+        req: &ParsedE2eHttpReq,
+        query: &str,
+        state: &Arc<Mutex<E2eRemoteRelayState>>,
+    ) {
+        let after: u64 = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("after="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        loop {
+            let g = state.lock().expect("lock");
+            let expected = format!("Bearer {}", g.host_token);
+            if req.headers.get("authorization").map(String::as_str) != Some(expected.as_str()) {
+                write_e2e_http(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    "",
+                    br#"{"error":"invalid_host_token"}"#,
+                );
+                return;
+            }
+            let pending: Vec<Value> = g
+                .events
+                .iter()
+                .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
+                .cloned()
+                .collect();
+            if !pending.is_empty() || g.status != "active" || Instant::now() >= deadline {
+                let payload = json!({
+                    "status": g.status,
+                    "viewer_connected": true,
+                    "last_seq": g.next_seq,
+                    "events": pending
+                })
+                .to_string();
+                write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+                return;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct CombinedRemoteLoginServer {
+        origin: String,
+        relay_state: Arc<Mutex<E2eRemoteRelayState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl CombinedRemoteLoginServer {
+        fn start() -> Self {
+            let relay_state = Arc::new(Mutex::new(E2eRemoteRelayState {
+                host_token: "e2e-secret-host-token-xyz".to_owned(),
+                status: "active".to_owned(),
+                frames: Vec::new(),
+                events: Vec::new(),
+                next_seq: 0,
+            }));
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind combined e2e server");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking combined listener");
+            let srv_addr = listener.local_addr().expect("combined local addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let state_bg = Arc::clone(&relay_state);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let st = Arc::clone(&state_bg);
+                    thread::spawn(move || handle_e2e_remote_login_conn(&mut stream, &st));
+                }
+            });
+            Self {
+                origin: format!("http://{srv_addr}"),
+                relay_state,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for CombinedRemoteLoginServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn verify_remote_login_viewer_flow(
+        origin: &str,
+        rl_session_id: &str,
+        relay_state: &Arc<Mutex<E2eRemoteRelayState>>,
+    ) {
+        let agent = ureq::Agent::new_with_defaults();
+        let input_endpoint = format!("{origin}/api/v1/remote-login/sessions/{rl_session_id}/input");
+        for action in [
+            json!({ "type": "click", "x": 160.0, "y": 56.0, "button": "left" }),
+            json!({ "type": "insert_text", "text": "operator@example.com", "submit": false }),
+            json!({ "type": "key", "key": "Tab" }),
+            json!({ "type": "insert_text", "text": "2fa-pass-9876", "submit": true }),
+        ] {
+            let resp = agent
+                .post(&input_endpoint)
+                .send_json(&action)
+                .expect("POST viewer input");
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "viewer input accepted: {action}"
+            );
+        }
+
+        let nav_deadline = Instant::now() + Duration::from_secs(10);
+        let mut reached_dashboard = false;
+        while Instant::now() < nav_deadline {
+            let g = relay_state.lock().expect("lock relay state");
+            if let Some((png, meta)) = g
+                .frames
+                .iter()
+                .rev()
+                .find(|(_, m)| m["url"].as_str().is_some_and(|u| u.ends_with("/dashboard")))
+            {
+                assert_eq!(
+                    parse_png_dimensions(png),
+                    Ok((1280, 800)),
+                    "post-login dashboard PNG must be 1280x800"
+                );
+                assert_eq!(
+                    meta["title"], "Authenticated Dashboard",
+                    "post-login metadata title must reflect /dashboard"
+                );
+                reached_dashboard = true;
+                break;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            reached_dashboard,
+            "WebKit2GTK must submit login form via relayed input and upload /dashboard frame"
+        );
+
+        let complete_resp = agent
+            .post(&format!(
+                "{origin}/api/v1/remote-login/sessions/{rl_session_id}/complete"
+            ))
+            .send_empty()
+            .expect("POST complete");
+        assert_eq!(
+            complete_resp.status().as_u16(),
+            200,
+            "complete endpoint returns 200"
+        );
+    }
+
+    #[test]
+    fn linux_headless_webkit2gtk_remote_login_relay_e2e() {
+        let bin = starstream_bin_path();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state_path = temp.path().join("state.json");
+        let state_str = state_path.to_string_lossy().into_owned();
+
+        let srv = CombinedRemoteLoginServer::start();
+        let mcp_port = pick_ephemeral_port();
+        let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
+        let mut daemon = spawn_headless_daemon(&bin, &state_path, mcp_port);
+
+        let _ = run_cli_json(
+            &bin,
+            &["sync", "set-url", &srv.origin, "--state", &state_str],
+            None,
+        );
+        let _ = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            100,
+            "browser_navigate",
+            &json!({ "url": format!("{}/login", srv.origin) }),
+        ));
+
+        let req_raw = mcp_tool_call(
+            &mcp_url,
+            101,
+            "browser_request_remote_login",
+            &json!({ "reason": "Complete interactive login and 2FA" }),
+        );
+        assert!(
+            !req_raw.to_string().contains("e2e-secret-host-token-xyz"),
+            "MCP response must never expose host_token: {req_raw}"
+        );
+        let req_data = parse_tool_json(&req_raw);
+        let rl_session_id = req_data["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+        assert_eq!(
+            req_data["viewer_url"],
+            format!("{}/login/{rl_session_id}", srv.origin),
+            "viewer_url matches sync base + /login/<session_id>"
+        );
+
+        {
+            let g = srv.relay_state.lock().expect("lock relay state");
+            assert!(
+                !g.frames.is_empty(),
+                "sync server must have received initial frame"
+            );
+            assert_eq!(
+                parse_png_dimensions(&g.frames[0].0),
+                Ok((1280, 800)),
+                "initial remote login frame must be a valid 1280x800 PNG"
+            );
+            assert!(
+                g.frames[0].1["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/login")),
+                "initial frame metadata URL must be /login: {}",
+                g.frames[0].1
+            );
+        }
+
+        verify_remote_login_viewer_flow(&srv.origin, &rl_session_id, &srv.relay_state);
+
+        let waited = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            102,
+            "browser_wait_remote_login",
+            &json!({ "session_id": rl_session_id, "timeout_ms": 5000 }),
+        ));
+        assert_eq!(
+            waited["status"], "completed",
+            "browser_wait_remote_login returns completed"
+        );
+        assert!(
+            waited["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/dashboard")),
+            "browser_wait_remote_login returns /dashboard URL: {waited}"
+        );
+
+        let snap = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            103,
+            "browser_snapshot",
+            &json!({}),
+        ));
+        assert!(
+            snap["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/dashboard")),
+            "browser_snapshot stays on authenticated /dashboard: {snap}"
+        );
+        assert!(
+            snap["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Welcome Authenticated Operator")
+                    && t.contains("Remote login session active")),
+            "authenticated dashboard content must be readable by AI after remote login: {snap}"
+        );
+
+        daemon.terminate_gracefully();
     }
 }

@@ -21,6 +21,11 @@ use uuid::Uuid;
 
 use crate::{
     autofill::{AutofillError, FilledFields},
+    remote_login::{
+        DEFAULT_REMOTE_LOGIN_WAIT_TIMEOUT_MS, MAX_REMOTE_LOGIN_WAIT_TIMEOUT_MS,
+        MIN_REMOTE_LOGIN_WAIT_TIMEOUT_MS, McpRemoteLoginCancelResult, McpRemoteLoginRequestResult,
+        McpRemoteLoginStatusResult, McpRemoteLoginWaitResult,
+    },
     tabs::TabId,
     ui_state::parse_png_dimensions,
     vaultwarden::{McpLoginCandidateSummary, VaultError},
@@ -256,6 +261,29 @@ pub trait McpBrowserBackend: Send + Sync + 'static {
         workspace_id: Option<Uuid>,
         cipher_id: Option<&str>,
     ) -> Result<McpAutofillLoginResult, McpBackendError>;
+
+    fn request_remote_login(
+        &self,
+        workspace_id: Option<Uuid>,
+        reason: Option<&str>,
+    ) -> Result<McpRemoteLoginRequestResult, McpBackendError>;
+
+    fn remote_login_status(
+        &self,
+        session_id: Option<&str>,
+        workspace_id: Option<Uuid>,
+    ) -> Result<McpRemoteLoginStatusResult, McpBackendError>;
+
+    fn wait_remote_login(
+        &self,
+        session_id: &str,
+        timeout_ms: u64,
+    ) -> Result<McpRemoteLoginWaitResult, McpBackendError>;
+
+    fn cancel_remote_login(
+        &self,
+        session_id: &str,
+    ) -> Result<McpRemoteLoginCancelResult, McpBackendError>;
 }
 
 /// Shared main-frame JavaScript generators used across OS webview backends.
@@ -984,6 +1012,37 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "cipher_id": { "type": "string", "description": "Optional specific cipher_id from browser_list_login_candidates" }
             }), &[])
         }),
+        json!({
+            "name": "browser_request_remote_login",
+            "description": "Start a remote login relay session via the configured sync server so a human can complete interactive login or 2FA in the target workspace.",
+            "inputSchema": tool_schema(&json!({
+                "workspace_id": ws_id_prop(),
+                "reason": { "type": "string", "description": "Short reason shown to the human operator (e.g. 2FA or CAPTCHA required)" }
+            }), &[])
+        }),
+        json!({
+            "name": "browser_remote_login_status",
+            "description": "Inspect the current state of a remote login relay session by session_id or latest session for a workspace.",
+            "inputSchema": tool_schema(&json!({
+                "session_id": { "type": "string", "description": "Optional remote login session ID" },
+                "workspace_id": ws_id_prop()
+            }), &[])
+        }),
+        json!({
+            "name": "browser_wait_remote_login",
+            "description": "Wait until a remote login relay session reaches completed, cancelled, or expired status (or timeout_ms elapses without cancelling).",
+            "inputSchema": tool_schema(&json!({
+                "session_id": { "type": "string", "description": "Remote login session ID" },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600_000, "description": "Wait timeout in milliseconds (default 120000)" }
+            }), &["session_id"])
+        }),
+        json!({
+            "name": "browser_cancel_remote_login",
+            "description": "Cancel an active remote login relay session and stop frame/input relaying.",
+            "inputSchema": tool_schema(&json!({
+                "session_id": { "type": "string", "description": "Remote login session ID" }
+            }), &["session_id"])
+        }),
     ]
 }
 
@@ -1225,6 +1284,28 @@ fn dispatch_tool_call(
         "browser_autofill_login" => Ok(ok_tool_result(&json!(
             backend.autofill_login(ws_id, opt_str(args, "cipher_id")?)?
         ))),
+        "browser_request_remote_login" => Ok(ok_tool_result(&json!(
+            backend.request_remote_login(ws_id, opt_str(args, "reason")?)?
+        ))),
+        "browser_remote_login_status" => Ok(ok_tool_result(&json!(
+            backend.remote_login_status(opt_str(args, "session_id")?, ws_id)?
+        ))),
+        "browser_wait_remote_login" => {
+            let sid = req_str(args, "session_id")?;
+            let timeout_ms = opt_u64(args, "timeout_ms")?
+                .unwrap_or(DEFAULT_REMOTE_LOGIN_WAIT_TIMEOUT_MS)
+                .clamp(
+                    MIN_REMOTE_LOGIN_WAIT_TIMEOUT_MS,
+                    MAX_REMOTE_LOGIN_WAIT_TIMEOUT_MS,
+                );
+            Ok(ok_tool_result(&json!(
+                backend.wait_remote_login(sid, timeout_ms)?
+            )))
+        }
+        "browser_cancel_remote_login" => {
+            let sid = req_str(args, "session_id")?;
+            Ok(ok_tool_result(&json!(backend.cancel_remote_login(sid)?)))
+        }
         _ => Err(McpBackendError::InvalidArgument(format!(
             "unknown tool: {name}"
         ))),
@@ -1777,7 +1858,7 @@ pub fn run_stdio_bridge_with_io<R: BufRead, W: Write>(
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(35)))
+        .timeout_global(Some(Duration::from_secs(620)))
         .build()
         .new_agent();
     let mut session_id: Option<String> = None;
@@ -2549,6 +2630,83 @@ mod tests {
                 rejection_reason: None,
             })
         }
+
+        fn request_remote_login(
+            &self,
+            workspace_id: Option<Uuid>,
+            _reason: Option<&str>,
+        ) -> Result<McpRemoteLoginRequestResult, McpBackendError> {
+            let state = self.state.lock().expect("lock");
+            let ws_id = Self::resolve_allowed_workspace_id(&state, workspace_id)?;
+            let ws = state.registry.workspace(ws_id).expect("ws");
+            let tab = ws.tabs().active_tab();
+            Ok(McpRemoteLoginRequestResult {
+                session_id: "mock-session-1".to_owned(),
+                viewer_url: "https://sync.example.com/login/mock-session-1".to_owned(),
+                status: crate::remote_login::SessionStatus::Active,
+                workspace_id: ws_id,
+                workspace_name: ws.name().to_owned(),
+                tab_id: tab.id,
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                expires_at: "2027-01-01T00:15:00Z".to_owned(),
+            })
+        }
+
+        fn remote_login_status(
+            &self,
+            session_id: Option<&str>,
+            workspace_id: Option<Uuid>,
+        ) -> Result<McpRemoteLoginStatusResult, McpBackendError> {
+            let state = self.state.lock().expect("lock");
+            let ws_id = Self::resolve_allowed_workspace_id(&state, workspace_id)?;
+            let ws = state.registry.workspace(ws_id).expect("ws");
+            let tab = ws.tabs().active_tab();
+            Ok(McpRemoteLoginStatusResult {
+                session_id: session_id.unwrap_or("mock-session-1").to_owned(),
+                status: crate::remote_login::SessionStatus::Active,
+                viewer_connected: true,
+                viewer_url: "https://sync.example.com/login/mock-session-1".to_owned(),
+                workspace_id: ws_id,
+                workspace_name: ws.name().to_owned(),
+                tab_id: tab.id,
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                expires_at: "2027-01-01T00:15:00Z".to_owned(),
+            })
+        }
+
+        fn wait_remote_login(
+            &self,
+            session_id: &str,
+            _timeout_ms: u64,
+        ) -> Result<McpRemoteLoginWaitResult, McpBackendError> {
+            let state = self.state.lock().expect("lock");
+            let ws_id = state.active_workspace_id;
+            let ws = state.registry.workspace(ws_id).expect("ws");
+            let tab = ws.tabs().active_tab();
+            Ok(McpRemoteLoginWaitResult {
+                session_id: session_id.to_owned(),
+                status: crate::remote_login::SessionStatus::Completed,
+                workspace_id: ws_id,
+                workspace_name: ws.name().to_owned(),
+                tab_id: tab.id,
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+            })
+        }
+
+        fn cancel_remote_login(
+            &self,
+            session_id: &str,
+        ) -> Result<McpRemoteLoginCancelResult, McpBackendError> {
+            let state = self.state.lock().expect("lock");
+            Ok(McpRemoteLoginCancelResult {
+                session_id: session_id.to_owned(),
+                status: crate::remote_login::SessionStatus::Cancelled,
+                workspace_id: state.active_workspace_id,
+            })
+        }
     }
 
     fn send_raw_http(addr: SocketAddr, request: &str) -> String {
@@ -2847,8 +3005,8 @@ mod tests {
                 .as_array()
                 .expect("tools array")
                 .len(),
-            26,
-            "all 26 MCP tools registered"
+            30,
+            "all 30 MCP tools registered"
         );
 
         let del_resp = agent
@@ -3035,6 +3193,56 @@ mod tests {
             call(48, "browser_tab_close", json!({ "tab_id": new_tab_id }))["isError"],
             false,
             "browser_tab_close succeeds"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn http_server_executes_remote_login_tools() {
+        let (_backend, mut server, agent, mcp_url) = start_test_server();
+        let session_id = init_session(&agent, &mcp_url);
+        let call =
+            |id, name, args: Value| call_mcp_tool(&agent, &mcp_url, &session_id, id, name, &args);
+
+        let rl_req = call(
+            49,
+            "browser_request_remote_login",
+            json!({ "reason": "Complete 2FA" }),
+        );
+        assert_eq!(
+            rl_req["isError"], false,
+            "browser_request_remote_login succeeds"
+        );
+        let rl_sid = rl_req["structuredContent"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+        assert_eq!(
+            call(
+                50,
+                "browser_remote_login_status",
+                json!({ "session_id": rl_sid })
+            )["structuredContent"]["viewer_connected"],
+            true,
+            "browser_remote_login_status reports viewer_connected"
+        );
+        assert_eq!(
+            call(
+                51,
+                "browser_wait_remote_login",
+                json!({ "session_id": rl_sid, "timeout_ms": 500 })
+            )["structuredContent"]["status"],
+            "completed",
+            "browser_wait_remote_login returns completed status"
+        );
+        assert_eq!(
+            call(
+                52,
+                "browser_cancel_remote_login",
+                json!({ "session_id": rl_sid })
+            )["structuredContent"]["status"],
+            "cancelled",
+            "browser_cancel_remote_login returns cancelled status"
         );
         server.shutdown();
     }
