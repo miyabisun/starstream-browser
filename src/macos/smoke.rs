@@ -3038,6 +3038,7 @@ fn execute_smoke_phases(
     let form_file_upload_and_drop = verify_form_file_upload_and_drop(win_work, env)?;
     let (autofill_applied, origin_blocked, spa_ok, autofill, security, prov_world_guard) =
         phase_verify_autofill_and_origin_guard(win_work, env)?;
+    verify_macos_mcp_live_session(win_work, env)?;
 
     verify_navigation_errors(win_work, env)?;
 
@@ -8999,6 +9000,633 @@ fn verify_form_file_upload_and_drop(
         ));
     }
     Ok(metrics)
+}
+
+fn run_on_bg_while_pumping<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let handle = thread::spawn(move || {
+        let res = f();
+        done_bg.store(true, Ordering::SeqCst);
+        res
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return Err("background MCP HTTP call timed out while pumping main loop".into());
+        }
+        pump_ms(15);
+    }
+    handle
+        .join()
+        .map_err(|_| "background MCP HTTP thread panicked".to_owned())?
+}
+
+fn build_mcp_smoke_vault_payload(
+    portal_origin: &str,
+    email: &str,
+    master_password: &str,
+) -> Result<SyncPayload, String> {
+    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 2_000 };
+    let master_key =
+        derive_master_key(master_password, email, kdf).map_err(|e| format!("kdf: {e}"))?;
+    let stretched = stretch_master_key(&master_key);
+    let user_key = SymmetricKey::xaes256_gcm([0x51; 16], [0x62; 32]);
+    let enc_user_key = encrypt_type2(&user_key.to_encoded_bytes(), &[0x04; 16], &stretched)
+        .map_err(|e| e.to_string())?;
+    let enc = |plain: &str, iv_byte: u8| -> Result<String, String> {
+        encrypt_cose_type7_utf8(plain, &[iv_byte; 24], &user_key).map_err(|e| e.to_string())
+    };
+    let login_uri = format!("{portal_origin}/login");
+    let folders = vec![
+        SyncFolder {
+            id: "f-ai".into(),
+            name: Some(enc("AI", 0x41)?),
+        },
+        SyncFolder {
+            id: "f-work".into(),
+            name: Some(enc("Work", 0x42)?),
+        },
+    ];
+    let ciphers = vec![
+        SyncCipher {
+            id: "cipher-ai".into(),
+            cipher_type: 1,
+            folder_id: Some("f-ai".into()),
+            name: Some(enc("Portal AI Agent", 0x50)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc("ai-agent@work.example", 0x51)?),
+                password: Some(enc("Ai-Agent-Pass-99!", 0x52)?),
+                totp: Some(enc(
+                    "otpauth://totp/Portal:ai?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+                    0x53,
+                )?),
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(&login_uri, 0x54)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+        SyncCipher {
+            id: "cipher-work-mcp".into(),
+            cipher_type: 1,
+            folder_id: Some("f-work".into()),
+            name: Some(enc("Portal Work Secret", 0x60)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc("work-secret@work.example", 0x61)?),
+                password: Some(enc("Work-Denied-Pass-77!", 0x62)?),
+                totp: None,
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(&login_uri, 0x64)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+        SyncCipher {
+            id: "cipher-uncat-mcp".into(),
+            cipher_type: 1,
+            folder_id: None,
+            name: Some(enc("Portal Uncategorized", 0x70)?),
+            key: None,
+            organization_id: None,
+            deleted_date: None,
+            login: Some(SyncLogin {
+                username: Some(enc("uncat@work.example", 0x71)?),
+                password: Some(enc("Uncat-Denied-Pass-55!", 0x72)?),
+                totp: None,
+                uris: Some(vec![SyncUri {
+                    uri: Some(enc(&login_uri, 0x74)?),
+                    match_mode: Some(3),
+                }]),
+            }),
+        },
+    ];
+    Ok(SyncPayload {
+        profile: SyncProfile {
+            id: Some("u-mcp-smoke".into()),
+            email: email.to_owned(),
+            key: Some(enc_user_key),
+            private_key: None,
+            account_keys: None,
+            organizations: Vec::new(),
+            kdf: Some(0),
+            kdf_iterations: Some(2_000),
+            kdf_memory: None,
+            kdf_parallelism: None,
+        },
+        folders,
+        ciphers,
+    })
+}
+
+fn smoke_mcp_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .new_agent()
+}
+
+fn smoke_mcp_post(
+    agent: &ureq::Agent,
+    mcp_url: &str,
+    session_id: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<(u16, Option<String>, String), String> {
+    let mut req = agent
+        .post(mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json");
+    if let Some(sid) = session_id {
+        req = req.header("mcp-session-id", sid);
+    }
+    let mut resp = req
+        .send_json(body)
+        .map_err(|e| format!("MCP POST failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("MCP POST body read failed: {e}"))?;
+    Ok((status, sid, text))
+}
+
+fn smoke_mcp_tool(
+    agent: &ureq::Agent,
+    mcp_url: &str,
+    session_id: &str,
+    id: u64,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<(serde_json::Value, String), String> {
+    let (status, _, raw) = smoke_mcp_post(
+        agent,
+        mcp_url,
+        Some(session_id),
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }),
+    )?;
+    if status != 200 {
+        return Err(format!("tools/call {name} returned HTTP {status}: {raw}"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid tool JSON for {name}: {e}"))?;
+    Ok((val["result"].clone(), raw))
+}
+
+fn mcp_smoke_handshake_and_workspace(
+    agent: &ureq::Agent,
+    base_url: &str,
+) -> Result<(String, Uuid), String> {
+    let health_url = format!("{base_url}/healthz");
+    let mut health_resp = agent
+        .get(&health_url)
+        .call()
+        .map_err(|e| format!("GET /healthz failed: {e}"))?;
+    if health_resp.status().as_u16() != 200 {
+        return Err(format!(
+            "GET /healthz returned HTTP {}",
+            health_resp.status().as_u16()
+        ));
+    }
+    let health_text = health_resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("read /healthz failed: {e}"))?;
+    let health_json: serde_json::Value =
+        serde_json::from_str(&health_text).map_err(|e| format!("bad /healthz json: {e}"))?;
+    if health_json["ok"] != true || health_json["platform"] != "macos" {
+        return Err(format!("unexpected /healthz payload: {health_json}"));
+    }
+
+    let mcp_url = format!("{base_url}/mcp");
+    let (init_status, sid, init_raw) = smoke_mcp_post(
+        agent,
+        &mcp_url,
+        None,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )?;
+    if init_status != 200 {
+        return Err(format!("initialize returned {init_status}: {init_raw}"));
+    }
+    let session_id = sid.ok_or("initialize missing mcp-session-id")?;
+    let (notif_status, _, _) = smoke_mcp_post(
+        agent,
+        &mcp_url,
+        Some(&session_id),
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )?;
+    if notif_status != 202 {
+        return Err(format!("notifications/initialized returned {notif_status}"));
+    }
+
+    let (tools_status, _, tools_raw) = smoke_mcp_post(
+        agent,
+        &mcp_url,
+        Some(&session_id),
+        &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )?;
+    if tools_status != 200 || !tools_raw.contains("browser_autofill_login") {
+        return Err(format!("tools/list failed: {tools_status} {tools_raw}"));
+    }
+
+    let (ws_list, _) = smoke_mcp_tool(
+        agent,
+        &mcp_url,
+        &session_id,
+        3,
+        "workspace_list",
+        &serde_json::json!({}),
+    )?;
+    if ws_list["isError"] == true {
+        return Err(format!("workspace_list failed: {ws_list}"));
+    }
+
+    let (created, _) = smoke_mcp_tool(
+        agent,
+        &mcp_url,
+        &session_id,
+        4,
+        "workspace_create",
+        &serde_json::json!({ "name": "MCP Agent", "preferred_vault_folder": "AI" }),
+    )?;
+    if created["isError"] == true {
+        return Err(format!("workspace_create failed: {created}"));
+    }
+    let mcp_ws_id_str = created["structuredContent"]["id"]
+        .as_str()
+        .ok_or("workspace_create missing id")?;
+    let mcp_ws_id = Uuid::parse_str(mcp_ws_id_str).map_err(|e| format!("bad uuid: {e}"))?;
+
+    let (selected, _) = smoke_mcp_tool(
+        agent,
+        &mcp_url,
+        &session_id,
+        5,
+        "workspace_select",
+        &serde_json::json!({ "workspace": "MCP Agent" }),
+    )?;
+    if selected["isError"] == true {
+        return Err(format!("workspace_select failed: {selected}"));
+    }
+    Ok((session_id, mcp_ws_id))
+}
+
+fn mcp_smoke_dom_interaction(
+    agent: &ureq::Agent,
+    mcp_url: &str,
+    session_id: &str,
+    mcp_ws_id_str: &str,
+    login_url: &str,
+) -> Result<(), String> {
+    let (nav, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        6,
+        "browser_navigate",
+        &serde_json::json!({ "workspace_id": mcp_ws_id_str, "url": login_url }),
+    )?;
+    if nav["isError"] == true
+        || !nav["structuredContent"]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("/login"))
+    {
+        return Err(format!("browser_navigate failed: {nav}"));
+    }
+
+    let (snap, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        7,
+        "browser_snapshot",
+        &serde_json::json!({ "workspace_id": mcp_ws_id_str }),
+    )?;
+    let elements = snap["structuredContent"]["elements"]
+        .as_array()
+        .ok_or("browser_snapshot missing elements")?;
+    if elements.is_empty()
+        || !snap["structuredContent"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Workspace 分離セッション認証フォーム"))
+    {
+        return Err(format!("browser_snapshot unexpected content: {snap}"));
+    }
+
+    let (filled, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        8,
+        "browser_fill",
+        &serde_json::json!({
+            "workspace_id": mcp_ws_id_str,
+            "selector": "#login-user",
+            "value": "mcp-filled@example.com"
+        }),
+    )?;
+    if filled["isError"] == true || filled["structuredContent"]["filled"] != true {
+        return Err(format!("browser_fill failed: {filled}"));
+    }
+
+    let (clicked, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        9,
+        "browser_click",
+        &serde_json::json!({
+            "workspace_id": mcp_ws_id_str,
+            "selector": "#login-user"
+        }),
+    )?;
+    if clicked["isError"] == true || clicked["structuredContent"]["clicked"] != true {
+        return Err(format!("browser_click failed: {clicked}"));
+    }
+
+    let (eval_user, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        10,
+        "browser_evaluate",
+        &serde_json::json!({
+            "workspace_id": mcp_ws_id_str,
+            "expression": "document.getElementById('login-user').value"
+        }),
+    )?;
+    if eval_user["structuredContent"]["value"] != "mcp-filled@example.com" {
+        return Err(format!("browser_evaluate user mismatch: {eval_user}"));
+    }
+    Ok(())
+}
+
+fn mcp_smoke_vault_and_screenshot(
+    agent: &ureq::Agent,
+    mcp_url: &str,
+    session_id: &str,
+    mcp_ws_id_str: &str,
+) -> Result<(), String> {
+    use base64::Engine;
+
+    let (cands, cands_raw) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        11,
+        "browser_list_login_candidates",
+        &serde_json::json!({ "workspace_id": mcp_ws_id_str }),
+    )?;
+    let cand_arr = cands["structuredContent"]["candidates"]
+        .as_array()
+        .ok_or("missing candidates array")?;
+    if cand_arr.len() != 1
+        || cand_arr[0]["cipher_id"] != "cipher-ai"
+        || cands_raw.contains("Ai-Agent-Pass-99!")
+    {
+        return Err(format!("unexpected MCP login candidates: {cands}"));
+    }
+
+    for (id, denied_cipher) in [(12, "cipher-work-mcp"), (13, "cipher-uncat-mcp")] {
+        let (denied, _) = smoke_mcp_tool(
+            agent,
+            mcp_url,
+            session_id,
+            id,
+            "browser_autofill_login",
+            &serde_json::json!({
+                "workspace_id": mcp_ws_id_str,
+                "cipher_id": denied_cipher
+            }),
+        )?;
+        if denied["isError"] != true {
+            return Err(format!(
+                "disallowed cipher {denied_cipher} must be rejected: {denied}"
+            ));
+        }
+    }
+
+    let (auto_res, auto_raw) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        14,
+        "browser_autofill_login",
+        &serde_json::json!({ "workspace_id": mcp_ws_id_str }),
+    )?;
+    if auto_res["isError"] == true
+        || auto_res["structuredContent"]["applied"] != true
+        || auto_res["structuredContent"]["cipher_id"] != "cipher-ai"
+        || auto_res["structuredContent"]["fields"]["username"] != true
+        || auto_res["structuredContent"]["fields"]["password"] != true
+        || auto_res["structuredContent"]["fields"]["totp"] != true
+        || auto_raw.contains("Ai-Agent-Pass-99!")
+        || auto_raw.contains("JBSWY3DPEHPK3PXP")
+    {
+        return Err(format!("MCP autofill failed or leaked secret: {auto_res}"));
+    }
+
+    let (eval_pw, eval_pw_raw) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        15,
+        "browser_evaluate",
+        &serde_json::json!({
+            "workspace_id": mcp_ws_id_str,
+            "expression": "document.getElementById('login-pass').value"
+        }),
+    )?;
+    if eval_pw["structuredContent"]["value"] != "[REDACTED_PASSWORD]"
+        || eval_pw_raw.contains("Ai-Agent-Pass-99!")
+    {
+        return Err(format!("password redaction failed: {eval_pw}"));
+    }
+
+    let (shot, _) = smoke_mcp_tool(
+        agent,
+        mcp_url,
+        session_id,
+        16,
+        "browser_screenshot",
+        &serde_json::json!({ "workspace_id": mcp_ws_id_str }),
+    )?;
+    let b64 = shot["content"][1]["data"]
+        .as_str()
+        .ok_or("browser_screenshot missing image base64")?;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("bad screenshot base64: {e}"))?;
+    let (pw, ph) =
+        parse_png_dimensions(&png_bytes).map_err(|e| format!("invalid screenshot PNG: {e}"))?;
+    if pw == 0 || ph == 0 {
+        return Err(format!("empty screenshot PNG dimensions: {pw}x{ph}"));
+    }
+    Ok(())
+}
+
+fn run_mcp_live_protocol_sequence(
+    base_url: &str,
+    login_url: &str,
+) -> Result<(String, Uuid), String> {
+    let agent = smoke_mcp_agent();
+    let (session_id, mcp_ws_id) = mcp_smoke_handshake_and_workspace(&agent, base_url)?;
+    let mcp_url = format!("{base_url}/mcp");
+    let mcp_ws_id_str = mcp_ws_id.to_string();
+    mcp_smoke_dom_interaction(&agent, &mcp_url, &session_id, &mcp_ws_id_str, login_url)?;
+    mcp_smoke_vault_and_screenshot(&agent, &mcp_url, &session_id, &mcp_ws_id_str)?;
+    Ok((session_id, mcp_ws_id))
+}
+
+fn capture_mcp_settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    for (theme_code, name) in [(0, "sumi"), (1, "yuki")] {
+        super::ss_rust_on_menu_theme(theme_code);
+        for (width, height, suffix) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, "1280x800"),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "800x560"),
+        ] {
+            // SAFETY: Main-thread resize of background smoke window.
+            unsafe {
+                ss_macos_window_set_content_size(w.0, width, height);
+            }
+            sync_window_ui_now(w);
+            settings_probe(w, 60)?;
+            capture_png(w, env, &format!("{name}-mcp-settings-{suffix}.png"))?;
+        }
+    }
+    super::ss_rust_on_menu_theme(0);
+    // SAFETY: Restore default dimensions after settings matrix capture.
+    unsafe {
+        ss_macos_window_set_content_size(w.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    sync_window_ui_now(w);
+    Ok(())
+}
+
+fn verify_macos_mcp_live_session(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
+    let original_ws = with_controller(|c| c.persisted().registry.workspace_for_window(w))
+        .flatten()
+        .ok_or("original workspace missing before MCP smoke")?;
+
+    let payload = build_mcp_smoke_vault_payload(&env.origin_a, &env.vault_email, &env.vault_pw)?;
+    let unlocked_count = with_controller_mut(|c| {
+        c.vault_mut().unlock_from_sync_payload(
+            &env.vault_url,
+            &payload,
+            None,
+            env.vault_pw.clone(),
+            KdfConfig::Pbkdf2Sha256 { iterations: 2_000 },
+        )
+    })
+    .ok_or("controller missing for MCP vault unlock")?
+    .map_err(|e| format!("MCP smoke vault unlock failed: {e}"))?;
+    if unlocked_count != 3 {
+        return Err(format!("expected 3 MCP vault items, got {unlocked_count}"));
+    }
+    sync_window_ui_now(w);
+
+    let mut server = crate::mcp::McpHttpServer::start(
+        "127.0.0.1:0".parse().expect("loopback socket addr"),
+        Arc::new(super::MacosMcpBackend),
+    )
+    .map_err(|e| format!("failed to start macOS MCP HTTP server: {e}"))?;
+    let base_url = format!("http://{}", server.local_addr());
+    let login_url = format!("{}/login", env.origin_a);
+
+    let bg_base = base_url.clone();
+    let (session_id, mcp_ws_id) =
+        run_on_bg_while_pumping(move || run_mcp_live_protocol_sequence(&bg_base, &login_url))?;
+    env.created_workspaces.push(mcp_ws_id);
+
+    // Verify settings UI for Bitwarden MCP folders & Workspace MCP allow toggle, and capture 4 PNGs.
+    settings_probe(w, 1)?;
+    settings_probe(w, 60)?;
+    capture_mcp_settings_matrix(w, env)?;
+
+    settings_probe_value(w, 61, c"AI, Automation")?;
+    settings_probe_value(w, 64, c"AI, Automation")?;
+    settings_probe_value(w, 61, c"AI")?;
+    settings_probe_value(w, 64, c"AI")?;
+
+    // Toggle Workspace MCP allow OFF and verify MCP rejects selecting this workspace.
+    settings_probe_value(w, 62, c"0")?;
+    settings_probe_value(w, 63, c"0")?;
+    let mcp_url_off = format!("{base_url}/mcp");
+    let sid_off = session_id.clone();
+    let rejected_is_err = run_on_bg_while_pumping(move || {
+        let agent = smoke_mcp_agent();
+        let (res, _) = smoke_mcp_tool(
+            &agent,
+            &mcp_url_off,
+            &sid_off,
+            17,
+            "workspace_select",
+            &serde_json::json!({ "workspace": "MCP Agent" }),
+        )?;
+        Ok(res["isError"] == true)
+    })?;
+    if !rejected_is_err {
+        return Err("disabling workspace MCP toggle must reject workspace_select".into());
+    }
+
+    // Re-enable Workspace MCP allow ON and verify MCP accepts selecting this workspace again.
+    settings_probe_value(w, 62, c"1")?;
+    settings_probe_value(w, 63, c"1")?;
+    let mcp_url_on = format!("{base_url}/mcp");
+    let sid_on = session_id;
+    let allowed_ok = run_on_bg_while_pumping(move || {
+        let agent = smoke_mcp_agent();
+        let (res, _) = smoke_mcp_tool(
+            &agent,
+            &mcp_url_on,
+            &sid_on,
+            18,
+            "workspace_select",
+            &serde_json::json!({ "workspace": "MCP Agent" }),
+        )?;
+        Ok(res["isError"] != true)
+    })?;
+    if !allowed_ok {
+        return Err("re-enabling workspace MCP toggle must allow workspace_select".into());
+    }
+
+    settings_probe(w, 2)?;
+    server.shutdown();
+
+    // Restore original workspace, delete temporary MCP workspace, and lock vault cleanly.
+    execute_effects(
+        with_controller_mut(|c| c.select_workspace_from_sheet(w, original_ws)).unwrap_or_default(),
+    );
+    execute_effects(
+        with_controller_mut(|c| c.confirm_delete_workspace(w, mcp_ws_id)).unwrap_or_default(),
+    );
+    execute_effects(with_controller_mut(|c| c.lock_vault(Some(w))).unwrap_or_default());
+    sync_window_ui_now(w);
+    wait_until_loaded(w, 4000);
+    Ok(())
 }
 
 #[cfg(test)]

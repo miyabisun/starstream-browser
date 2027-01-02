@@ -4,11 +4,17 @@ pub mod smoke;
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{CStr, CString, c_char},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -19,10 +25,16 @@ use crate::{
         autofill_function_body, generated_password_fill_function_body,
         page_login_context_function_body, parse_autofill_report_json,
         parse_generated_password_fill_report_json, parse_page_login_context_json,
+        prepare_autofill_for_webview,
     },
     controller::{
         AppController, DefaultBrowserState, PlatformEffect, StatusTone, VaultConnectionMode,
         VaultCrudWorkOutcome, VaultEditorFormValues, VaultSessionStore, WebViewStateUpdate,
+    },
+    mcp::{
+        McpAutofillLoginResult, McpBackendError, McpBrowserBackend, McpCleanUrlResult,
+        McpHttpServer, McpPageSummary, McpTabCloseResult, McpTabInfo, McpTabList, McpVaultStatus,
+        McpWorkspaceInfo, McpWorkspaceList,
     },
     password_gen::{PasswordCharFlags, PasswordGeneratorOptions},
     tabs::{ScrollPosition, TabId, TabStackId},
@@ -33,13 +45,30 @@ use crate::{
     },
     updater::{BASE, Release, Staged, Updater, UpdaterError},
     url_input::{SearchEnginePreset, WebOrigin, sanitize_navigable_url},
-    vaultwarden::{SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault},
+    vaultwarden::{
+        McpLoginCandidateSummary, SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault,
+    },
     workspace::{
         ConnectedScreen, WindowDisplayMeta, WindowId, WindowRect, resolve_restored_window_rect,
     },
 };
 
 const STATE_FLUSH_DEBOUNCE_MS: u32 = 450;
+const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const MCP_NAV_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_NAV_POLL_MS: u32 = 25;
+
+#[repr(C)]
+struct McpAutofillFfiRequest {
+    req_id: u64,
+    win_id: u64,
+    tab_uuid: *const c_char,
+    js_body: *const c_char,
+    expected_origin: *const c_char,
+    username_or_null: *const c_char,
+    password_or_null: *const c_char,
+    totp_or_null: *const c_char,
+}
 
 // SAFETY: These C symbols are compiled into `libstarstream_macos_bridge.a` from `src/macos/bridge.m`
 // by `build.rs` on `target_os = "macos"`, and UI calls occur on the main AppKit thread.
@@ -93,6 +122,20 @@ unsafe extern "C" {
     fn ss_macos_dispatch_update();
     fn ss_macos_dispatch_clean_sync();
     fn ss_macos_dispatch_url_share();
+    fn ss_macos_dispatch_mcp_tick();
+    fn ss_macos_schedule_mcp_nav_poll(req_id: u64, delay_ms: u32);
+    fn ss_macos_webview_eval_js_async_for_mcp(
+        req_id: u64,
+        win_id: u64,
+        tab_uuid: *const c_char,
+        script_body: *const c_char,
+    );
+    fn ss_macos_webview_snapshot_png_async_for_mcp(
+        req_id: u64,
+        win_id: u64,
+        tab_uuid: *const c_char,
+    );
+    fn ss_macos_webview_autofill_async_for_mcp(req: *const McpAutofillFfiRequest);
     fn ss_macos_copy_address(value: *const c_char, pasteboard: *const c_char) -> bool;
     fn ss_macos_quit_for_update();
     fn ss_macos_set_background_smoke_mode(enabled: bool);
@@ -465,6 +508,7 @@ struct MacosRuntime {
     controller: AppController,
     custom_pasteboard: Option<CString>,
     sync_datastore_removal: bool,
+    mcp_server: Option<McpHttpServer>,
 }
 
 thread_local! {
@@ -482,11 +526,13 @@ pub(crate) fn install_runtime(
     if let Ok(mut jobs) = COMPLETED_VAULT_CRUD_JOBS.lock() {
         jobs.clear();
     }
+    clear_pending_mcp_state();
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(MacosRuntime {
             controller,
             custom_pasteboard,
             sync_datastore_removal,
+            mcp_server: None,
         });
     });
 }
@@ -498,8 +544,13 @@ pub(crate) fn clear_runtime() {
     if let Ok(mut jobs) = COMPLETED_VAULT_CRUD_JOBS.lock() {
         jobs.clear();
     }
+    clear_pending_mcp_state();
     RUNTIME.with(|cell| {
-        *cell.borrow_mut() = None;
+        if let Some(mut rt) = cell.borrow_mut().take()
+            && let Some(mut srv) = rt.mcp_server.take()
+        {
+            srv.shutdown();
+        }
     });
 }
 
@@ -587,10 +638,23 @@ pub(crate) fn take_owned_cstring(ptr: *mut c_char) -> Option<String> {
     Some(text)
 }
 
+pub fn resolve_mcp_listen_addr(
+    cli_override: Option<&str>,
+    persisted_addr: &str,
+    smoke_capture_active: bool,
+) -> Option<SocketAddr> {
+    if smoke_capture_active || cli_override.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    let raw = cli_override.unwrap_or(persisted_addr).trim();
+    raw.parse::<SocketAddr>().ok()
+}
+
 pub fn run_native_app(
     state_path: PathBuf,
     smoke_capture_png: Option<&Path>,
     background: bool,
+    mcp_listen: Option<&str>,
 ) -> Result<(), String> {
     // SAFETY: Main thread initialization of `NSApplication` and menus before entering the run loop.
     let initialized = unsafe {
@@ -616,6 +680,12 @@ pub fn run_native_app(
         controller.set_session_device_binding(hardware_uuid());
         controller.set_session_store(Box::new(MacosKeychainSessionStore::configured()?));
     }
+    let capture_active = smoke_capture_png.is_some_and(|p| !p.as_os_str().is_empty());
+    let mcp_addr = resolve_mcp_listen_addr(
+        mcp_listen,
+        &controller.persisted().mcp_listen_addr,
+        capture_active,
+    );
     install_runtime(controller, None, false);
 
     ss_rust_refresh_default_browser();
@@ -624,6 +694,22 @@ pub fn run_native_app(
     execute_effects(boot_effects);
     // SAFETY: All restored windows are installed before delegate delivery resumes.
     unsafe { ss_macos_runtime_ready() };
+
+    if let Some(addr) = mcp_addr {
+        match McpHttpServer::start(addr, Arc::new(MacosMcpBackend)) {
+            Ok(server) => {
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow_mut().as_mut() {
+                        rt.mcp_server = Some(server);
+                    }
+                });
+            }
+            Err(err) => {
+                eprintln!("starstream-browser: MCP HTTP server unavailable on {addr}: {err}");
+            }
+        }
+    }
+
     start_async_vault_restore();
     if !background || std::env::var_os("STARSTREAM_UPDATE_BASE_URL").is_some() {
         start_update(false);
@@ -2538,7 +2624,12 @@ pub extern "C" fn ss_rust_settings_save_custom_search(win: u64, value: *const c_
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ss_rust_settings_save(win: u64, name: *const c_char, folder: *const c_char) {
+pub extern "C" fn ss_rust_settings_save_workspace(
+    win: u64,
+    name: *const c_char,
+    folder: *const c_char,
+    mcp_allowed: bool,
+) {
     let w = WindowId(win);
     let name = cstr_to_str(name).unwrap_or("").trim();
     let folder = cstr_to_str(folder)
@@ -2550,14 +2641,35 @@ pub extern "C" fn ss_rust_settings_save(win: u64, name: *const c_char, folder: *
             let Some(id) = c.persisted().registry.workspace_for_window(w) else {
                 return Vec::new();
             };
-            c.configure_workspace(id, name, folder).unwrap_or_else(|_| {
-                c.set_window_notice(
-                    w,
-                    StatusTone::Danger,
-                    "Workspace 名を確認してください。".into(),
-                );
-                vec![PlatformEffect::SyncWindowUi { window_id: w }]
-            })
+            c.configure_workspace_with_mcp(id, name, folder, mcp_allowed)
+                .unwrap_or_else(|_| {
+                    c.set_window_notice(
+                        w,
+                        StatusTone::Danger,
+                        "Workspace 名を確認してください。".into(),
+                    );
+                    vec![PlatformEffect::SyncWindowUi { window_id: w }]
+                })
+        })
+        .unwrap_or_default(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_settings_save_mcp_folders(win: u64, folders_csv: *const c_char) {
+    let w = WindowId(win);
+    let raw = cstr_to_str(folders_csv).unwrap_or("");
+    let folders = crate::storage::parse_comma_separated_folders(raw);
+    execute_effects(
+        with_controller_mut(|c| {
+            let mut fx = c.set_mcp_allowed_vault_folders(folders);
+            c.set_window_notice(
+                w,
+                StatusTone::Success,
+                "MCP 許可フォルダを保存しました。".into(),
+            );
+            fx.push(PlatformEffect::SyncWindowUi { window_id: w });
+            fx
         })
         .unwrap_or_default(),
     );
@@ -2789,10 +2901,1249 @@ pub extern "C" fn ss_rust_clean_action(action: *const c_char, value: *const c_ch
     to_cstring_lossy(&text).into_raw()
 }
 
+// --- macOS live WKWebView MCP backend (main-thread non-blocking dispatch) ---
+
+/// Thread-safe `McpBrowserBackend` dispatching requests onto the macOS `AppKit` main queue.
+pub(crate) struct MacosMcpBackend;
+
+enum McpRequest {
+    WorkspaceList(SyncSender<Result<McpWorkspaceList, McpBackendError>>),
+    WorkspaceSelect {
+        workspace: String,
+        tx: SyncSender<Result<McpWorkspaceInfo, McpBackendError>>,
+    },
+    WorkspaceCreate {
+        name: String,
+        preferred_vault_folder: Option<String>,
+        tx: SyncSender<Result<McpWorkspaceInfo, McpBackendError>>,
+    },
+    TabList {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<McpTabList, McpBackendError>>,
+    },
+    TabNew {
+        workspace_id: Option<Uuid>,
+        url: Option<String>,
+        tx: SyncSender<Result<McpTabInfo, McpBackendError>>,
+    },
+    TabSwitch {
+        workspace_id: Option<Uuid>,
+        tab_id: TabId,
+        tx: SyncSender<Result<McpTabInfo, McpBackendError>>,
+    },
+    TabClose {
+        workspace_id: Option<Uuid>,
+        tab_id: TabId,
+        tx: SyncSender<Result<McpTabCloseResult, McpBackendError>>,
+    },
+    Navigate {
+        workspace_id: Option<Uuid>,
+        url: String,
+        wait_until: Option<String>,
+        tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+    },
+    GoBack {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+    },
+    GoForward {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+    },
+    Reload {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+    },
+    CleanUrl {
+        workspace_id: Option<Uuid>,
+        url: Option<String>,
+        tx: SyncSender<Result<McpCleanUrlResult, McpBackendError>>,
+    },
+    EvalPageJs {
+        workspace_id: Option<Uuid>,
+        script_body: String,
+        tx: SyncSender<Result<String, McpBackendError>>,
+    },
+    CaptureScreenshotPng {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+    },
+    VaultStatus(SyncSender<Result<McpVaultStatus, McpBackendError>>),
+    ListLoginCandidates {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<Vec<McpLoginCandidateSummary>, McpBackendError>>,
+    },
+    AutofillLogin {
+        workspace_id: Option<Uuid>,
+        cipher_id: Option<String>,
+        tx: SyncSender<Result<McpAutofillLoginResult, McpBackendError>>,
+    },
+}
+
+struct PendingMcpNav {
+    win_id: WindowId,
+    ws_id: Uuid,
+    tab_id: TabId,
+    deadline: Instant,
+    started_loading: bool,
+    ticks: u32,
+    tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+}
+
+struct PendingMcpAutofill {
+    cipher_id: String,
+    item_name: String,
+    tx: SyncSender<Result<McpAutofillLoginResult, McpBackendError>>,
+}
+
+static MCP_REQUEST_QUEUE: Mutex<VecDeque<McpRequest>> = Mutex::new(VecDeque::new());
+static NEXT_MCP_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+type PendingMcpJsMap = HashMap<u64, SyncSender<Result<String, McpBackendError>>>;
+type PendingMcpPngMap = HashMap<u64, SyncSender<Result<Vec<u8>, McpBackendError>>>;
+
+thread_local! {
+    static PENDING_MCP_NAV: RefCell<HashMap<u64, PendingMcpNav>> = RefCell::new(HashMap::new());
+    static PENDING_MCP_JS: RefCell<PendingMcpJsMap> = RefCell::new(HashMap::new());
+    static PENDING_MCP_PNG: RefCell<PendingMcpPngMap> = RefCell::new(HashMap::new());
+    static PENDING_MCP_AUTOFILL: RefCell<HashMap<u64, PendingMcpAutofill>> =
+        RefCell::new(HashMap::new());
+}
+
+fn next_mcp_req_id() -> u64 {
+    NEXT_MCP_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn clear_pending_mcp_state() {
+    if let Ok(mut queue) = MCP_REQUEST_QUEUE.lock() {
+        queue.clear();
+    }
+    PENDING_MCP_NAV.with(|m| m.borrow_mut().clear());
+    PENDING_MCP_JS.with(|m| m.borrow_mut().clear());
+    PENDING_MCP_PNG.with(|m| m.borrow_mut().clear());
+    PENDING_MCP_AUTOFILL.with(|m| m.borrow_mut().clear());
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn dispatch_mcp_request<T>(
+    build: impl FnOnce(SyncSender<Result<T, McpBackendError>>) -> McpRequest,
+) -> Result<T, McpBackendError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    {
+        let mut queue = MCP_REQUEST_QUEUE
+            .lock()
+            .map_err(|_| McpBackendError::Internal("MCP queue lock poisoned".into()))?;
+        queue.push_back(build(tx));
+    }
+    // SAFETY: `ss_macos_dispatch_mcp_tick` is thread-safe and posts to `dispatch_get_main_queue()`.
+    unsafe {
+        ss_macos_dispatch_mcp_tick();
+    }
+    rx.recv_timeout(MCP_REQUEST_TIMEOUT)
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                McpBackendError::Timeout("main-thread MCP request timed out".into())
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                McpBackendError::Internal("macOS runtime shut down during MCP request".into())
+            }
+        })?
+}
+
+impl McpBrowserBackend for MacosMcpBackend {
+    fn workspace_list(&self) -> Result<McpWorkspaceList, McpBackendError> {
+        dispatch_mcp_request(McpRequest::WorkspaceList)
+    }
+
+    fn workspace_select(
+        &self,
+        workspace_id_or_name: &str,
+    ) -> Result<McpWorkspaceInfo, McpBackendError> {
+        let workspace = workspace_id_or_name.to_owned();
+        dispatch_mcp_request(|tx| McpRequest::WorkspaceSelect { workspace, tx })
+    }
+
+    fn workspace_create(
+        &self,
+        name: &str,
+        preferred_vault_folder: Option<String>,
+    ) -> Result<McpWorkspaceInfo, McpBackendError> {
+        let name = name.to_owned();
+        dispatch_mcp_request(|tx| McpRequest::WorkspaceCreate {
+            name,
+            preferred_vault_folder,
+            tx,
+        })
+    }
+
+    fn tab_list(&self, workspace_id: Option<Uuid>) -> Result<McpTabList, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::TabList { workspace_id, tx })
+    }
+
+    fn tab_new(
+        &self,
+        workspace_id: Option<Uuid>,
+        url: Option<&str>,
+    ) -> Result<McpTabInfo, McpBackendError> {
+        let url = url.map(str::to_owned);
+        dispatch_mcp_request(|tx| McpRequest::TabNew {
+            workspace_id,
+            url,
+            tx,
+        })
+    }
+
+    fn tab_switch(
+        &self,
+        workspace_id: Option<Uuid>,
+        tab_id: TabId,
+    ) -> Result<McpTabInfo, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::TabSwitch {
+            workspace_id,
+            tab_id,
+            tx,
+        })
+    }
+
+    fn tab_close(
+        &self,
+        workspace_id: Option<Uuid>,
+        tab_id: TabId,
+    ) -> Result<McpTabCloseResult, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::TabClose {
+            workspace_id,
+            tab_id,
+            tx,
+        })
+    }
+
+    fn navigate(
+        &self,
+        workspace_id: Option<Uuid>,
+        url: &str,
+        wait_until: Option<&str>,
+    ) -> Result<McpPageSummary, McpBackendError> {
+        let url = url.to_owned();
+        let wait_until = wait_until.map(str::to_owned);
+        dispatch_mcp_request(|tx| McpRequest::Navigate {
+            workspace_id,
+            url,
+            wait_until,
+            tx,
+        })
+    }
+
+    fn go_back(&self, workspace_id: Option<Uuid>) -> Result<McpPageSummary, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoBack { workspace_id, tx })
+    }
+
+    fn go_forward(&self, workspace_id: Option<Uuid>) -> Result<McpPageSummary, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::GoForward { workspace_id, tx })
+    }
+
+    fn reload(&self, workspace_id: Option<Uuid>) -> Result<McpPageSummary, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::Reload { workspace_id, tx })
+    }
+
+    fn clean_url(
+        &self,
+        workspace_id: Option<Uuid>,
+        url: Option<&str>,
+    ) -> Result<McpCleanUrlResult, McpBackendError> {
+        let url = url.map(str::to_owned);
+        dispatch_mcp_request(|tx| McpRequest::CleanUrl {
+            workspace_id,
+            url,
+            tx,
+        })
+    }
+
+    fn eval_page_js(
+        &self,
+        workspace_id: Option<Uuid>,
+        script_body: &str,
+    ) -> Result<String, McpBackendError> {
+        let script_body = script_body.to_owned();
+        dispatch_mcp_request(|tx| McpRequest::EvalPageJs {
+            workspace_id,
+            script_body,
+            tx,
+        })
+    }
+
+    fn capture_screenshot_png(
+        &self,
+        workspace_id: Option<Uuid>,
+    ) -> Result<Vec<u8>, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotPng { workspace_id, tx })
+    }
+
+    fn vault_status(&self) -> Result<McpVaultStatus, McpBackendError> {
+        dispatch_mcp_request(McpRequest::VaultStatus)
+    }
+
+    fn list_login_candidates(
+        &self,
+        workspace_id: Option<Uuid>,
+    ) -> Result<Vec<McpLoginCandidateSummary>, McpBackendError> {
+        dispatch_mcp_request(|tx| McpRequest::ListLoginCandidates { workspace_id, tx })
+    }
+
+    fn autofill_login(
+        &self,
+        workspace_id: Option<Uuid>,
+        cipher_id: Option<&str>,
+    ) -> Result<McpAutofillLoginResult, McpBackendError> {
+        let cipher_id = cipher_id.map(str::to_owned);
+        dispatch_mcp_request(|tx| McpRequest::AutofillLogin {
+            workspace_id,
+            cipher_id,
+            tx,
+        })
+    }
+}
+
+fn mcp_workspace_info(
+    ctrl: &AppController,
+    ws_id: Uuid,
+    active_ws_id: Option<Uuid>,
+) -> Option<McpWorkspaceInfo> {
+    let ws = ctrl.persisted().registry.workspace(ws_id)?;
+    let bound_win = ctrl
+        .open_window_ids()
+        .into_iter()
+        .find(|&w| ctrl.persisted().registry.workspace_for_window(w) == Some(ws_id));
+    let active_tab_id = bound_win
+        .and_then(|w| ctrl.active_tab_id(w))
+        .unwrap_or_else(|| ws.tabs().active_tab_id());
+    Some(McpWorkspaceInfo {
+        id: ws.id(),
+        name: ws.name().to_owned(),
+        preferred_vault_folder: ws.preferred_vault_folder().map(str::to_owned),
+        tab_count: ws.tabs().tabs().len(),
+        active_tab_id,
+        is_active: Some(ws.id()) == active_ws_id,
+    })
+}
+
+fn mcp_active_workspace_id(ctrl: &AppController) -> Option<Uuid> {
+    let first_win_ws = ctrl
+        .open_window_ids()
+        .into_iter()
+        .find_map(|w| ctrl.persisted().registry.workspace_for_window(w))
+        .filter(|&ws_id| {
+            ctrl.persisted()
+                .registry
+                .workspace(ws_id)
+                .is_some_and(crate::workspace::Workspace::is_mcp_allowed)
+        });
+    first_win_ws.or_else(|| {
+        ctrl.persisted()
+            .registry
+            .workspaces()
+            .iter()
+            .find(|ws| ws.is_mcp_allowed())
+            .map(crate::workspace::Workspace::id)
+    })
+}
+
+fn resolve_mcp_window_and_workspace(
+    ctrl: &mut AppController,
+    workspace_id: Option<Uuid>,
+) -> Result<(WindowId, Uuid, Vec<PlatformEffect>), McpBackendError> {
+    let ws_id = match workspace_id {
+        Some(id) => {
+            let ws = ctrl
+                .persisted()
+                .registry
+                .workspace(id)
+                .ok_or_else(|| McpBackendError::WorkspaceNotFound(id.to_string()))?;
+            if !ws.is_mcp_allowed() {
+                return Err(McpBackendError::WorkspaceNotAllowed(ws.name().to_owned()));
+            }
+            id
+        }
+        None => mcp_active_workspace_id(ctrl).ok_or_else(|| {
+            McpBackendError::WorkspaceNotAllowed("no MCP-allowed workspace is available".into())
+        })?,
+    };
+
+    let open_wins = ctrl.open_window_ids();
+    if let Some(win) = open_wins
+        .iter()
+        .copied()
+        .find(|&w| ctrl.persisted().registry.workspace_for_window(w) == Some(ws_id))
+    {
+        return Ok((win, ws_id, Vec::new()));
+    }
+    let Some(&first_win) = open_wins.first() else {
+        return Err(McpBackendError::Internal(
+            "no open browser window available".into(),
+        ));
+    };
+    let effects = ctrl.select_workspace_from_sheet(first_win, ws_id);
+    Ok((first_win, ws_id, effects))
+}
+
+fn read_mcp_page_summary(
+    ctrl: &AppController,
+    win_id: WindowId,
+    ws_id: Uuid,
+    tab_id: TabId,
+) -> McpPageSummary {
+    let tab_c = to_cstring_lossy(&tab_id.to_string());
+    // SAFETY: Main-thread read of the live committed URL from `SSTabWebViewEntry`.
+    let live_url =
+        take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(win_id.0, tab_c.as_ptr()) });
+    let (stored_url, title) = ctrl
+        .persisted()
+        .registry
+        .workspace(ws_id)
+        .and_then(|ws| ws.tabs().tabs().iter().find(|t| t.id == tab_id))
+        .map_or_else(
+            || (String::new(), String::new()),
+            |t| (t.url.clone(), t.title.clone()),
+        );
+    McpPageSummary {
+        workspace_id: ws_id,
+        tab_id,
+        url: live_url.unwrap_or(stored_url),
+        title,
+    }
+}
+
+fn mcp_tab_info_from_controller(
+    ctrl: &AppController,
+    ws_id: Uuid,
+    active_tab_id: TabId,
+    tab_id: TabId,
+) -> Result<McpTabInfo, McpBackendError> {
+    let ws = ctrl
+        .persisted()
+        .registry
+        .workspace(ws_id)
+        .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))?;
+    let tab = ws
+        .tabs()
+        .tabs()
+        .iter()
+        .find(|t| t.id == tab_id)
+        .ok_or_else(|| McpBackendError::TabNotFound(tab_id.to_string()))?;
+    Ok(McpTabInfo {
+        id: tab.id,
+        workspace_id: ws_id,
+        url: tab.url.clone(),
+        title: tab.title.clone(),
+        is_active: tab.id == active_tab_id,
+        pinned: tab.pinned,
+    })
+}
+
+fn schedule_mcp_nav_wait(
+    win_id: WindowId,
+    ws_id: Uuid,
+    tab_id: TabId,
+    tx: SyncSender<Result<McpPageSummary, McpBackendError>>,
+) {
+    let req_id = next_mcp_req_id();
+    PENDING_MCP_NAV.with(|map| {
+        map.borrow_mut().insert(
+            req_id,
+            PendingMcpNav {
+                win_id,
+                ws_id,
+                tab_id,
+                deadline: Instant::now() + MCP_NAV_WAIT_TIMEOUT,
+                started_loading: false,
+                ticks: 0,
+                tx,
+            },
+        );
+    });
+    // SAFETY: Schedules main-queue `dispatch_after` poll callback.
+    unsafe {
+        ss_macos_schedule_mcp_nav_poll(req_id, MCP_NAV_POLL_MS);
+    }
+}
+
+fn handle_mcp_workspace_request(req: McpRequest) {
+    match req {
+        McpRequest::WorkspaceList(tx) => {
+            let res = with_controller(|ctrl| {
+                let active_ws_id = mcp_active_workspace_id(ctrl);
+                let workspaces = ctrl
+                    .persisted()
+                    .registry
+                    .workspaces()
+                    .iter()
+                    .filter(|ws| ws.is_mcp_allowed())
+                    .filter_map(|ws| mcp_workspace_info(ctrl, ws.id(), active_ws_id))
+                    .collect();
+                McpWorkspaceList {
+                    active_workspace_id: active_ws_id,
+                    workspaces,
+                }
+            })
+            .ok_or_else(|| McpBackendError::Internal("macOS runtime unavailable".into()));
+            let _ = tx.send(res);
+        }
+        McpRequest::WorkspaceSelect { workspace, tx } => {
+            let mut effects = Vec::new();
+            let res = with_controller_mut(|ctrl| {
+                let target_ws_id = if let Ok(uuid) = Uuid::parse_str(workspace.trim()) {
+                    ctrl.persisted()
+                        .registry
+                        .workspace(uuid)
+                        .map(crate::workspace::Workspace::id)
+                } else {
+                    ctrl.persisted()
+                        .registry
+                        .workspaces()
+                        .iter()
+                        .find(|ws| ws.name() == workspace)
+                        .map(crate::workspace::Workspace::id)
+                }
+                .ok_or_else(|| McpBackendError::WorkspaceNotFound(workspace.clone()))?;
+                let (_, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, Some(target_ws_id))?;
+                effects = fx;
+                mcp_workspace_info(ctrl, ws_id, Some(ws_id))
+                    .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))
+            })
+            .unwrap_or_else(|| {
+                Err(McpBackendError::Internal(
+                    "macOS runtime unavailable".into(),
+                ))
+            });
+            if !effects.is_empty() {
+                execute_effects(effects);
+            }
+            let _ = tx.send(res);
+        }
+        McpRequest::WorkspaceCreate {
+            name,
+            preferred_vault_folder,
+            tx,
+        } => {
+            let mut effects = Vec::new();
+            let res = with_controller_mut(|ctrl| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(McpBackendError::InvalidArgument(
+                        "workspace name must not be empty".into(),
+                    ));
+                }
+                let Some(win) = ctrl.open_window_ids().into_iter().next() else {
+                    return Err(McpBackendError::Internal(
+                        "no open browser window available".into(),
+                    ));
+                };
+                let before_count = ctrl.persisted().registry.workspaces().len();
+                let fx = ctrl.create_and_open_workspace(win, trimmed, preferred_vault_folder);
+                if ctrl.persisted().registry.workspaces().len() <= before_count {
+                    return Err(McpBackendError::InvalidArgument(format!(
+                        "failed to create workspace '{trimmed}'"
+                    )));
+                }
+                effects = fx;
+                let ws_id = ctrl
+                    .persisted()
+                    .registry
+                    .workspace_for_window(win)
+                    .ok_or_else(|| McpBackendError::Internal("created workspace missing".into()))?;
+                mcp_workspace_info(ctrl, ws_id, Some(ws_id))
+                    .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))
+            })
+            .unwrap_or_else(|| {
+                Err(McpBackendError::Internal(
+                    "macOS runtime unavailable".into(),
+                ))
+            });
+            if !effects.is_empty() {
+                execute_effects(effects);
+            }
+            let _ = tx.send(res);
+        }
+        _ => {}
+    }
+}
+
+fn mcp_runtime_unavailable<T>() -> Result<T, McpBackendError> {
+    Err(McpBackendError::Internal(
+        "macOS runtime unavailable".into(),
+    ))
+}
+
+fn handle_mcp_tab_list(
+    workspace_id: Option<Uuid>,
+    tx: &SyncSender<Result<McpTabList, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let ws = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))?;
+        let active_tab_id = ctrl
+            .active_tab_id(win)
+            .unwrap_or_else(|| ws.tabs().active_tab_id());
+        let tabs = ws
+            .tabs()
+            .tabs()
+            .iter()
+            .map(|t| McpTabInfo {
+                id: t.id,
+                workspace_id: ws_id,
+                url: t.url.clone(),
+                title: t.title.clone(),
+                is_active: t.id == active_tab_id,
+                pinned: t.pinned,
+            })
+            .collect();
+        Ok(McpTabList {
+            workspace_id: ws_id,
+            active_tab_id,
+            tabs,
+        })
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_tab_new(
+    workspace_id: Option<Uuid>,
+    url: Option<&str>,
+    tx: &SyncSender<Result<McpTabInfo, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        if let Some(raw) = url
+            && !raw.trim().is_empty()
+        {
+            crate::url_input::normalize_user_input_with_search(
+                raw,
+                &ctrl.persisted().effective_search_template(),
+            )
+            .map_err(|err| McpBackendError::InvalidArgument(err.to_string()))?;
+        }
+        let (win, ws_id, mut fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        fx.extend(ctrl.open_new_tab(win, url));
+        effects = fx;
+        let active_tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::Internal("new tab missing".into()))?;
+        mcp_tab_info_from_controller(ctrl, ws_id, active_tab_id, active_tab_id)
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_tab_switch(
+    workspace_id: Option<Uuid>,
+    tab_id: TabId,
+    tx: &SyncSender<Result<McpTabInfo, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let (win, ws_id, mut fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        let exists = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .is_some_and(|ws| ws.tabs().tabs().iter().any(|t| t.id == tab_id));
+        if !exists {
+            return Err(McpBackendError::TabNotFound(tab_id.to_string()));
+        }
+        fx.extend(ctrl.select_tab(win, tab_id));
+        effects = fx;
+        mcp_tab_info_from_controller(ctrl, ws_id, tab_id, tab_id)
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_tab_close(
+    workspace_id: Option<Uuid>,
+    tab_id: TabId,
+    tx: &SyncSender<Result<McpTabCloseResult, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let (win, ws_id, mut fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        let exists = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .is_some_and(|ws| ws.tabs().tabs().iter().any(|t| t.id == tab_id));
+        if !exists {
+            return Err(McpBackendError::TabNotFound(tab_id.to_string()));
+        }
+        fx.extend(ctrl.close_tab(win, tab_id));
+        effects = fx;
+        let ws = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .ok_or_else(|| McpBackendError::WorkspaceNotFound(ws_id.to_string()))?;
+        let active_tab_id = ctrl
+            .active_tab_id(win)
+            .unwrap_or_else(|| ws.tabs().active_tab_id());
+        Ok(McpTabCloseResult {
+            workspace_id: ws_id,
+            closed_tab_id: tab_id,
+            active_tab_id,
+            remaining_tabs: ws.tabs().tabs().len(),
+        })
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_tab_request(req: McpRequest) {
+    match req {
+        McpRequest::TabList { workspace_id, tx } => handle_mcp_tab_list(workspace_id, &tx),
+        McpRequest::TabNew {
+            workspace_id,
+            url,
+            tx,
+        } => handle_mcp_tab_new(workspace_id, url.as_deref(), &tx),
+        McpRequest::TabSwitch {
+            workspace_id,
+            tab_id,
+            tx,
+        } => handle_mcp_tab_switch(workspace_id, tab_id, &tx),
+        McpRequest::TabClose {
+            workspace_id,
+            tab_id,
+            tx,
+        } => handle_mcp_tab_close(workspace_id, tab_id, &tx),
+        _ => {}
+    }
+}
+
+fn handle_mcp_nav_request(req: McpRequest) {
+    enum NavKind {
+        Url(String, Option<String>),
+        Back,
+        Forward,
+        Reload,
+    }
+    let (workspace_id, kind, tx) = match req {
+        McpRequest::Navigate {
+            workspace_id,
+            url,
+            wait_until,
+            tx,
+        } => (workspace_id, NavKind::Url(url, wait_until), tx),
+        McpRequest::GoBack { workspace_id, tx } => (workspace_id, NavKind::Back, tx),
+        McpRequest::GoForward { workspace_id, tx } => (workspace_id, NavKind::Forward, tx),
+        McpRequest::Reload { workspace_id, tx } => (workspace_id, NavKind::Reload, tx),
+        _ => return,
+    };
+
+    let mut effects = Vec::new();
+    let prep = with_controller_mut(|ctrl| {
+        let (win, ws_id, mut fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        let (nav_fx, should_wait) = match &kind {
+            NavKind::Url(raw_url, wait_until) => {
+                if raw_url.trim().is_empty() {
+                    return Err(McpBackendError::InvalidArgument(
+                        "url must not be empty".into(),
+                    ));
+                }
+                crate::url_input::normalize_user_input_with_search(
+                    raw_url,
+                    &ctrl.persisted().effective_search_template(),
+                )
+                .map_err(|err| McpBackendError::InvalidArgument(err.to_string()))?;
+                let wait = !matches!(wait_until.as_deref(), Some("none"));
+                (ctrl.submit_address_bar(win, raw_url), wait)
+            }
+            NavKind::Back => {
+                let n = ctrl.navigate_back(win);
+                let w = !n.is_empty();
+                (n, w)
+            }
+            NavKind::Forward => {
+                let n = ctrl.navigate_forward(win);
+                let w = !n.is_empty();
+                (n, w)
+            }
+            NavKind::Reload => {
+                let n = ctrl.reload_tab(win, tab_id);
+                let w = !n.is_empty();
+                (n, w)
+            }
+        };
+        fx.extend(nav_fx);
+        effects = fx;
+        Ok((win, ws_id, tab_id, should_wait))
+    })
+    .unwrap_or_else(|| {
+        Err(McpBackendError::Internal(
+            "macOS runtime unavailable".into(),
+        ))
+    });
+
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+
+    match prep {
+        Ok((win, ws_id, tab_id, true)) => {
+            schedule_mcp_nav_wait(win, ws_id, tab_id, tx);
+        }
+        Ok((win, ws_id, tab_id, false)) => {
+            let summary = with_controller(|ctrl| read_mcp_page_summary(ctrl, win, ws_id, tab_id))
+                .ok_or_else(|| McpBackendError::Internal("macOS runtime unavailable".into()));
+            let _ = tx.send(summary);
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+fn handle_mcp_clean_url(
+    workspace_id: Option<Uuid>,
+    url: Option<String>,
+    tx: &SyncSender<Result<McpCleanUrlResult, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let original_url = if let Some(raw) = url {
+            raw
+        } else {
+            let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+            effects = fx;
+            let tab_id = ctrl
+                .active_tab_id(win)
+                .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+            read_mcp_page_summary(ctrl, win, ws_id, tab_id).url
+        };
+        let cleaned_url = ctrl.preview_url(&original_url);
+        let changed = cleaned_url != original_url;
+        Ok(McpCleanUrlResult {
+            original_url,
+            cleaned_url,
+            changed,
+        })
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_eval_js(
+    workspace_id: Option<Uuid>,
+    script_body: &str,
+    tx: SyncSender<Result<String, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_controller_mut(|ctrl| {
+        let (win, _, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        Ok((win, tab_id))
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    match prep {
+        Ok((win, tab_id)) => {
+            let req_id = next_mcp_req_id();
+            PENDING_MCP_JS.with(|m| m.borrow_mut().insert(req_id, tx));
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            let js_c = to_cstring_lossy(script_body);
+            // SAFETY: Main-thread async WKWebView evaluation; completion invokes `ss_rust_complete_mcp_js`.
+            unsafe {
+                ss_macos_webview_eval_js_async_for_mcp(
+                    req_id,
+                    win.0,
+                    tab_c.as_ptr(),
+                    js_c.as_ptr(),
+                );
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+fn handle_mcp_capture_png(
+    workspace_id: Option<Uuid>,
+    tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_controller_mut(|ctrl| {
+        let (win, _, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        Ok((win, tab_id))
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    match prep {
+        Ok((win, tab_id)) => {
+            let req_id = next_mcp_req_id();
+            PENDING_MCP_PNG.with(|m| m.borrow_mut().insert(req_id, tx));
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main-thread async WKWebView snapshot; completion invokes `ss_rust_complete_mcp_png`.
+            unsafe {
+                ss_macos_webview_snapshot_png_async_for_mcp(req_id, win.0, tab_c.as_ptr());
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+fn handle_mcp_list_login_candidates(
+    workspace_id: Option<Uuid>,
+    tx: &SyncSender<Result<Vec<McpLoginCandidateSummary>, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let res = with_controller_mut(|ctrl| {
+        let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        let live_url = read_mcp_page_summary(ctrl, win, ws_id, tab_id).url;
+        if !live_url.starts_with("http://") && !live_url.starts_with("https://") {
+            return Err(McpBackendError::NonHttpPage(live_url));
+        }
+        let preferred = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .and_then(|ws| ws.preferred_vault_folder())
+            .map(str::to_owned);
+        let allowed = ctrl.persisted().mcp_allowed_vault_folders.clone();
+        ctrl.vault()
+            .mcp_candidates_for_url(&live_url, preferred.as_deref(), &allowed)
+            .map_err(McpBackendError::from)
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(res);
+}
+
+fn handle_mcp_page_and_vault_request(req: McpRequest) {
+    match req {
+        McpRequest::CleanUrl {
+            workspace_id,
+            url,
+            tx,
+        } => handle_mcp_clean_url(workspace_id, url, &tx),
+        McpRequest::EvalPageJs {
+            workspace_id,
+            script_body,
+            tx,
+        } => handle_mcp_eval_js(workspace_id, &script_body, tx),
+        McpRequest::CaptureScreenshotPng { workspace_id, tx } => {
+            handle_mcp_capture_png(workspace_id, tx);
+        }
+        McpRequest::VaultStatus(tx) => {
+            let res = with_controller(|ctrl| McpVaultStatus {
+                unlocked: ctrl.vault().is_unlocked(),
+                allowed_folders: ctrl.persisted().mcp_allowed_vault_folders.clone(),
+            })
+            .ok_or_else(|| McpBackendError::Internal("macOS runtime unavailable".into()));
+            let _ = tx.send(res);
+        }
+        McpRequest::ListLoginCandidates { workspace_id, tx } => {
+            handle_mcp_list_login_candidates(workspace_id, &tx);
+        }
+        McpRequest::AutofillLogin {
+            workspace_id,
+            cipher_id,
+            tx,
+        } => {
+            handle_mcp_autofill_login(workspace_id, cipher_id.as_deref(), tx);
+        }
+        _ => {}
+    }
+}
+
+fn handle_mcp_autofill_login(
+    workspace_id: Option<Uuid>,
+    cipher_id: Option<&str>,
+    tx: SyncSender<Result<McpAutofillLoginResult, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_controller_mut(|ctrl| {
+        let (win, ws_id, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        let tab_c = to_cstring_lossy(&tab_id.to_string());
+        // SAFETY: Main-thread read of committed live URL from `SSTabWebViewEntry`.
+        let live_url =
+            take_owned_cstring(unsafe { ss_macos_webview_live_url_copy(win.0, tab_c.as_ptr()) })
+                .unwrap_or_default();
+        if !live_url.starts_with("http://") && !live_url.starts_with("https://") {
+            return Err(McpBackendError::NonHttpPage(live_url));
+        }
+        let preferred = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .and_then(|ws| ws.preferred_vault_folder())
+            .map(str::to_owned);
+        let allowed = ctrl.persisted().mcp_allowed_vault_folders.clone();
+        let target = ctrl.vault().verify_mcp_autofill_target(
+            cipher_id,
+            &live_url,
+            preferred.as_deref(),
+            &allowed,
+        )?;
+        let target_cipher_id = target.cipher_id.clone();
+        let target_item_name = target.name.clone();
+        let payload = prepare_autofill_for_webview(
+            ctrl.vault(),
+            &target_cipher_id,
+            &live_url,
+            Some(unix_now_secs()),
+        )?;
+        Ok((win, tab_id, target_cipher_id, target_item_name, payload))
+    })
+    .unwrap_or_else(|| {
+        Err(McpBackendError::Internal(
+            "macOS runtime unavailable".into(),
+        ))
+    });
+
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+
+    match prep {
+        Ok((win, tab_id, target_cipher_id, target_item_name, payload)) => {
+            let req_id = next_mcp_req_id();
+            PENDING_MCP_AUTOFILL.with(|m| {
+                m.borrow_mut().insert(
+                    req_id,
+                    PendingMcpAutofill {
+                        cipher_id: target_cipher_id,
+                        item_name: target_item_name,
+                        tx,
+                    },
+                );
+            });
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            let js_c = to_cstring_lossy(autofill_function_body());
+            let origin_c = to_cstring_lossy(&payload.expected_origin.to_string());
+            let user_c = payload
+                .username
+                .as_ref()
+                .map(SecretString::expose_secret)
+                .map(to_zeroizing_cbytes);
+            let pw_c = payload
+                .password
+                .as_ref()
+                .map(SecretString::expose_secret)
+                .map(to_zeroizing_cbytes);
+            let totp_c = payload.totp.as_ref().map(|t| to_zeroizing_cbytes(&t.code));
+            let ffi_req = McpAutofillFfiRequest {
+                req_id,
+                win_id: win.0,
+                tab_uuid: tab_c.as_ptr(),
+                js_body: js_c.as_ptr(),
+                expected_origin: origin_c.as_ptr(),
+                username_or_null: user_c
+                    .as_ref()
+                    .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+                password_or_null: pw_c
+                    .as_ref()
+                    .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+                totp_or_null: totp_c
+                    .as_ref()
+                    .map_or(std::ptr::null(), |c| c.as_ptr().cast::<c_char>()),
+            };
+            // SAFETY: All buffers live through the synchronous ObjC `callAsyncJavaScript` setup.
+            unsafe {
+                ss_macos_webview_autofill_async_for_mcp(&raw const ffi_req);
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_process_mcp_queue() {
+    loop {
+        let next = MCP_REQUEST_QUEUE
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        let Some(req) = next else {
+            break;
+        };
+        match req {
+            McpRequest::WorkspaceList(_)
+            | McpRequest::WorkspaceSelect { .. }
+            | McpRequest::WorkspaceCreate { .. } => handle_mcp_workspace_request(req),
+            McpRequest::TabList { .. }
+            | McpRequest::TabNew { .. }
+            | McpRequest::TabSwitch { .. }
+            | McpRequest::TabClose { .. } => handle_mcp_tab_request(req),
+            McpRequest::Navigate { .. }
+            | McpRequest::GoBack { .. }
+            | McpRequest::GoForward { .. }
+            | McpRequest::Reload { .. } => handle_mcp_nav_request(req),
+            McpRequest::CleanUrl { .. }
+            | McpRequest::EvalPageJs { .. }
+            | McpRequest::CaptureScreenshotPng { .. }
+            | McpRequest::VaultStatus(_)
+            | McpRequest::ListLoginCandidates { .. }
+            | McpRequest::AutofillLogin { .. } => handle_mcp_page_and_vault_request(req),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_mcp_nav_poll_tick(req_id: u64) {
+    let mut completed: Option<PendingMcpNav> = None;
+    let mut reschedule = false;
+    PENDING_MCP_NAV.with(|map| {
+        let mut borrow = map.borrow_mut();
+        let Some(entry) = borrow.get_mut(&req_id) else {
+            return;
+        };
+        entry.ticks += 1;
+        // SAFETY: Main-thread read of active `WKWebView.isLoading`.
+        let is_loading = unsafe { ss_macos_window_active_webview_is_loading(entry.win_id.0) };
+        if is_loading {
+            entry.started_loading = true;
+        }
+        let timed_out = Instant::now() >= entry.deadline;
+        if (!is_loading && (entry.started_loading || entry.ticks >= 2)) || timed_out {
+            completed = borrow.remove(&req_id);
+        } else {
+            reschedule = true;
+        }
+    });
+    if reschedule {
+        // SAFETY: Re-schedules non-blocking main-queue poll.
+        unsafe {
+            ss_macos_schedule_mcp_nav_poll(req_id, MCP_NAV_POLL_MS);
+        }
+        return;
+    }
+    if let Some(done) = completed {
+        let res = with_controller(|ctrl| {
+            read_mcp_page_summary(ctrl, done.win_id, done.ws_id, done.tab_id)
+        })
+        .ok_or_else(|| McpBackendError::Internal("macOS runtime unavailable".into()));
+        let _ = done.tx.send(res);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_complete_mcp_js(req_id: u64, ok: bool, utf8_or_err: *const c_char) {
+    let Some(tx) = PENDING_MCP_JS.with(|m| m.borrow_mut().remove(&req_id)) else {
+        return;
+    };
+    let text = cstr_to_str(utf8_or_err).unwrap_or("").to_owned();
+    let res = if ok {
+        Ok(text)
+    } else {
+        Err(McpBackendError::JsEval(text))
+    };
+    let _ = tx.send(res);
+}
+
+/// Completes a pending MCP screenshot capture from `bridge.m`.
+///
+/// # Safety
+///
+/// When `err_or_null` is null and `len > 0`, `bytes` must point to `len` readable bytes for the
+/// duration of this call; when `err_or_null` is non-null, it must be a valid NUL-terminated UTF-8
+/// C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_complete_mcp_png(
+    req_id: u64,
+    bytes: *const u8,
+    len: usize,
+    err_or_null: *const c_char,
+) {
+    let Some(tx) = PENDING_MCP_PNG.with(|m| m.borrow_mut().remove(&req_id)) else {
+        return;
+    };
+    if !err_or_null.is_null() || bytes.is_null() || len == 0 {
+        let msg = cstr_to_str(err_or_null)
+            .unwrap_or("WKWebView snapshot returned empty PNG")
+            .to_owned();
+        let _ = tx.send(Err(McpBackendError::Screenshot(msg)));
+        return;
+    }
+    // SAFETY: `bridge.m` provides a live `NSData` byte slice of length `len` for this synchronous call.
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let _ = tx.send(Ok(slice.to_vec()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_complete_mcp_autofill(req_id: u64, report_json: *const c_char) {
+    let Some(pending) = PENDING_MCP_AUTOFILL.with(|m| m.borrow_mut().remove(&req_id)) else {
+        return;
+    };
+    let raw = cstr_to_str(report_json).unwrap_or("{}");
+    let res = match parse_autofill_report_json(raw, false, None) {
+        Ok(report) => Ok(McpAutofillLoginResult {
+            applied: report.applied,
+            fields: report.fields,
+            cipher_id: pending.cipher_id,
+            item_name: pending.item_name,
+            rejection_reason: report.rejection_reason,
+        }),
+        Err(err) => Err(McpBackendError::Autofill(err)),
+    };
+    let _ = pending.tx.send(res);
+}
+
 #[cfg(test)]
 mod keychain_tests {
-    use super::MacosKeychainSessionStore;
-    use std::{ffi::CString, path::Path};
+    use super::{MacosKeychainSessionStore, resolve_mcp_listen_addr};
+    use std::{ffi::CString, net::SocketAddr, path::Path};
 
     #[test]
     fn keychain_selection_preserves_the_file_or_uses_the_default() {
@@ -2811,6 +4162,37 @@ mod keychain_tests {
         assert!(
             store(Some(Path::new("bad\0path"))).is_err(),
             "invalid paths must not fall back to login"
+        );
+    }
+
+    #[test]
+    fn resolve_mcp_listen_addr_respects_cli_override_off_and_capture_mode() {
+        let default_addr: SocketAddr = "127.0.0.1:45921".parse().unwrap();
+        let custom_addr: SocketAddr = "127.0.0.1:46000".parse().unwrap();
+        assert_eq!(
+            resolve_mcp_listen_addr(None, "127.0.0.1:45921", false),
+            Some(default_addr),
+            "default persisted address resolves when enabled"
+        );
+        assert_eq!(
+            resolve_mcp_listen_addr(Some("127.0.0.1:46000"), "127.0.0.1:45921", false),
+            Some(custom_addr),
+            "CLI override takes precedence over persisted address"
+        );
+        assert_eq!(
+            resolve_mcp_listen_addr(Some("off"), "127.0.0.1:45921", false),
+            None,
+            "explicit off disables MCP server"
+        );
+        assert_eq!(
+            resolve_mcp_listen_addr(None, "127.0.0.1:45921", true),
+            None,
+            "single-shot capture mode disables MCP server"
+        );
+        assert_eq!(
+            resolve_mcp_listen_addr(Some("invalid"), "127.0.0.1:45921", false),
+            None,
+            "invalid listen address returns None"
         );
     }
 }

@@ -140,7 +140,23 @@ extern void ss_rust_set_persist_vault_session(bool enabled);
 // --- Callbacks implemented in Rust (`src/macos/mod.rs`) ---
 extern void ss_rust_settings_set_search_engine(uint64_t, uint32_t);
 extern void ss_rust_settings_save_custom_search(uint64_t, const char *);
-extern void ss_rust_settings_save(uint64_t, const char *, const char *);
+extern void ss_rust_settings_save_workspace(uint64_t, const char *, const char *, bool);
+extern void ss_rust_settings_save_mcp_folders(uint64_t, const char *);
+extern void ss_rust_process_mcp_queue(void);
+extern void ss_rust_mcp_nav_poll_tick(uint64_t req_id);
+extern void ss_rust_complete_mcp_js(uint64_t req_id, bool ok, const char *utf8_or_err);
+extern void ss_rust_complete_mcp_png(uint64_t req_id, const uint8_t *bytes, size_t len, const char *err_or_null);
+extern void ss_rust_complete_mcp_autofill(uint64_t req_id, const char *report_json);
+typedef struct {
+    uint64_t req_id;
+    uint64_t win_id;
+    const char *tab_uuid;
+    const char *js_body;
+    const char *expected_origin;
+    const char *username_or_null;
+    const char *password_or_null;
+    const char *totp_or_null;
+} SSMacosMcpAutofillRequest;
 extern void ss_rust_clean_ready(void);
 extern void ss_rust_copy_address(uint64_t);
 extern char *ss_rust_clean_action(const char *, const char *);
@@ -2071,6 +2087,11 @@ static BOOL ssWindowHasActiveModalSheet(NSWindow *win) {
 @property(nonatomic,strong) NSTextField *browserStatus;
 @property(nonatomic,strong) NSTextField *browserError;
 @property(nonatomic,strong) NSButton *persistSession;
+@property(nonatomic,strong) NSView *bitwardenCard;
+@property(nonatomic,strong) SSInputBoxView *mcpFoldersBox;
+@property(nonatomic,strong) SSButton *saveMcpFoldersButton;
+@property(nonatomic,strong) NSView *workspaceCard;
+@property(nonatomic,strong) NSButton *workspaceMcpAllowed;
 @property(nonatomic,strong) SSButton *closeButton;
 @property(nonatomic,strong) SSButton *updateButton;
 @property(nonatomic,strong) NSView *cleanCard;
@@ -2411,6 +2432,16 @@ static NSString *ssSetShareEndpoint(NSString *value) {
     if (self.searchBox && [self.projection[0][@"custom_search_template"] isEqual:saved]) {
         search = self.searchBox.textField.stringValue;
     }
+    id savedMcpFolders = settings[@"mcp_allowed_vault_folders_text"];
+    NSString *mcpFoldersText = [savedMcpFolders isKindOfClass:NSString.class] ? savedMcpFolders : @"";
+    if (self.mcpFoldersBox && [self.projection[0][@"mcp_allowed_vault_folders_text"] isEqual:savedMcpFolders]) {
+        mcpFoldersText = self.mcpFoldersBox.textField.stringValue;
+    }
+    BOOL workspaceMcpAllowed = [settings[@"workspace_mcp_allowed"] boolValue];
+    if (self.workspaceMcpAllowed && [self.projection[0][@"workspace_mcp_allowed"] boolValue] == workspaceMcpAllowed &&
+        [self.projection[2] isEqual:vm[@"workspace_name"]]) {
+        workspaceMcpAllowed = self.workspaceMcpAllowed.state == NSControlStateValueOn;
+    }
     self.projection = projection;
     self.palette = p;
     self.subviews = @[];
@@ -2533,31 +2564,55 @@ static NSString *ssSetShareEndpoint(NSString *value) {
     NSTextField *connection = ssMakeWrappingLabel(NSMakeRect(20,46,inner,20),status,14,NSFontWeightRegular,p.muted);
     CGFloat lineHeight = ceil([connection.cell cellSizeForBounds:NSMakeRect(0,0,inner,CGFLOAT_MAX)].height)+4;
     connection.frame = NSMakeRect(20,46,inner,lineHeight);
-    h = 150+lineHeight;
+    h = 204+lineHeight;
     card = [self card:@"Bitwarden（全 Workspace 共通）" frame:NSMakeRect(x,y,w,h)];
+    self.bitwardenCard = card;
     [card addSubview:connection];
     self.persistSession = [NSButton checkboxWithTitle:@"再起動後も解錠状態を維持" target:self action:@selector(toggleSession:)];
-    self.persistSession.frame = NSMakeRect(20,54+lineHeight,inner,26);
+    self.persistSession.frame = NSMakeRect(20,52+lineHeight,inner,24);
     self.persistSession.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     self.persistSession.state = [settings[@"persist_vault_session"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
     [card addSubview:self.persistSession];
-    [self button:unlocked ? @"接続管理…" : @"Bitwarden を解錠…" in:card frame:NSMakeRect(20,h-54,184,34)
+    self.mcpFoldersBox = [self field:@"MCP 自動入力を許可するフォルダ（カンマ区切り）" value:mcpFoldersText in:card y:84+lineHeight];
+    self.mcpFoldersBox.placeholderText = @"AI";
+    self.mcpFoldersBox.onSubmit = ^(NSString *value) {
+        ss_rust_settings_save_mcp_folders(wid, (value ?: @"").UTF8String);
+    };
+    [self button:unlocked ? @"接続管理…" : @"Bitwarden を解錠…" in:card frame:NSMakeRect(20,h-48,164,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionVaultManage); }];
-    if (unlocked) [self button:@"今すぐ施錠" in:card frame:NSMakeRect(216,h-54,136,34)
+    self.saveMcpFoldersButton = [self button:@"許可フォルダを保存" in:card frame:NSMakeRect(192,h-48,168,34)
+        tier:SSButtonTierSecondary action:^{
+            SSSettingsPaneView *pane = weakPane;
+            if (pane.mcpFoldersBox) {
+                ss_rust_settings_save_mcp_folders(wid, pane.mcpFoldersBox.textField.stringValue.UTF8String);
+            }
+        }];
+    if (unlocked) [self button:@"今すぐ施錠" in:card frame:NSMakeRect(368,h-48,124,34)
         tier:SSButtonTierDestructive action:^{ ss_rust_on_toolbar_action(wid,SSToolbarActionVaultLock); }];
 
     y += h+24;
-    card = [self card:@"現在の Workspace" frame:NSMakeRect(x,y,w,250)];
+    card = [self card:@"現在の Workspace" frame:NSMakeRect(x,y,w,284)];
+    self.workspaceCard = card;
     self.nameBox = [self field:@"Workspace 名" value:name in:card y:50];
     self.folderBox = [self field:@"優先 Bitwarden フォルダ（任意）" value:folder in:card y:118];
-    self.saveButton = [self button:@"Workspace 設定を保存" in:card frame:NSMakeRect(20,194,196,34)
+    self.workspaceMcpAllowed = [NSButton checkboxWithTitle:@"この Workspace の MCP 操作を許可" target:nil action:nil];
+    self.workspaceMcpAllowed.frame = NSMakeRect(20,184,inner,24);
+    self.workspaceMcpAllowed.appearance = [NSAppearance appearanceNamed:p.isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    self.workspaceMcpAllowed.state = workspaceMcpAllowed ? NSControlStateValueOn : NSControlStateValueOff;
+    [card addSubview:self.workspaceMcpAllowed];
+    self.saveButton = [self button:@"Workspace 設定を保存" in:card frame:NSMakeRect(20,226,196,34)
         tier:SSButtonTierSecondary action:^{
             SSSettingsPaneView *pane = weakPane;
-            ss_rust_settings_save(wid,pane.nameBox.textField.stringValue.UTF8String,pane.folderBox.textField.stringValue.UTF8String);
+            ss_rust_settings_save_workspace(
+                wid,
+                pane.nameBox.textField.stringValue.UTF8String,
+                pane.folderBox.textField.stringValue.UTF8String,
+                pane.workspaceMcpAllowed.state == NSControlStateValueOn
+            );
         }];
-    [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,194,inner-208,34)
+    [self button:@"Workspace を管理 / 削除…" in:card frame:NSMakeRect(228,226,inner-208,34)
         tier:SSButtonTierSecondary action:^{ ss_rust_on_open_workspace_sheet(wid,false); }];
-    CGFloat afterClean = [self cleanSettings:settings frame:NSMakeRect(x,y+274,w,0)];
+    CGFloat afterClean = [self cleanSettings:settings frame:NSMakeRect(x,y+308,w,0)];
     CGFloat bottom = [self shareSettings:settings frame:NSMakeRect(x,afterClean,w,0)];
     self.frame = NSMakeRect(0,0,width,bottom);
     if (revealSearch || revealError) {
@@ -10204,6 +10259,143 @@ void ss_macos_webview_read_page_login_context_async(
     }
 }
 
+void ss_macos_dispatch_mcp_tick(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ss_rust_process_mcp_queue();
+    });
+}
+
+void ss_macos_schedule_mcp_nav_poll(uint64_t req_id, uint32_t delay_ms) {
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ms * NSEC_PER_MSEC),
+        dispatch_get_main_queue(),
+        ^{
+            ss_rust_mcp_nav_poll_tick(req_id);
+        }
+    );
+}
+
+void ss_macos_webview_eval_js_async_for_mcp(
+    uint64_t req_id,
+    uint64_t win_id,
+    const char *tab_uuid,
+    const char *script_body
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid || !script_body) {
+            ss_rust_complete_mcp_js(req_id, false, "invalid window or tab for JS evaluation");
+            return;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry.webView) {
+            ss_rust_complete_mcp_js(req_id, false, "active tab has no live WKWebView");
+            return;
+        }
+        NSString *js = [NSString stringWithUTF8String:script_body];
+        [entry.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+            if (error) {
+                ss_rust_complete_mcp_js(req_id, false, error.localizedDescription.UTF8String ?: "JS evaluation failed");
+                return;
+            }
+            NSString *out = nil;
+            if ([result isKindOfClass:[NSString class]]) {
+                out = (NSString *)result;
+            } else if (result == nil || result == [NSNull null]) {
+                out = @"null";
+            } else if ([NSJSONSerialization isValidJSONObject:result]) {
+                NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+                out = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : [result description];
+            } else {
+                out = [result description];
+            }
+            ss_rust_complete_mcp_js(req_id, true, out.UTF8String ?: "");
+        }];
+    }
+}
+
+void ss_macos_webview_snapshot_png_async_for_mcp(
+    uint64_t req_id,
+    uint64_t win_id,
+    const char *tab_uuid
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid) {
+            ss_rust_complete_mcp_png(req_id, NULL, 0, "invalid window or tab for snapshot");
+            return;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry.webView) {
+            ss_rust_complete_mcp_png(req_id, NULL, 0, "active tab has no live WKWebView");
+            return;
+        }
+        [entry.webView layoutSubtreeIfNeeded];
+        [entry.webView takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *image, NSError *error) {
+            if (error || !image) {
+                ss_rust_complete_mcp_png(req_id, NULL, 0, error.localizedDescription.UTF8String ?: "WKWebView snapshot failed");
+                return;
+            }
+            CGImageRef cgImg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+            NSData *png = nil;
+            if (cgImg) {
+                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+                png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            } else {
+                NSData *tiff = [image TIFFRepresentation];
+                NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+                png = rep ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+            }
+            if (!png.length) {
+                ss_rust_complete_mcp_png(req_id, NULL, 0, "failed to encode WKWebView snapshot as PNG");
+                return;
+            }
+            ss_rust_complete_mcp_png(req_id, (const uint8_t *)png.bytes, png.length, NULL);
+        }];
+    }
+}
+
+void ss_macos_webview_autofill_async_for_mcp(const SSMacosMcpAutofillRequest *req) {
+    @autoreleasepool {
+        if (!req) return;
+        uint64_t req_id = req->req_id;
+        SSBrowserWindowController *ctrl = gWindows[@(req->win_id)];
+        if (!ctrl || !req->tab_uuid || !req->js_body || !req->expected_origin) {
+            const char *fallback =
+                "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"invalid_request\"}";
+            ss_rust_complete_mcp_autofill(req_id, fallback);
+            return;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:req->tab_uuid]];
+        if (!entry.webView) {
+            const char *fallback =
+                "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"missing_webview\"}";
+            ss_rust_complete_mcp_autofill(req_id, fallback);
+            return;
+        }
+        NSString *bodyStr = [NSString stringWithUTF8String:req->js_body];
+        NSMutableDictionary<NSString *, id> *args = [NSMutableDictionary dictionary];
+        args[@"expectedOrigin"] = [NSString stringWithUTF8String:req->expected_origin];
+        args[@"username"] = req->username_or_null ? [NSString stringWithUTF8String:req->username_or_null] : @"";
+        args[@"password"] = req->password_or_null ? [NSString stringWithUTF8String:req->password_or_null] : @"";
+        args[@"totp"] = req->totp_or_null ? [NSString stringWithUTF8String:req->totp_or_null] : @"";
+        [entry.webView callAsyncJavaScript:bodyStr
+                                 arguments:args
+                                   inFrame:nil
+                            inContentWorld:WKContentWorld.defaultClientWorld
+                         completionHandler:^(id result, NSError *error) {
+            if (error || ![result isKindOfClass:[NSString class]]) {
+                const char *fallback =
+                    "{\"applied\":false,\"fields\":{\"username\":false,\"password\":false,\"totp\":false},\"rejection_reason\":\"js_eval_error\"}";
+                ss_rust_complete_mcp_autofill(req_id, fallback);
+                return;
+            }
+            NSString *jsonRes = (NSString *)result;
+            ss_rust_complete_mcp_autofill(req_id, jsonRes.UTF8String);
+        }];
+    }
+}
+
 static NSUInteger ssCountPrimaryButtonsInTree(NSView *root) {
     if (!root || root.hidden) return 0;
     NSUInteger count = 0;
@@ -11531,6 +11723,44 @@ bool ss_macos_settings_probe(uint64_t win, uint32_t action, const char *value) {
                     if (!pane.clearShareButton || !pane.clearShareButton.enabled) return false;
                     pane.clearShareButton.onClick();
                     return !pane.clearShareButton.enabled;
+                case 60: {
+                    if (!pane.bitwardenCard || !pane.workspaceCard ||
+                        !pane.mcpFoldersBox || !pane.saveMcpFoldersButton ||
+                        !pane.workspaceMcpAllowed || !pane.saveButton) return false;
+                    if (NSWidth(pane.bitwardenCard.frame) > 720 || NSHeight(pane.bitwardenCard.frame) > 320 ||
+                        NSWidth(pane.workspaceCard.frame) > 720) return false;
+                    if (pane.saveMcpFoldersButton.tier != SSButtonTierSecondary ||
+                        pane.saveButton.tier != SSButtonTierSecondary) return false;
+                    for (NSView *card in @[pane.bitwardenCard, pane.workspaceCard]) {
+                        NSArray<NSView *> *subs = card.subviews;
+                        for (NSUInteger i = 0; i < subs.count; i++) {
+                            if (!NSContainsRect(card.bounds, subs[i].frame)) return false;
+                            for (NSUInteger j = i + 1; j < subs.count; j++) {
+                                if (!NSIsEmptyRect(NSIntersectionRect(subs[i].frame, subs[j].frame))) return false;
+                            }
+                        }
+                    }
+                    CGFloat scrollY = MAX(0.0, NSMinY(pane.bitwardenCard.frame) - 8.0);
+                    [pane scrollPoint:NSMakePoint(0, scrollY)];
+                    return NSContainsRect(pane.visibleRect, pane.bitwardenCard.frame) ||
+                        NSIntersectsRect(pane.visibleRect, pane.bitwardenCard.frame);
+                }
+                case 61:
+                    if (!pane.mcpFoldersBox || !pane.saveMcpFoldersButton) return false;
+                    pane.mcpFoldersBox.textField.stringValue = input;
+                    pane.saveMcpFoldersButton.onClick();
+                    return true;
+                case 62:
+                    if (!pane.workspaceMcpAllowed || !pane.saveButton) return false;
+                    pane.workspaceMcpAllowed.state = [input isEqual:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
+                    pane.saveButton.onClick();
+                    return true;
+                case 63:
+                    if (!pane.workspaceMcpAllowed) return false;
+                    return pane.workspaceMcpAllowed.state == ([input isEqual:@"1"] ? NSControlStateValueOn : NSControlStateValueOff);
+                case 64:
+                    if (!pane.mcpFoldersBox) return false;
+                    return [pane.mcpFoldersBox.textField.stringValue isEqual:input];
                 default: return false;
             }
         }
