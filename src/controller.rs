@@ -17,7 +17,7 @@ use crate::{
         format_generated_password_fill_notice, prepare_autofill_for_webview,
     },
     password_gen::{PasswordGeneratorOptions, generate_password},
-    remote_login::{RemoteInputAction, RemoteTabSummary, SessionStatus},
+    remote_login::{RemoteDomState, RemoteInputAction, RemoteTabSummary, SessionStatus},
     remote_login_viewer::{
         RemoteLoginSessionSummary, ViewerActionKind, ViewerClient, ViewerWorkerEvent,
         filter_pending_remote_sessions,
@@ -797,7 +797,7 @@ pub struct RemoteLoginStatusViewModel {
 
 /// Active in-app remote login handoff pane state rendered in place of the `WebView`.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteLoginPaneViewModel {
     pub session_id: String,
     pub workspace_id: String,
@@ -811,6 +811,8 @@ pub struct RemoteLoginPaneViewModel {
     pub frame_seq: u64,
     pub has_frame: bool,
     pub tabs: Vec<RemoteTabSummary>,
+    #[serde(default)]
+    pub dom_state: Option<RemoteDomState>,
     pub busy: bool,
     pub error: Option<String>,
     pub vault_unlocked: bool,
@@ -1908,6 +1910,7 @@ impl AppController {
         workspace_id: Uuid,
         transition: TabTransition,
     ) -> Vec<PlatformEffect> {
+        let limit = self.workspace_live_webview_limit(workspace_id);
         let windows = self.persisted.registry.windows_for_workspace(workspace_id);
         let Some(ws) = self.persisted.registry.workspace_mut(workspace_id) else {
             return Vec::new();
@@ -1931,7 +1934,7 @@ impl AppController {
                 && let Some(live) = session.live.as_mut()
             {
                 let old = live.active;
-                let change = live.reconcile(tabs);
+                let change = live.reconcile_with_limit(tabs, limit);
                 let changed = old != live.active;
                 if changed {
                     session.status_notice = None;
@@ -1996,13 +1999,14 @@ impl AppController {
         workspace_id: Uuid,
         action: impl FnOnce(&mut TabManager) -> Result<TabTransition, TabError>,
     ) -> Option<Result<TabTransition, TabError>> {
+        let limit = self.workspace_live_webview_limit(workspace_id);
         let tabs = self
             .persisted
             .registry
             .workspace_mut(workspace_id)?
             .tabs_mut();
         let live = self.sessions.get_mut(&window_id)?.live.as_mut()?;
-        Some(live.transition(tabs, action))
+        Some(live.transition_with_limit(tabs, limit, action))
     }
 
     pub fn retain_popup_opener(&mut self, window_id: WindowId, tab_id: TabId) {
@@ -2023,6 +2027,7 @@ impl AppController {
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
+        let limit = self.workspace_live_webview_limit(ws_id);
         let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
             return Vec::new();
         };
@@ -2034,7 +2039,7 @@ impl AppController {
         else {
             return Vec::new();
         };
-        let tab_ids = live.release_popup_opener(tabs, tab_id);
+        let tab_ids = live.release_popup_opener_with_limit(tabs, tab_id, limit);
         if tab_ids.is_empty() {
             return Vec::new();
         }
@@ -2225,7 +2230,16 @@ impl AppController {
         }
     }
 
+    fn workspace_live_webview_limit(&self, ws_id: Uuid) -> usize {
+        if self.is_workspace_protected_by_remote_login(ws_id) {
+            crate::tabs::REMOTE_LOGIN_MAX_LIVE_WEBVIEWS
+        } else {
+            crate::tabs::MAX_LIVE_WEBVIEWS_PER_WINDOW
+        }
+    }
+
     fn evict_excess_in_workspace(&mut self, ws_id: Uuid) -> Vec<PlatformEffect> {
+        let limit = self.workspace_live_webview_limit(ws_id);
         let windows = self.persisted.registry.windows_for_workspace(ws_id);
         let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
             return Vec::new();
@@ -2237,7 +2251,7 @@ impl AppController {
                 .get_mut(&window_id)
                 .and_then(|s| s.live.as_mut())
             {
-                let tab_ids = live.evict_excess_live_tabs(ws.tabs_mut());
+                let tab_ids = live.evict_excess_live_tabs_with_limit(ws.tabs_mut(), limit);
                 if !tab_ids.is_empty() {
                     effects.push(PlatformEffect::DestroyWebViews { window_id, tab_ids });
                 }
@@ -2738,6 +2752,7 @@ impl AppController {
             if protected_workspaces.contains(&ws_id) {
                 continue;
             }
+            let limit = self.workspace_live_webview_limit(ws_id);
             let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
                 continue;
             };
@@ -2748,7 +2763,7 @@ impl AppController {
                 continue;
             };
             let old_active = live.active;
-            let (transition, navigations) = live.reconcile_synced(ws.tabs_mut());
+            let (transition, navigations) = live.reconcile_synced_with_limit(ws.tabs_mut(), limit);
             let active_changed = old_active != transition.active_tab_id;
             if active_changed {
                 session.status_notice = None;
@@ -2868,11 +2883,16 @@ impl AppController {
         completed: bool,
     ) -> Vec<PlatformEffect> {
         let removed = self.hosted_remote_login_sessions.remove(session_id);
-        if removed.is_some() && completed {
-            self.persist();
-            self.schedule_workspace_sync_push();
+        let mut effects = Vec::new();
+        if let Some(ws_id) = removed {
+            if completed {
+                self.persist();
+                self.schedule_workspace_sync_push();
+            }
+            effects.extend(self.evict_excess_in_workspace(ws_id));
         }
-        self.sync_all_windows_effects()
+        effects.extend(self.sync_all_windows_effects());
+        effects
     }
 
     pub fn is_workspace_protected_by_remote_login(&self, workspace_id: Uuid) -> bool {
@@ -3341,6 +3361,69 @@ impl AppController {
             .get(&window_id)
             .and_then(|s| s.remote_login_pane.as_ref())
             .and_then(|p| p.latest_frame_png.as_deref())
+    }
+
+    /// Returns the active remote login pane viewport dimensions and DOM state for O(1) cursor
+    /// and input-overlay lookup.
+    pub fn remote_login_pane_dom_state(
+        &self,
+        window_id: WindowId,
+    ) -> Option<(u32, u32, Option<&RemoteDomState>)> {
+        let pane = self.sessions.get(&window_id)?.remote_login_pane.as_ref()?;
+        Some((
+            pane.summary.viewport_width,
+            pane.summary.viewport_height,
+            pane.summary.dom_state.as_ref(),
+        ))
+    }
+
+    /// Sends an origin-verified Bitwarden `Autofill` action to the active remote login pane.
+    pub fn send_remote_login_vault_autofill(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> Vec<PlatformEffect> {
+        let Some(remote_url) = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.remote_login_pane.as_ref())
+            .map(|p| p.summary.url.clone())
+        else {
+            return Vec::new();
+        };
+        let payload = match prepare_autofill_for_webview(&self.vault, cipher_id, &remote_url, None)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_window_notice(
+                    window_id,
+                    StatusTone::Danger,
+                    format!("自動入力を拒否しました: {err}"),
+                );
+                return vec![PlatformEffect::SyncWindowUi { window_id }];
+            }
+        };
+        let action = RemoteInputAction::Autofill {
+            expected_origin: payload.expected_origin.to_string(),
+            username: payload
+                .username
+                .as_ref()
+                .map(|u| u.expose_secret().to_owned()),
+            password: payload
+                .password
+                .as_ref()
+                .map(|p| p.expose_secret().to_owned()),
+            totp: payload.totp.as_ref().map(|t| t.code.clone()),
+        };
+        if self.remote_login_active_window == Some(window_id) {
+            let _ = self.remote_login_viewer.send_input(action);
+            self.set_window_notice(
+                window_id,
+                StatusTone::Success,
+                "Bitwarden から遠隔画面へ自動入力しました。".into(),
+            );
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
     }
 
     pub fn has_share_endpoint(&self) -> bool {
@@ -4015,9 +4098,16 @@ impl AppController {
         }
 
         let candidates = self.matching_cipher_ids_for_window(window_id);
+        let remote_pane_open = self
+            .sessions
+            .get(&window_id)
+            .is_some_and(|s| s.remote_login_pane.is_some());
         match candidates.as_slice() {
             [] => self.open_overlay(window_id, ActiveOverlay::VaultManageSheet),
             [only_cipher_id] => {
+                if remote_pane_open {
+                    return self.send_remote_login_vault_autofill(window_id, only_cipher_id);
+                }
                 let Some((active_tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
                     return Vec::new();
                 };
@@ -4468,9 +4558,15 @@ impl AppController {
         window_id: WindowId,
         cipher_id: &str,
     ) -> Vec<PlatformEffect> {
-        if let Some(session) = self.sessions.get_mut(&window_id) {
+        let remote_pane_open = if let Some(session) = self.sessions.get_mut(&window_id) {
             session.overlay = ActiveOverlay::None;
             session.overlay_error = None;
+            session.remote_login_pane.is_some()
+        } else {
+            false
+        };
+        if remote_pane_open {
+            return self.send_remote_login_vault_autofill(window_id, cipher_id);
         }
         let Some((active_tab_id, _, _, _)) = self.active_tab_full_flags(window_id) else {
             return vec![PlatformEffect::SyncWindowUi { window_id }];
@@ -5562,6 +5658,18 @@ impl AppController {
     }
 
     fn matching_cipher_ids_for_window(&self, window_id: WindowId) -> Vec<String> {
+        if let Some(pane) = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.remote_login_pane.as_ref())
+        {
+            return self
+                .vault
+                .candidates_for_url(&pane.summary.url, None)
+                .map_or_default(|list| {
+                    list.into_iter().map(|m| m.item.cipher_id.clone()).collect()
+                });
+        }
         let Some(ws_id) = self.persisted.registry.workspace_for_window(window_id) else {
             return Vec::new();
         };
@@ -5660,9 +5768,13 @@ impl AppController {
         let live = session.live.as_ref()?;
         let active_tab = ws.tabs().tab(live.active)?;
         let view = live.views.get(&live.active)?;
+        let (vault_target_url, vault_preferred_folder) = match session.remote_login_pane.as_ref() {
+            Some(pane) => (pane.summary.url.as_str(), None),
+            None => (view.url.as_str(), ws.preferred_vault_folder()),
+        };
         let matched = self
             .vault
-            .candidates_for_url(&view.url, ws.preferred_vault_folder())
+            .candidates_for_url(vault_target_url, vault_preferred_folder)
             .unwrap_or_default();
 
         let hamburger_update_highlight = self.available_tag().is_some();
@@ -5850,6 +5962,7 @@ impl AppController {
             frame_seq: pane.summary.frame_seq,
             has_frame: pane.latest_frame_png.is_some(),
             tabs: pane.summary.tabs.clone(),
+            dom_state: pane.summary.dom_state.clone(),
             busy: pane.busy,
             error: pane.error.clone(),
             vault_unlocked: self.vault.is_unlocked(),
@@ -9955,6 +10068,7 @@ mod tests {
             viewer_connected: false,
             created_at: "2027-01-01T00:00:00Z".to_owned(),
             expires_at: "2027-01-01T00:15:00Z".to_owned(),
+            dom_state: None,
         }
     }
 
@@ -10531,6 +10645,285 @@ mod tests {
                 "一致する入力欄が見つかりません".to_owned()
             ),
             "unapplied report formats danger notice"
+        );
+    }
+
+    struct CapturedInputServer {
+        base_url: String,
+        received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    fn start_remote_login_input_capture_server() -> CapturedInputServer {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+            time::Duration,
+        };
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recv_bg = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sync");
+        let addr = listener.local_addr().expect("addr");
+        let _ = listener.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        hdr_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&req[..pos]).lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = hdr_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = hdr_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&req[..end]);
+                let mut first = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = first.next().unwrap_or_default();
+                let path = first.next().unwrap_or_default();
+                let body = &req[end..req.len().min(end + content_len)];
+                let (status, resp_body) = if method == "POST" && path.ends_with("/input") {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+                        recv_bg.lock().expect("lock").push(val);
+                    }
+                    ("200 OK", r#"{"seq":1,"status":"active"}"#.to_owned())
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        CapturedInputServer {
+            base_url: format!("http://{addr}"),
+            received,
+            stop,
+            handle: srv,
+        }
+    }
+
+    fn build_twitter_test_vault() -> VaultwardenVault {
+        use crate::vaultwarden::{
+            KdfConfig, SymmetricKey, SyncCipher, SyncLogin, SyncPayload, SyncProfile, SyncUri,
+            derive_master_key, encrypt_type2, stretch_master_key,
+        };
+
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 1_000 };
+        let email = "alice@example.com";
+        let master_pw = "master-secret";
+        let master_key = derive_master_key(master_pw, email, kdf).expect("master key");
+        let stretched = stretch_master_key(&master_key);
+        let user_key = SymmetricKey::aes256_cbc_hmac([0x31; 32], [0x32; 32]);
+        let enc_key =
+            encrypt_type2(&user_key.to_encoded_bytes(), &[0x01; 16], &stretched).expect("enc key");
+        let payload = SyncPayload {
+            profile: SyncProfile {
+                id: Some("u-x".into()),
+                email: email.into(),
+                key: Some(enc_key),
+                private_key: None,
+                account_keys: None,
+                organizations: Vec::new(),
+                kdf: Some(0),
+                kdf_iterations: Some(1_000),
+                kdf_memory: None,
+                kdf_parallelism: None,
+            },
+            folders: Vec::new(),
+            ciphers: vec![SyncCipher {
+                id: "cipher-twitter".into(),
+                cipher_type: 1,
+                folder_id: None,
+                name: Some(encrypt_type2(b"Twitter Account", &[0x10; 16], &user_key).expect("enc")),
+                key: None,
+                organization_id: None,
+                deleted_date: None,
+                login: Some(SyncLogin {
+                    username: Some(encrypt_type2(b"alice_x", &[0x11; 16], &user_key).expect("enc")),
+                    password: Some(
+                        encrypt_type2(b"X-Pass-999!", &[0x12; 16], &user_key).expect("enc"),
+                    ),
+                    totp: None,
+                    uris: Some(vec![SyncUri {
+                        uri: Some(
+                            encrypt_type2(b"https://twitter.com/login", &[0x13; 16], &user_key)
+                                .expect("enc"),
+                        ),
+                        match_mode: None,
+                    }]),
+                }),
+            }],
+        };
+        let mut vault = VaultwardenVault::new();
+        vault
+            .unlock_from_sync_payload(
+                "https://vault.bitwarden.com",
+                &payload,
+                None,
+                Zeroizing::new(master_pw.into()),
+                kdf,
+            )
+            .expect("unlock vault");
+        vault
+    }
+
+    #[test]
+    fn remote_login_pane_toolbar_key_sends_autofill_and_matches_x_twitter() {
+        use std::{
+            sync::atomic::Ordering,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let srv = start_remote_login_input_capture_server();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        ctrl.set_sync_url_for_admin(Some(srv.base_url))
+            .expect("set sync url");
+        ctrl.install_unlocked(build_twitter_test_vault(), None);
+
+        ctrl.handle_remote_sessions_listed(Ok(vec![remote_login_summary_fixture(
+            "sess-x-1",
+            "https://x.com/i/flow/login",
+        )]));
+        let _ = ctrl.open_remote_login_session(win, "sess-x-1");
+
+        let vm = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("window vm");
+        assert_eq!(
+            vm.vault.badge.as_deref(),
+            Some("1"),
+            "toolbar Bitwarden key badge must match remote pane x.com URL via twitter.com equivalence"
+        );
+        assert_eq!(
+            vm.candidates.len(),
+            1,
+            "toolbar candidate list must come from remote pane URL"
+        );
+
+        let fx = ctrl.trigger_vault_primary_action(win);
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, PlatformEffect::RequestLiveUrlForAutofill { .. })),
+            "toolbar key action during remote login pane must not target local WKWebView"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !srv.received.lock().expect("lock").is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let sent = srv.received.lock().expect("lock");
+        assert!(
+            sent.iter().any(|v| {
+                v["type"] == "autofill"
+                    && v["expected_origin"] == "https://x.com"
+                    && v["username"] == "alice_x"
+                    && v["password"] == "X-Pass-999!"
+            }),
+            "toolbar key action must send RemoteInputAction::Autofill with verified x.com origin: {sent:?}"
+        );
+        drop(sent);
+
+        let _ = ctrl.close_remote_login_pane(win);
+        srv.stop.store(true, Ordering::Release);
+        let _ = srv.handle.join();
+    }
+
+    #[test]
+    fn hosted_remote_login_workspace_preserves_up_to_eight_live_webviews() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        let ws_id = ctrl
+            .persisted()
+            .registry
+            .workspace_for_window(win)
+            .expect("workspace");
+
+        ctrl.register_hosted_remote_login_session("hosted-lru-1", ws_id);
+
+        // Initial window has 1 tab; opening 7 more reaches 8 live tabs with zero evictions.
+        for i in 1..=7 {
+            let url = format!("https://oauth-{i}.example.com/step");
+            let fx = ctrl.open_new_tab(win, Some(&url));
+            assert!(
+                !fx.iter()
+                    .any(|e| matches!(e, PlatformEffect::DestroyWebViews { .. })),
+                "hosted remote login workspace must not evict live views up to 8 tabs (tab {i})"
+            );
+        }
+        let live_at_eight = ctrl
+            .sessions
+            .get(&win)
+            .and_then(|s| s.live.as_ref())
+            .map_or(0, |l| l.views.len());
+        assert_eq!(
+            live_at_eight, 8,
+            "all 8 live webviews remain resident during hosted remote login"
+        );
+
+        // 9th tab enforces safety cap of 8.
+        let fx9 = ctrl.open_new_tab(win, Some("https://oauth-9.example.com/step"));
+        assert!(
+            fx9.iter()
+                .any(|e| matches!(e, PlatformEffect::DestroyWebViews { tab_ids, .. } if tab_ids.len() == 1)),
+            "9th tab must evict exactly 1 LRU webview to stay within safety cap 8"
+        );
+
+        // Unregistering hosted remote login session restores the normal 2-tab LRU budget.
+        let finish_fx = ctrl.unregister_hosted_remote_login_session("hosted-lru-1", true);
+        assert!(
+            finish_fx
+                .iter()
+                .any(|e| matches!(e, PlatformEffect::DestroyWebViews { tab_ids, .. } if tab_ids.len() == 6)),
+            "ending hosted remote login session must evict back down to 2 live webviews"
         );
     }
 }

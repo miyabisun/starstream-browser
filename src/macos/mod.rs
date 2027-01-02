@@ -175,6 +175,12 @@ unsafe extern "C" {
         win_id: u64,
         tab_uuid: *const c_char,
     );
+    fn ss_macos_webview_snapshot_jpeg_async_for_mcp(
+        req_id: u64,
+        win_id: u64,
+        tab_uuid: *const c_char,
+    );
+    pub(crate) fn ss_macos_remote_login_dom_overlay_visible(win_id: u64) -> bool;
     fn ss_macos_webview_autofill_async_for_mcp(req: *const McpAutofillFfiRequest);
     fn ss_macos_copy_address(value: *const c_char, pasteboard: *const c_char) -> bool;
     fn ss_macos_quit_for_update();
@@ -3083,6 +3089,15 @@ pub extern "C" fn ss_rust_remote_login_cancel(win_id: u64) {
     execute_effects(effects);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteLoginRectF {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_remote_login_click(
     win_id: u64,
@@ -3099,10 +3114,7 @@ pub extern "C" fn ss_rust_remote_login_click(
         _ => crate::remote_login::MouseButton::Left,
     };
     let effects = with_controller_mut(|c| {
-        let Some(vm) = c.build_window_view_model(wid, 1280.0, 800.0) else {
-            return Vec::new();
-        };
-        let Some(pane) = vm.remote_login_pane else {
+        let Some((vw, vh, _)) = c.remote_login_pane_dom_state(wid) else {
             return Vec::new();
         };
         let Some((x, y)) = crate::remote_login_viewer::map_view_point_to_remote(
@@ -3110,14 +3122,173 @@ pub extern "C" fn ss_rust_remote_login_click(
             local_y,
             container_w,
             container_h,
-            pane.viewport_width,
-            pane.viewport_height,
+            vw,
+            vh,
         ) else {
             return Vec::new();
         };
         c.send_remote_login_input(
             wid,
             crate::remote_login::RemoteInputAction::Click { x, y, button },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_pointer_move(
+    win_id: u64,
+    local_x: f64,
+    local_y: f64,
+    container_w: f64,
+    container_h: f64,
+) {
+    let wid = WindowId(win_id);
+    let effects = with_controller_mut(|c| {
+        let Some((vw, vh, _)) = c.remote_login_pane_dom_state(wid) else {
+            return Vec::new();
+        };
+        let Some((x, y)) = crate::remote_login_viewer::map_view_point_to_remote(
+            local_x,
+            local_y,
+            container_w,
+            container_h,
+            vw,
+            vh,
+        ) else {
+            return Vec::new();
+        };
+        c.send_remote_login_input(
+            wid,
+            crate::remote_login::RemoteInputAction::PointerMove { x, y },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+/// Resolves the remote cursor kind at the given container point (`0` = default, `1` = pointer,
+/// `2` = text).
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_cursor_at(
+    win_id: u64,
+    local_x: f64,
+    local_y: f64,
+    container_w: f64,
+    container_h: f64,
+) -> u32 {
+    let wid = WindowId(win_id);
+    let kind = with_controller(|c| {
+        let (vw, vh, dom) = c.remote_login_pane_dom_state(wid)?;
+        Some(crate::remote_login_viewer::resolve_cursor_at_view_point(
+            local_x,
+            local_y,
+            container_w,
+            container_h,
+            vw,
+            vh,
+            dom,
+        ))
+    })
+    .flatten()
+    .unwrap_or_default();
+    match kind {
+        crate::remote_login::RemoteCursorKind::Default => 0,
+        crate::remote_login::RemoteCursorKind::Pointer => 1,
+        crate::remote_login::RemoteCursorKind::Text => 2,
+    }
+}
+
+/// Maps a remote DOM rectangle into local `SSRemoteScreenView` coordinates.
+///
+/// # Safety
+/// `out` must be a valid, writable pointer to a `RemoteLoginRectF`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_remote_login_map_rect(
+    win_id: u64,
+    src: RemoteLoginRectF,
+    container_w: f64,
+    container_h: f64,
+    out: *mut RemoteLoginRectF,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let wid = WindowId(win_id);
+    let mapped = with_controller(|c| {
+        let (vw, vh, _) = c.remote_login_pane_dom_state(wid)?;
+        crate::remote_login_viewer::map_remote_rect_to_view(
+            crate::remote_login::RemoteRect {
+                x: src.x,
+                y: src.y,
+                width: src.width,
+                height: src.height,
+            },
+            container_w,
+            container_h,
+            vw,
+            vh,
+        )
+    })
+    .flatten();
+    let Some(rect) = mapped else {
+        return false;
+    };
+    // SAFETY: `out` is non-null per check above and caller provides a valid writable struct pointer.
+    unsafe {
+        *out = RemoteLoginRectF {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        };
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_set_focused_value(
+    win_id: u64,
+    element_id: *const c_char,
+    value: *const c_char,
+    submit: bool,
+) {
+    let Some(eid) = cstr_to_str(element_id) else {
+        return;
+    };
+    if eid.trim().is_empty() {
+        return;
+    }
+    let val = cstr_to_str(value).unwrap_or("");
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::SetFocusedValue {
+                element_id: eid.to_owned(),
+                value: val.to_owned(),
+                submit,
+            },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_blur_focused(win_id: u64, element_id: *const c_char) {
+    let Some(eid) = cstr_to_str(element_id) else {
+        return;
+    };
+    if eid.trim().is_empty() {
+        return;
+    }
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::BlurFocused {
+                element_id: eid.to_owned(),
+            },
         )
     })
     .unwrap_or_default();
@@ -3136,10 +3307,7 @@ pub extern "C" fn ss_rust_remote_login_wheel(
 ) {
     let wid = WindowId(win_id);
     let effects = with_controller_mut(|c| {
-        let Some(vm) = c.build_window_view_model(wid, 1280.0, 800.0) else {
-            return Vec::new();
-        };
-        let Some(pane) = vm.remote_login_pane else {
+        let Some((vw, vh, _)) = c.remote_login_pane_dom_state(wid) else {
             return Vec::new();
         };
         let Some((x, y)) = crate::remote_login_viewer::map_view_point_to_remote(
@@ -3147,8 +3315,8 @@ pub extern "C" fn ss_rust_remote_login_wheel(
             local_y,
             container_w,
             container_h,
-            pane.viewport_width,
-            pane.viewport_height,
+            vw,
+            vh,
         ) else {
             return Vec::new();
         };
@@ -3469,6 +3637,32 @@ impl RemoteLoginHost for MacosRemoteLoginHost {
         Ok((snap, png))
     }
 
+    fn capture_page_frame(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>, &'static str), McpBackendError> {
+        let jpeg_res = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotJpeg {
+            workspace_id: Some(workspace_id),
+            tx,
+        });
+        let (bytes, media_type) = if let Ok(bytes) = jpeg_res {
+            let mt = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            (bytes, mt)
+        } else {
+            let png = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotPng {
+                workspace_id: Some(workspace_id),
+                tx,
+            })?;
+            (png, "image/png")
+        };
+        let snap = self.read_page_snapshot(workspace_id)?;
+        Ok((snap, bytes, media_type))
+    }
+
     fn read_page_snapshot(
         &self,
         workspace_id: Uuid,
@@ -3636,6 +3830,10 @@ enum McpRequest {
         workspace_id: Option<Uuid>,
         tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
     },
+    CaptureScreenshotJpeg {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+    },
     VaultStatus(SyncSender<Result<McpVaultStatus, McpBackendError>>),
     ListLoginCandidates {
         workspace_id: Option<Uuid>,
@@ -3679,6 +3877,7 @@ thread_local! {
     static PENDING_MCP_NAV: RefCell<HashMap<u64, PendingMcpNav>> = RefCell::new(HashMap::new());
     static PENDING_MCP_JS: RefCell<PendingMcpJsMap> = RefCell::new(HashMap::new());
     static PENDING_MCP_PNG: RefCell<PendingMcpPngMap> = RefCell::new(HashMap::new());
+    static PENDING_MCP_JPEG: RefCell<PendingMcpPngMap> = RefCell::new(HashMap::new());
     static PENDING_MCP_AUTOFILL: RefCell<HashMap<u64, PendingMcpAutofill>> =
         RefCell::new(HashMap::new());
 }
@@ -3694,6 +3893,7 @@ fn clear_pending_mcp_state() {
     PENDING_MCP_NAV.with(|m| m.borrow_mut().clear());
     PENDING_MCP_JS.with(|m| m.borrow_mut().clear());
     PENDING_MCP_PNG.with(|m| m.borrow_mut().clear());
+    PENDING_MCP_JPEG.with(|m| m.borrow_mut().clear());
     PENDING_MCP_AUTOFILL.with(|m| m.borrow_mut().clear());
 }
 
@@ -4536,6 +4736,39 @@ fn handle_mcp_capture_png(
     }
 }
 
+fn handle_mcp_capture_jpeg(
+    workspace_id: Option<Uuid>,
+    tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_controller_mut(|ctrl| {
+        let (win, _, fx) = resolve_mcp_window_and_workspace(ctrl, workspace_id)?;
+        effects = fx;
+        let tab_id = ctrl
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        Ok((win, tab_id))
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    match prep {
+        Ok((win, tab_id)) => {
+            let req_id = next_mcp_req_id();
+            PENDING_MCP_JPEG.with(|m| m.borrow_mut().insert(req_id, tx));
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main-thread async WKWebView JPEG snapshot; completion invokes `ss_rust_complete_mcp_jpeg`.
+            unsafe {
+                ss_macos_webview_snapshot_jpeg_async_for_mcp(req_id, win.0, tab_c.as_ptr());
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
 fn handle_mcp_list_login_candidates(
     workspace_id: Option<Uuid>,
     tx: &SyncSender<Result<Vec<McpLoginCandidateSummary>, McpBackendError>>,
@@ -4583,6 +4816,9 @@ fn handle_mcp_page_and_vault_request(req: McpRequest) {
         } => handle_mcp_eval_js(workspace_id, &script_body, tx),
         McpRequest::CaptureScreenshotPng { workspace_id, tx } => {
             handle_mcp_capture_png(workspace_id, tx);
+        }
+        McpRequest::CaptureScreenshotJpeg { workspace_id, tx } => {
+            handle_mcp_capture_jpeg(workspace_id, tx);
         }
         McpRequest::VaultStatus(tx) => {
             let res = with_controller(|ctrl| McpVaultStatus {
@@ -4816,6 +5052,7 @@ pub extern "C" fn ss_rust_process_mcp_queue() {
             McpRequest::CleanUrl { .. }
             | McpRequest::EvalPageJs { .. }
             | McpRequest::CaptureScreenshotPng { .. }
+            | McpRequest::CaptureScreenshotJpeg { .. }
             | McpRequest::VaultStatus(_)
             | McpRequest::ListLoginCandidates { .. }
             | McpRequest::AutofillLogin { .. }
@@ -4901,6 +5138,35 @@ pub unsafe extern "C" fn ss_rust_complete_mcp_png(
     if !err_or_null.is_null() || bytes.is_null() || len == 0 {
         let msg = cstr_to_str(err_or_null)
             .unwrap_or("WKWebView snapshot returned empty PNG")
+            .to_owned();
+        let _ = tx.send(Err(McpBackendError::Screenshot(msg)));
+        return;
+    }
+    // SAFETY: `bridge.m` provides a live `NSData` byte slice of length `len` for this synchronous call.
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let _ = tx.send(Ok(slice.to_vec()));
+}
+
+/// Completes a pending MCP JPEG snapshot capture from `bridge.m`.
+///
+/// # Safety
+///
+/// When `err_or_null` is null and `len > 0`, `bytes` must point to `len` readable bytes for the
+/// duration of this call; when `err_or_null` is non-null, it must be a valid NUL-terminated UTF-8
+/// C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_complete_mcp_jpeg(
+    req_id: u64,
+    bytes: *const u8,
+    len: usize,
+    err_or_null: *const c_char,
+) {
+    let Some(tx) = PENDING_MCP_JPEG.with(|m| m.borrow_mut().remove(&req_id)) else {
+        return;
+    };
+    if !err_or_null.is_null() || bytes.is_null() || len == 0 {
+        let msg = cstr_to_str(err_or_null)
+            .unwrap_or("WKWebView snapshot returned empty JPEG")
             .to_owned();
         let _ = tx.send(Err(McpBackendError::Screenshot(msg)));
         return;

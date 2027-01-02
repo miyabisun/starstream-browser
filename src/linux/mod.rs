@@ -44,8 +44,8 @@ use crate::{
     },
     remote_login::{
         McpRemoteLoginCancelResult, McpRemoteLoginRequestResult, McpRemoteLoginStatusResult,
-        McpRemoteLoginWaitResult, RemoteLoginHost, RemoteLoginManager, RemoteLoginPageSnapshot,
-        RemoteTabSummary,
+        McpRemoteLoginWaitResult, MouseButton, RemoteInputAction, RemoteLoginHost,
+        RemoteLoginManager, RemoteLoginPageSnapshot, RemoteTabSummary,
     },
     storage::{
         DEFAULT_MCP_LISTEN_ADDR, load_state_or_recover, normalize_mcp_allowed_vault_folders,
@@ -116,6 +116,32 @@ unsafe extern "C" {
         script: *const c_char,
     );
     fn ss_linux_webview_snapshot_png_async(req_id: u64, window_id: u64, tab_uuid: *const c_char);
+    fn ss_linux_webview_snapshot_jpeg_async(req_id: u64, window_id: u64, tab_uuid: *const c_char);
+    fn ss_linux_webview_mouse_event(
+        window_id: u64,
+        tab_uuid: *const c_char,
+        kind: c_int,
+        x: f64,
+        y: f64,
+        button: c_int,
+    ) -> c_int;
+    fn ss_linux_webview_wheel_event(
+        window_id: u64,
+        tab_uuid: *const c_char,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> c_int;
+    fn ss_linux_webview_key_event(
+        window_id: u64,
+        tab_uuid: *const c_char,
+        key_name: *const c_char,
+        shift: c_int,
+        ctrl: c_int,
+        alt: c_int,
+        meta: c_int,
+    ) -> c_int;
     fn ss_linux_clear_workspace_data(workspace_uuid: *const c_char);
 }
 
@@ -454,6 +480,15 @@ enum McpRequest {
         workspace_id: Option<Uuid>,
         tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
     },
+    CaptureScreenshotJpeg {
+        workspace_id: Option<Uuid>,
+        tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+    },
+    DispatchNativeInput {
+        workspace_id: Option<Uuid>,
+        action: RemoteInputAction,
+        tx: SyncSender<Result<bool, McpBackendError>>,
+    },
     VaultStatus(SyncSender<Result<McpVaultStatus, McpBackendError>>),
     ListLoginCandidates {
         workspace_id: Option<Uuid>,
@@ -533,6 +568,7 @@ struct LinuxRuntime {
     pending_nav: HashMap<u64, PendingMcpNav>,
     pending_js: HashMap<u64, SyncSender<Result<String, McpBackendError>>>,
     pending_png: HashMap<u64, SyncSender<Result<Vec<u8>, McpBackendError>>>,
+    pending_jpeg: HashMap<u64, SyncSender<Result<Vec<u8>, McpBackendError>>>,
     pending_autofill: HashMap<u64, PendingMcpAutofill>,
 }
 
@@ -700,6 +736,7 @@ pub fn run_headless_daemon(state_path: &Path, mcp_listen: Option<&str>) -> Resul
             pending_nav: HashMap::new(),
             pending_js: HashMap::new(),
             pending_png: HashMap::new(),
+            pending_jpeg: HashMap::new(),
             pending_autofill: HashMap::new(),
         });
     });
@@ -736,6 +773,7 @@ fn shutdown_runtime_now() {
         rt.pending_nav.clear();
         rt.pending_js.clear();
         rt.pending_png.clear();
+        rt.pending_jpeg.clear();
         rt.pending_autofill.clear();
     }
     // SAFETY: Tears down all offscreen tabs, workspace contexts, and main loop on main thread.
@@ -947,21 +985,99 @@ extern "C" fn ss_linux_rust_on_webview_state(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ss_linux_rust_on_create_tab(window_id: u64, url: *const c_char) {
-    if url.is_null() {
+extern "C" fn ss_linux_rust_on_create_related_tab(
+    window_id: u64,
+    opener_tab_uuid: *const c_char,
+    initial_uri: *const c_char,
+) -> *mut c_char {
+    let opener_id = if opener_tab_uuid.is_null() {
+        None
+    } else {
+        // SAFETY: `opener_tab_uuid` is a valid NUL-terminated C string from `bridge.c`.
+        let s = unsafe { CStr::from_ptr(opener_tab_uuid) }.to_string_lossy();
+        Uuid::parse_str(s.trim()).ok().map(TabId)
+    };
+    let uri_opt = if initial_uri.is_null() {
+        None
+    } else {
+        // SAFETY: `initial_uri` is a valid NUL-terminated C string from `bridge.c`.
+        let s = unsafe { CStr::from_ptr(initial_uri) }
+            .to_string_lossy()
+            .into_owned();
+        (!s.trim().is_empty()).then_some(s)
+    };
+    let wid = WindowId(window_id);
+    let created = with_runtime_mut(|rt| {
+        if let Some(op) = opener_id {
+            rt.controller.retain_popup_opener(wid, op);
+        }
+        rt.controller
+            .adopt_popup_from(wid, opener_id, uri_opt.as_deref())
+    })
+    .flatten();
+    let Some((child_id, fx)) = created else {
+        if let Some(op) = opener_id {
+            let release_fx = with_runtime_mut(|rt| rt.controller.release_popup_opener(wid, op))
+                .unwrap_or_default();
+            if !release_fx.is_empty() {
+                execute_effects(release_fx);
+            }
+        }
+        return std::ptr::null_mut();
+    };
+    if !fx.is_empty() {
+        execute_effects(fx);
+    }
+    to_cstring_lossy(&child_id.to_string()).into_raw()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ss_linux_rust_on_close_related_tab(
+    window_id: u64,
+    tab_uuid: *const c_char,
+    opener_tab_uuid: *const c_char,
+) {
+    if tab_uuid.is_null() {
         return;
     }
-    // SAFETY: `url` is a valid NUL-terminated C string from `bridge.c`.
-    let url_str = unsafe { CStr::from_ptr(url) }
-        .to_string_lossy()
-        .into_owned();
+    // SAFETY: `tab_uuid` is a valid NUL-terminated C string from `bridge.c`.
+    let tab_str = unsafe { CStr::from_ptr(tab_uuid) }.to_string_lossy();
+    let Ok(tab_uuid_parsed) = Uuid::parse_str(tab_str.trim()) else {
+        return;
+    };
+    let opener_id = if opener_tab_uuid.is_null() {
+        None
+    } else {
+        // SAFETY: `opener_tab_uuid` is a valid NUL-terminated C string from `bridge.c`.
+        let op_str = unsafe { CStr::from_ptr(opener_tab_uuid) }.to_string_lossy();
+        Uuid::parse_str(op_str.trim()).ok().map(TabId)
+    };
+    let wid = WindowId(window_id);
+    let child_id = TabId(tab_uuid_parsed);
     let fx = with_runtime_mut(|rt| {
-        rt.controller
-            .open_new_tab(WindowId(window_id), Some(&url_str))
+        let mut effects = rt.controller.close_tab(wid, child_id);
+        if let Some(op) = opener_id {
+            effects.extend(rt.controller.release_popup_opener(wid, op));
+            if rt.controller.active_tab_id(wid) != Some(op) {
+                effects.extend(rt.controller.select_tab(wid, op));
+            }
+        }
+        effects
     })
     .unwrap_or_default();
     if !fx.is_empty() {
         execute_effects(fx);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ss_linux_rust_free_cstr(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` was allocated by `CString::into_raw` in `ss_linux_rust_on_create_related_tab`.
+    unsafe {
+        drop(CString::from_raw(ptr));
     }
 }
 
@@ -1044,6 +1160,35 @@ extern "C" fn ss_linux_rust_on_snapshot_png_done(
     } else {
         let msg = if error_or_null.is_null() {
             "empty PNG snapshot".to_owned()
+        } else {
+            // SAFETY: `error_or_null` is a valid NUL-terminated C string from `bridge.c`.
+            unsafe { CStr::from_ptr(error_or_null) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let _ = tx.send(Err(McpBackendError::Screenshot(msg)));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ss_linux_rust_on_snapshot_jpeg_done(
+    req_id: u64,
+    ok: c_int,
+    bytes: *const u8,
+    len: usize,
+    error_or_null: *const c_char,
+) {
+    let tx = with_runtime_mut(|rt| rt.pending_jpeg.remove(&req_id)).flatten();
+    let Some(tx) = tx else {
+        return;
+    };
+    if ok != 0 && !bytes.is_null() && len > 0 {
+        // SAFETY: `bytes` points to `len` valid JPEG bytes owned by `bridge.c` during this callback.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let _ = tx.send(Ok(slice.to_vec()));
+    } else {
+        let msg = if error_or_null.is_null() {
+            "empty JPEG snapshot".to_owned()
         } else {
             // SAFETY: `error_or_null` is a valid NUL-terminated C string from `bridge.c`.
             unsafe { CStr::from_ptr(error_or_null) }
@@ -1278,6 +1423,40 @@ impl RemoteLoginHost for LinuxRemoteLoginHost {
         })?;
         let snap = self.read_page_snapshot(workspace_id)?;
         Ok((snap, png))
+    }
+
+    fn capture_page_frame(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>, &'static str), McpBackendError> {
+        let jpeg_res = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotJpeg {
+            workspace_id: Some(workspace_id),
+            tx,
+        });
+        let (bytes, media_type) = if let Ok(jpeg) = jpeg_res {
+            (jpeg, "image/jpeg")
+        } else {
+            let png = dispatch_mcp_request(|tx| McpRequest::CaptureScreenshotPng {
+                workspace_id: Some(workspace_id),
+                tx,
+            })?;
+            (png, "image/png")
+        };
+        let snap = self.read_page_snapshot(workspace_id)?;
+        Ok((snap, bytes, media_type))
+    }
+
+    fn dispatch_native_input(
+        &self,
+        workspace_id: Uuid,
+        action: &RemoteInputAction,
+    ) -> Result<bool, McpBackendError> {
+        let cloned = action.clone();
+        dispatch_mcp_request(|tx| McpRequest::DispatchNativeInput {
+            workspace_id: Some(workspace_id),
+            action: cloned,
+            tx,
+        })
     }
 
     fn read_page_snapshot(
@@ -1752,6 +1931,8 @@ fn handle_mcp_request(req: McpRequest) {
         McpRequest::CleanUrl { .. }
         | McpRequest::EvalPageJs { .. }
         | McpRequest::CaptureScreenshotPng { .. }
+        | McpRequest::CaptureScreenshotJpeg { .. }
+        | McpRequest::DispatchNativeInput { .. }
         | McpRequest::VaultStatus(_)
         | McpRequest::ListLoginCandidates { .. }
         | McpRequest::AutofillLogin { .. }
@@ -2134,6 +2315,16 @@ fn handle_mcp_page_and_vault_request(req: McpRequest) {
         McpRequest::CaptureScreenshotPng { workspace_id, tx } => {
             handle_mcp_capture_png(workspace_id, tx);
         }
+        McpRequest::CaptureScreenshotJpeg { workspace_id, tx } => {
+            handle_mcp_capture_jpeg(workspace_id, tx);
+        }
+        McpRequest::DispatchNativeInput {
+            workspace_id,
+            action,
+            tx,
+        } => {
+            handle_mcp_dispatch_native_input(workspace_id, &action, &tx);
+        }
         McpRequest::VaultStatus(tx) => {
             let res = with_runtime(|rt| McpVaultStatus {
                 unlocked: rt.controller.vault().is_unlocked(),
@@ -2283,6 +2474,153 @@ fn handle_mcp_capture_png(
             let _ = tx.send(Err(err));
         }
     }
+}
+
+fn handle_mcp_capture_jpeg(
+    workspace_id: Option<Uuid>,
+    tx: SyncSender<Result<Vec<u8>, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_runtime_mut(|rt| {
+        let (win, _, fx) = resolve_mcp_window_and_workspace(&mut rt.controller, workspace_id)?;
+        effects = fx;
+        let tab_id = rt
+            .controller
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        Ok((win, tab_id))
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    match prep {
+        Ok((win, tab_id)) => {
+            let req_id = next_req_id();
+            let _ = with_runtime_mut(|rt| rt.pending_jpeg.insert(req_id, tx));
+            let tab_c = to_cstring_lossy(&tab_id.to_string());
+            // SAFETY: Main-thread async WebKit snapshot; completion invokes `ss_linux_rust_on_snapshot_jpeg_done`.
+            unsafe {
+                ss_linux_webview_snapshot_jpeg_async(req_id, win.0, tab_c.as_ptr());
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+const fn linux_mouse_button_code(button: MouseButton) -> c_int {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn dispatch_gdk_input_for_tab(win: WindowId, tab_id: TabId, action: &RemoteInputAction) -> bool {
+    let tab_c = to_cstring_lossy(&tab_id.to_string());
+    match action {
+        RemoteInputAction::PointerMove { x, y } => {
+            // SAFETY: Main-thread native GDK motion event dispatch.
+            unsafe { ss_linux_webview_mouse_event(win.0, tab_c.as_ptr(), 0, *x, *y, 0) != 0 }
+        }
+        RemoteInputAction::PointerDown { x, y, button } => {
+            // SAFETY: Main-thread native GDK button-press event dispatch.
+            unsafe {
+                ss_linux_webview_mouse_event(
+                    win.0,
+                    tab_c.as_ptr(),
+                    1,
+                    *x,
+                    *y,
+                    linux_mouse_button_code(*button),
+                ) != 0
+            }
+        }
+        RemoteInputAction::PointerUp { x, y, button } => {
+            // SAFETY: Main-thread native GDK button-release event dispatch.
+            unsafe {
+                ss_linux_webview_mouse_event(
+                    win.0,
+                    tab_c.as_ptr(),
+                    2,
+                    *x,
+                    *y,
+                    linux_mouse_button_code(*button),
+                ) != 0
+            }
+        }
+        RemoteInputAction::Click { x, y, button } => {
+            // SAFETY: Main-thread native GDK click (motion+press+release) dispatch.
+            unsafe {
+                ss_linux_webview_mouse_event(
+                    win.0,
+                    tab_c.as_ptr(),
+                    3,
+                    *x,
+                    *y,
+                    linux_mouse_button_code(*button),
+                ) != 0
+            }
+        }
+        RemoteInputAction::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            // SAFETY: Main-thread native GDK smooth scroll event dispatch.
+            unsafe {
+                ss_linux_webview_wheel_event(win.0, tab_c.as_ptr(), *x, *y, *delta_x, *delta_y) != 0
+            }
+        }
+        RemoteInputAction::Key {
+            key,
+            shift,
+            ctrl,
+            alt,
+            meta,
+        } => {
+            let key_c = to_cstring_lossy(key);
+            // SAFETY: Main-thread native GDK key press/release event dispatch.
+            unsafe {
+                ss_linux_webview_key_event(
+                    win.0,
+                    tab_c.as_ptr(),
+                    key_c.as_ptr(),
+                    c_int::from(*shift),
+                    c_int::from(*ctrl),
+                    c_int::from(*alt),
+                    c_int::from(*meta),
+                ) != 0
+            }
+        }
+        _ => false,
+    }
+}
+
+fn handle_mcp_dispatch_native_input(
+    workspace_id: Option<Uuid>,
+    action: &RemoteInputAction,
+    tx: &SyncSender<Result<bool, McpBackendError>>,
+) {
+    let mut effects = Vec::new();
+    let prep = with_runtime_mut(|rt| {
+        let (win, _, fx) = resolve_mcp_window_and_workspace(&mut rt.controller, workspace_id)?;
+        effects = fx;
+        let tab_id = rt
+            .controller
+            .active_tab_id(win)
+            .ok_or_else(|| McpBackendError::TabNotFound("no active tab".into()))?;
+        Ok((win, tab_id))
+    })
+    .unwrap_or_else(mcp_runtime_unavailable);
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let res = prep.map(|(win, tab_id)| dispatch_gdk_input_for_tab(win, tab_id, action));
+    let _ = tx.send(res);
 }
 
 fn handle_mcp_list_login_candidates(
@@ -4955,20 +5293,18 @@ mod tests {
         let mut reached_dashboard = false;
         while Instant::now() < nav_deadline {
             let g = relay_state.lock().expect("lock relay state");
-            if let Some((png, meta)) = g
-                .frames
-                .iter()
-                .rev()
-                .find(|(_, m)| m["url"].as_str().is_some_and(|u| u.ends_with("/dashboard")))
-            {
+            if let Some((img, _)) = g.frames.iter().rev().find(|(_, m)| {
+                m["url"].as_str().is_some_and(|u| u.ends_with("/dashboard"))
+                    && m["title"] == "Authenticated Dashboard"
+            }) {
                 assert_eq!(
-                    parse_png_dimensions(png),
+                    crate::ui_state::parse_image_dimensions(img),
                     Ok((1280, 800)),
-                    "post-login dashboard PNG must be 1280x800"
+                    "post-login dashboard frame must be 1280x800 JPEG or PNG"
                 );
-                assert_eq!(
-                    meta["title"], "Authenticated Dashboard",
-                    "post-login metadata title must reflect /dashboard"
+                assert!(
+                    img.len() >= 2 && img[0] == 0xFF && img[1] == 0xD8,
+                    "Linux remote login frames should be encoded as JPEG"
                 );
                 reached_dashboard = true;
                 break;
@@ -5046,9 +5382,13 @@ mod tests {
                 "sync server must have received initial frame"
             );
             assert_eq!(
-                parse_png_dimensions(&g.frames[0].0),
+                crate::ui_state::parse_image_dimensions(&g.frames[0].0),
                 Ok((1280, 800)),
-                "initial remote login frame must be a valid 1280x800 PNG"
+                "initial remote login frame must be a valid 1280x800 JPEG or PNG"
+            );
+            assert!(
+                g.frames[0].0.len() >= 2 && g.frames[0].0[0] == 0xFF && g.frames[0].0[1] == 0xD8,
+                "initial Linux remote login frame must be JPEG"
             );
             assert!(
                 g.frames[0].1["url"]
@@ -5096,6 +5436,631 @@ mod tests {
                 .is_some_and(|t| t.contains("Welcome Authenticated Operator")
                     && t.contains("Remote login session active")),
             "authenticated dashboard content must be readable by AI after remote login: {snap}"
+        );
+
+        daemon.terminate_gracefully();
+    }
+
+    struct PlanCWsRelayState {
+        host_token: String,
+        host_ws_connected: bool,
+        status: String,
+        pending_events: Vec<Value>,
+        next_seq: u64,
+        meta_updates: Vec<Value>,
+        binary_frames: Vec<Vec<u8>>,
+    }
+
+    struct PlanCMockServers {
+        main_origin: String,
+        oauth_origin: String,
+        relay_state: Arc<Mutex<PlanCWsRelayState>>,
+        stop: Arc<AtomicBool>,
+        handles: Vec<thread::JoinHandle<()>>,
+    }
+
+    fn handle_plan_c_oauth_http(stream: &mut TcpStream, oauth_origin: &str) {
+        let Some(req) = read_e2e_http_req(stream) else {
+            return;
+        };
+        let path = req
+            .target
+            .split_once('?')
+            .map_or(req.target.as_str(), |(p, _)| p);
+        if path == "/oauth-btn" {
+            let html = format!(
+                r#"<!doctype html><html><body style="margin:0;padding:0;">
+                <button id="oauth-launch" style="width:100vw;height:100vh;border:0;background:#4285f4;color:#fff;font-size:16px;cursor:pointer;"
+                  onclick="window.open('{oauth_origin}/oauth-popup','oauth_pop','width=500,height=600')">Sign in with OAuth</button>
+                <script>
+                  window.addEventListener('message', function(ev) {{
+                    if (ev.data && ev.data.oauth_token && window.parent) {{
+                      window.parent.postMessage(ev.data, '*');
+                    }}
+                  }});
+                </script>
+                </body></html>"#
+            );
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                html.as_bytes(),
+            );
+        } else if path == "/oauth-popup" {
+            let html = r#"<!doctype html><html><head><title>OAuth Provider</title></head><body>
+                <p id="pop-status">Completing OAuth...</p>
+                <script>
+                  if (window.opener) {
+                    window.opener.postMessage({ oauth_token: 'tok-ok-777' }, '*');
+                    setTimeout(function() { window.close(); }, 120);
+                  }
+                </script>
+                </body></html>"#;
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                html.as_bytes(),
+            );
+        } else {
+            write_e2e_http(stream, "404 Not Found", "text/plain", "", b"404");
+        }
+    }
+
+    impl PlanCMockServers {
+        fn start() -> Self {
+            let oauth_listener = TcpListener::bind("127.0.0.1:0").expect("bind oauth server");
+            let oauth_addr = oauth_listener.local_addr().expect("oauth addr");
+            let oauth_origin = format!("http://{oauth_addr}");
+            let _ = oauth_listener.set_nonblocking(true);
+
+            let main_listener = TcpListener::bind("127.0.0.1:0").expect("bind main/sync server");
+            let main_addr = main_listener.local_addr().expect("main addr");
+            let main_origin = format!("http://{main_addr}");
+            let _ = main_listener.set_nonblocking(true);
+
+            let relay_state = Arc::new(Mutex::new(PlanCWsRelayState {
+                host_token: "plan-c-ws-host-token".to_owned(),
+                host_ws_connected: false,
+                status: "active".to_owned(),
+                pending_events: Vec::new(),
+                next_seq: 0,
+                meta_updates: Vec::new(),
+                binary_frames: Vec::new(),
+            }));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_oauth = Arc::clone(&stop);
+            let oauth_origin_bg = oauth_origin.clone();
+            let oauth_handle = thread::spawn(move || {
+                while !stop_oauth.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = oauth_listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let origin_copy = oauth_origin_bg.clone();
+                    thread::spawn(move || handle_plan_c_oauth_http(&mut stream, &origin_copy));
+                }
+            });
+
+            let stop_main = Arc::clone(&stop);
+            let state_bg = Arc::clone(&relay_state);
+            let oauth_for_main = oauth_origin.clone();
+            let main_handle = thread::spawn(move || {
+                while !stop_main.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = main_listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut peek = [0u8; 256];
+                    let n = stream.peek(&mut peek).unwrap_or(0);
+                    if String::from_utf8_lossy(&peek[..n]).contains("/host-ws") {
+                        let st = Arc::clone(&state_bg);
+                        let stop_ws = Arc::clone(&stop_main);
+                        thread::spawn(move || handle_plan_c_host_ws(stream, &st, &stop_ws));
+                        continue;
+                    }
+                    let st = Arc::clone(&state_bg);
+                    let oauth_url = oauth_for_main.clone();
+                    thread::spawn(move || handle_plan_c_main_http(&mut stream, &oauth_url, &st));
+                }
+            });
+
+            Self {
+                main_origin,
+                oauth_origin,
+                relay_state,
+                stop,
+                handles: vec![oauth_handle, main_handle],
+            }
+        }
+
+        fn push_action(&self, action: &Value) {
+            let mut g = self.relay_state.lock().expect("lock plan c state");
+            g.next_seq += 1;
+            let seq = g.next_seq;
+            g.pending_events
+                .push(json!({ "seq": seq, "action": action }));
+        }
+    }
+
+    impl Drop for PlanCMockServers {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_plan_c_host_ws(
+        stream: TcpStream,
+        state: &Arc<Mutex<PlanCWsRelayState>>,
+        stop: &AtomicBool,
+    ) {
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        let _ = ws
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)));
+        {
+            let mut g = state.lock().expect("lock plan c state");
+            g.host_ws_connected = true;
+        }
+        let _ = ws.send(tungstenite::Message::Text(
+            json!({
+                "type": "state",
+                "status": "active",
+                "viewer_connected": true,
+                "last_seq": 0
+            })
+            .to_string()
+            .into(),
+        ));
+        let mut sent_seq = 0u64;
+        while !stop.load(Ordering::Acquire) {
+            let (status, batch, last_seq) = {
+                let g = state.lock().expect("lock plan c state");
+                let batch: Vec<Value> = g
+                    .pending_events
+                    .iter()
+                    .filter(|ev| ev["seq"].as_u64().unwrap_or(0) > sent_seq)
+                    .cloned()
+                    .collect();
+                (g.status.clone(), batch, g.next_seq)
+            };
+            if status != "active" {
+                let _ = ws.send(tungstenite::Message::Text(
+                    json!({
+                        "type": "state",
+                        "status": status,
+                        "viewer_connected": false,
+                        "last_seq": last_seq
+                    })
+                    .to_string()
+                    .into(),
+                ));
+                break;
+            }
+            if !batch.is_empty() {
+                sent_seq = last_seq;
+                if ws
+                    .send(tungstenite::Message::Text(
+                        json!({
+                            "type": "events",
+                            "status": "active",
+                            "viewer_connected": true,
+                            "last_seq": last_seq,
+                            "events": batch
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            match ws.read() {
+                Ok(tungstenite::Message::Text(txt)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(txt.as_str())
+                        && val["type"] == "meta"
+                    {
+                        state
+                            .lock()
+                            .expect("lock plan c state")
+                            .meta_updates
+                            .push(val["meta"].clone());
+                    }
+                }
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    state
+                        .lock()
+                        .expect("lock plan c state")
+                        .binary_frames
+                        .push(bytes.to_vec());
+                }
+                Ok(tungstenite::Message::Ping(p)) => {
+                    let _ = ws.send(tungstenite::Message::Pong(p));
+                }
+                Ok(tungstenite::Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(ref err) if crate::remote_login::is_ws_timeout_error(err) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn plan_c_login_page_html(oauth_origin: &str) -> String {
+        format!(
+            r#"<!doctype html><html><head><title>Plan C Login</title></head>
+            <body style="margin:0;padding:0;font-family:sans-serif;">
+              <iframe id="oauth-frame" src="{oauth_origin}/oauth-btn"
+                style="position:fixed;left:20px;top:20px;width:240px;height:60px;border:0;"></iframe>
+              <div id="oauth-result" style="position:fixed;left:300px;top:20px;">waiting</div>
+              <form id="login-form" style="position:fixed;left:20px;top:120px;">
+                <input id="user-email" name="username" type="email" autocomplete="username"
+                  placeholder="メールアドレス"
+                  style="display:block;width:280px;height:36px;margin-bottom:16px;" />
+                <input id="user-pass" name="password" type="password" autocomplete="current-password"
+                  placeholder="パスワード"
+                  style="display:block;width:280px;height:36px;" />
+              </form>
+              <script>
+                window.__inputEvents = 0;
+                window.__passMatchesAuto = false;
+                window.__passLen = 0;
+                document.getElementById('user-email').addEventListener('input', function() {{ window.__inputEvents += 1; }});
+                document.getElementById('user-pass').addEventListener('input', function() {{
+                  window.__passMatchesAuto = (this.value === 'AutoPass!42');
+                  window.__passLen = this.value.length;
+                }});
+                window.addEventListener('message', function(ev) {{
+                  if (ev.data && ev.data.oauth_token) {{
+                    document.getElementById('oauth-result').textContent = 'OAUTH:' + ev.data.oauth_token;
+                  }}
+                }});
+              </script>
+            </body></html>"#
+        )
+    }
+
+    fn handle_plan_c_main_http(
+        stream: &mut TcpStream,
+        oauth_origin: &str,
+        state: &Arc<Mutex<PlanCWsRelayState>>,
+    ) {
+        let Some(req) = read_e2e_http_req(stream) else {
+            return;
+        };
+        let path = req
+            .target
+            .split_once('?')
+            .map_or(req.target.as_str(), |(p, _)| p);
+        if req.method == "GET" && path == "/page" {
+            let html = plan_c_login_page_html(oauth_origin);
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                html.as_bytes(),
+            );
+            return;
+        }
+        if req.method == "POST" && path == "/api/v1/remote-login/sessions" {
+            let token = state.lock().expect("lock").host_token.clone();
+            let payload = json!({
+                "session_id": "plan-c-ws-1",
+                "host_token": token,
+                "viewer_path": "/login/plan-c-ws-1",
+                "status": "active",
+                "created_at": "2027-01-01T00:00:00Z",
+                "expires_at": "2027-01-01T00:15:00Z",
+                "ttl_seconds": 900
+            })
+            .to_string();
+            write_e2e_http(
+                stream,
+                "201 Created",
+                "application/json",
+                "",
+                payload.as_bytes(),
+            );
+            return;
+        }
+        if req.method == "PUT" && path.ends_with("/frame") {
+            let meta = req
+                .headers
+                .get("x-starstream-meta")
+                .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw).ok())
+                .and_then(|bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_else(|| json!({}));
+            let mut g = state.lock().expect("lock");
+            g.binary_frames.push(req.body.clone());
+            g.meta_updates.push(meta);
+            let payload = json!({
+                "frame_seq": g.binary_frames.len(),
+                "status": g.status,
+                "viewer_connected": true
+            })
+            .to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return;
+        }
+        if req.method == "POST" && (path.ends_with("/complete") || path.ends_with("/cancel")) {
+            let next = if path.ends_with("/complete") {
+                "completed"
+            } else {
+                "cancelled"
+            };
+            state.lock().expect("lock").status = next.to_owned();
+            let payload = json!({ "session_id": "plan-c-ws-1", "status": next }).to_string();
+            write_e2e_http(stream, "200 OK", "application/json", "", payload.as_bytes());
+            return;
+        }
+        if path == "/api/v1/url-clean-rules" {
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "application/json",
+                "",
+                br#"{"revision":1,"updated_at":"2027-01-01T00:00:00Z","rules":[]}"#,
+            );
+            return;
+        }
+        if path == "/api/v1/workspaces" {
+            write_e2e_http(
+                stream,
+                "200 OK",
+                "application/json",
+                "",
+                br#"{"revision":1,"updated_at":"2027-01-01T00:00:00Z","workspaces":[]}"#,
+            );
+            return;
+        }
+        write_e2e_http(stream, "404 Not Found", "text/plain", "", b"not found");
+    }
+
+    fn wait_focused_dom_element(
+        srv: &PlanCMockServers,
+        kind: &str,
+        require_hit_regions: bool,
+        expected_placeholder: Option<&str>,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let g = srv.relay_state.lock().expect("lock");
+            if let Some(meta) = g.meta_updates.iter().rev().find(|m| {
+                m["dom_state"]["focused_input"]["input_kind"]
+                    .as_str()
+                    .is_some_and(|k| k == kind)
+            }) {
+                let dom = &meta["dom_state"];
+                if require_hit_regions {
+                    assert!(
+                        dom["hit_regions"]
+                            .as_array()
+                            .is_some_and(|arr| !arr.is_empty()),
+                        "dom_state must include interactive hit_regions: {dom}"
+                    );
+                }
+                if let Some(ph) = expected_placeholder {
+                    assert_eq!(
+                        dom["focused_input"]["placeholder"], ph,
+                        "focused_input placeholder must be extracted"
+                    );
+                }
+                if kind == "password" {
+                    assert!(
+                        dom["focused_input"]["value"].is_null(),
+                        "password focused_input.value must always be null"
+                    );
+                }
+                if let Some(eid) = dom["focused_input"]["element_id"].as_str() {
+                    return eid.to_owned();
+                }
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(40));
+        }
+        panic!("focused {kind} input must be reported via dom_state");
+    }
+
+    fn verify_plan_c_dom_input_and_autofill(srv: &PlanCMockServers, mcp_url: &str) {
+        // 2. Click email input via native GDK -> verify dom_state.focused_input & hit_regions,
+        //    then sync text via SetFocusedValue.
+        srv.push_action(&json!({ "type": "click", "x": 120.0, "y": 138.0, "button": "left" }));
+        let email_eid = wait_focused_dom_element(srv, "email", true, Some("メールアドレス"));
+        srv.push_action(&json!({
+            "type": "set_focused_value",
+            "element_id": email_eid,
+            "value": "neon@example.com",
+            "submit": false
+        }));
+        let val_deadline = Instant::now() + Duration::from_secs(5);
+        let mut email_synced = false;
+        while Instant::now() < val_deadline {
+            let ev = parse_tool_json(&mcp_tool_call(
+                mcp_url,
+                203,
+                "browser_evaluate",
+                &json!({ "expression": "JSON.stringify({ v: document.getElementById('user-email').value, n: window.__inputEvents })" }),
+            ));
+            if let Some(s) = ev["value"].as_str()
+                && s.contains("neon@example.com")
+                && !s.contains("\"n\":0")
+            {
+                email_synced = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            email_synced,
+            "SetFocusedValue must update remote input value and emit input events"
+        );
+
+        // 3. Click password input and set value -> verify dom_state masks password value as null.
+        srv.push_action(&json!({ "type": "click", "x": 120.0, "y": 190.0, "button": "left" }));
+        let pw_eid = wait_focused_dom_element(srv, "password", false, None);
+        srv.push_action(&json!({
+            "type": "set_focused_value",
+            "element_id": pw_eid,
+            "value": "secret-pw-999",
+            "submit": false
+        }));
+        let pw_mask_deadline = Instant::now() + Duration::from_secs(5);
+        let mut pw_masked_verified = false;
+        while Instant::now() < pw_mask_deadline {
+            let g = srv.relay_state.lock().expect("lock");
+            if let Some(meta) = g.meta_updates.iter().rev().find(|m| {
+                m["dom_state"]["focused_input"]["input_kind"] == "password"
+                    && m["dom_state"]["focused_input"]["value_len"].as_u64() == Some(13)
+            }) {
+                assert!(
+                    meta["dom_state"]["focused_input"]["value"].is_null(),
+                    "filled password must NEVER leak plaintext in dom_state.focused_input.value"
+                );
+                pw_masked_verified = true;
+                break;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            pw_masked_verified,
+            "password input must report value_len=13 with value=null"
+        );
+
+        // 4. Remote Autofill one-click injection fills both email and password in one shot.
+        srv.push_action(&json!({
+            "type": "autofill",
+            "expected_origin": srv.main_origin,
+            "username": "auto@example.com",
+            "password": "AutoPass!42"
+        }));
+        let fill_deadline = Instant::now() + Duration::from_secs(5);
+        let mut autofill_ok = false;
+        while Instant::now() < fill_deadline {
+            let ev = parse_tool_json(&mcp_tool_call(
+                mcp_url,
+                204,
+                "browser_evaluate",
+                &json!({ "expression": "JSON.stringify({ u: document.getElementById('user-email').value, p_ok: window.__passMatchesAuto, p_len: window.__passLen })" }),
+            ));
+            if let Some(s) = ev["value"].as_str()
+                && s.contains("auto@example.com")
+                && s.contains("\"p_ok\":true")
+                && s.contains("\"p_len\":11")
+            {
+                autofill_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            autofill_ok,
+            "RemoteInputAction::Autofill must populate both email and password fields"
+        );
+    }
+
+    #[test]
+    fn linux_headless_webkit2gtk_native_gdk_iframe_oauth_dom_and_autofill_e2e() {
+        let bin = starstream_bin_path();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state_path = temp.path().join("state.json");
+        let state_str = state_path.to_string_lossy().into_owned();
+
+        let srv = PlanCMockServers::start();
+        assert_ne!(
+            srv.main_origin, srv.oauth_origin,
+            "iframe/popup server must be cross-origin on a distinct port"
+        );
+        let mcp_port = pick_ephemeral_port();
+        let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
+        let mut daemon = spawn_headless_daemon(&bin, &state_path, mcp_port);
+
+        let _ = run_cli_json(
+            &bin,
+            &["sync", "set-url", &srv.main_origin, "--state", &state_str],
+            None,
+        );
+        let _ = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            200,
+            "browser_navigate",
+            &json!({ "url": format!("{}/page", srv.main_origin) }),
+        ));
+        let req_data = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            201,
+            "browser_request_remote_login",
+            &json!({ "reason": "Verify native GDK iframe OAuth + DOM input + Autofill" }),
+        ));
+        let rl_session_id = req_data["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+
+        // Wait for host WebSocket upgrade.
+        let ws_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ws_deadline {
+            if srv.relay_state.lock().expect("lock").host_ws_connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            srv.relay_state.lock().expect("lock").host_ws_connected,
+            "Linux host relay must connect over /host-ws WebSocket"
+        );
+
+        // 1. Native GDK click on the cross-origin iframe OAuth button -> window.open popup ->
+        //    window.opener.postMessage -> window.close() auto-returns to parent tab!
+        srv.push_action(&json!({ "type": "click", "x": 120.0, "y": 50.0, "button": "left" }));
+        let oauth_deadline = Instant::now() + Duration::from_secs(10);
+        let mut oauth_completed = false;
+        while Instant::now() < oauth_deadline {
+            let snap = parse_tool_json(&mcp_tool_call(
+                &mcp_url,
+                202,
+                "browser_snapshot",
+                &json!({}),
+            ));
+            if snap["url"].as_str().is_some_and(|u| u.ends_with("/page"))
+                && snap["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("OAUTH:tok-ok-777"))
+            {
+                oauth_completed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            oauth_completed,
+            "native GDK click in cross-origin iframe must open related-view OAuth popup, deliver window.opener.postMessage, and close back to parent tab"
+        );
+
+        verify_plan_c_dom_input_and_autofill(&srv, &mcp_url);
+
+        srv.relay_state.lock().expect("lock").status = "completed".to_owned();
+        let waited = parse_tool_json(&mcp_tool_call(
+            &mcp_url,
+            205,
+            "browser_wait_remote_login",
+            &json!({ "session_id": rl_session_id, "timeout_ms": 5000 }),
+        ));
+        assert_eq!(
+            waited["status"], "completed",
+            "WS relay completes cleanly after server signals completed"
         );
 
         daemon.terminate_gracefully();

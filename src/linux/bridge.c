@@ -1,6 +1,8 @@
 /* Headless WebKit2GTK + GTK3 offscreen bridge for Linux Starstream. */
 
 #include <cairo.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <gdk/gdkkeysyms.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <stdbool.h>
@@ -18,10 +20,20 @@ extern void ss_linux_rust_on_webview_state(
     int can_go_back,
     int can_go_forward);
 
-extern void ss_linux_rust_on_create_tab(uint64_t window_id, const char *url);
+extern char *ss_linux_rust_on_create_related_tab(
+    uint64_t window_id, const char *opener_tab_uuid, const char *initial_uri);
+extern void ss_linux_rust_on_close_related_tab(
+    uint64_t window_id, const char *tab_uuid, const char *opener_tab_uuid);
+extern void ss_linux_rust_free_cstr(char *ptr);
 extern void ss_linux_rust_on_eval_js_done(
     uint64_t req_id, int ok, const char *result_or_error);
 extern void ss_linux_rust_on_snapshot_png_done(
+    uint64_t req_id,
+    int ok,
+    const uint8_t *bytes,
+    size_t len,
+    const char *error_or_null);
+extern void ss_linux_rust_on_snapshot_jpeg_done(
     uint64_t req_id,
     int ok,
     const uint8_t *bytes,
@@ -56,6 +68,7 @@ typedef struct {
     uint64_t window_id;
     char *tab_uuid;
     char *workspace_uuid;
+    char *opener_tab_uuid;
     GtkWidget *offscreen_win;
     WebKitWebView *web_view;
     char *pending_restore_scroll_js;
@@ -110,6 +123,7 @@ static void free_tab_entry(gpointer data) {
         entry->offscreen_win = NULL;
     }
     g_free(entry->pending_restore_scroll_js);
+    g_free(entry->opener_tab_uuid);
     g_free(entry->workspace_uuid);
     g_free(entry->tab_uuid);
     g_free(entry);
@@ -192,19 +206,85 @@ static void on_notify_state_cb(
     emit_webview_state(entry);
 }
 
-static GtkWidget *on_create_cb(
-    WebKitWebView *web_view, WebKitNavigationAction *navigation_action, gpointer user_data) {
+static void on_close_cb(WebKitWebView *web_view, gpointer user_data) {
     (void)web_view;
     SSTabEntry *entry = (SSTabEntry *)user_data;
-    if (entry != NULL && navigation_action != NULL) {
+    if (entry == NULL) {
+        return;
+    }
+    uint64_t win_id = entry->window_id;
+    char *tab_uuid = g_strdup(entry->tab_uuid);
+    char *opener_uuid = entry->opener_tab_uuid != NULL ? g_strdup(entry->opener_tab_uuid) : NULL;
+    ss_linux_rust_on_close_related_tab(win_id, tab_uuid, opener_uuid);
+    g_free(tab_uuid);
+    g_free(opener_uuid);
+}
+
+static GtkWidget *on_create_cb(
+    WebKitWebView *web_view, WebKitNavigationAction *navigation_action, gpointer user_data) {
+    SSTabEntry *opener = (SSTabEntry *)user_data;
+    if (opener == NULL || web_view == NULL || g_tabs == NULL) {
+        return NULL;
+    }
+    const char *uri = "";
+    if (navigation_action != NULL) {
         WebKitURIRequest *req = webkit_navigation_action_get_request(navigation_action);
-        const char *uri = req != NULL ? webkit_uri_request_get_uri(req) : NULL;
-        if (uri != NULL && uri[0] != '\0') {
-            ss_linux_rust_on_create_tab(entry->window_id, uri);
+        const char *req_uri = req != NULL ? webkit_uri_request_get_uri(req) : NULL;
+        if (req_uri != NULL) {
+            uri = req_uri;
         }
     }
-    /* Headless runtime opens popups as tabs in the same workspace rather than GUI windows. */
-    return NULL;
+    char *child_tab_uuid =
+        ss_linux_rust_on_create_related_tab(opener->window_id, opener->tab_uuid, uri);
+    if (child_tab_uuid == NULL || child_tab_uuid[0] == '\0') {
+        if (child_tab_uuid != NULL) {
+            ss_linux_rust_free_cstr(child_tab_uuid);
+        }
+        return NULL;
+    }
+
+    int width = 1280;
+    int height = 800;
+    GtkWidget *offscreen_win = gtk_offscreen_window_new();
+    gtk_window_set_default_size(GTK_WINDOW(offscreen_win), width, height);
+    gtk_widget_set_size_request(offscreen_win, width, height);
+
+    WebKitWebView *child_view =
+        WEBKIT_WEB_VIEW(webkit_web_view_new_with_related_view(web_view));
+    gtk_widget_set_size_request(GTK_WIDGET(child_view), width, height);
+
+    WebKitSettings *settings = webkit_web_view_get_settings(child_view);
+    if (settings != NULL) {
+        webkit_settings_set_hardware_acceleration_policy(
+            settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+        webkit_settings_set_enable_javascript(settings, TRUE);
+        webkit_settings_set_user_agent(settings, SS_LINUX_USER_AGENT);
+    }
+
+    SSTabEntry *child = g_new0(SSTabEntry, 1);
+    child->window_id = opener->window_id;
+    child->tab_uuid = g_strdup(child_tab_uuid);
+    child->workspace_uuid = g_strdup(opener->workspace_uuid);
+    child->opener_tab_uuid = g_strdup(opener->tab_uuid);
+    child->offscreen_win = offscreen_win;
+    child->web_view = child_view;
+    ss_linux_rust_free_cstr(child_tab_uuid);
+
+    g_signal_connect(child_view, "load-changed", G_CALLBACK(on_load_changed_cb), child);
+    g_signal_connect(child_view, "notify::uri", G_CALLBACK(on_notify_state_cb), child);
+    g_signal_connect(child_view, "notify::title", G_CALLBACK(on_notify_state_cb), child);
+    g_signal_connect(child_view, "notify::is-loading", G_CALLBACK(on_notify_state_cb), child);
+    g_signal_connect(child_view, "create", G_CALLBACK(on_create_cb), child);
+    g_signal_connect(child_view, "close", G_CALLBACK(on_close_cb), child);
+
+    gtk_container_add(GTK_CONTAINER(offscreen_win), GTK_WIDGET(child_view));
+    gtk_widget_show_all(offscreen_win);
+
+    char *key = make_tab_key(child->window_id, child->tab_uuid);
+    g_hash_table_insert(g_tabs, key, child);
+
+    /* Let WebKit navigate the related view directly so window.opener stays intact. */
+    return GTK_WIDGET(child_view);
 }
 
 static SSWorkspaceContext *get_or_create_workspace_context(
@@ -402,6 +482,7 @@ int ss_linux_spawn_or_restore_tab(const SSLinuxSpawnTabParams *params) {
     g_signal_connect(web_view, "notify::title", G_CALLBACK(on_notify_state_cb), entry);
     g_signal_connect(web_view, "notify::is-loading", G_CALLBACK(on_notify_state_cb), entry);
     g_signal_connect(web_view, "create", G_CALLBACK(on_create_cb), entry);
+    g_signal_connect(web_view, "close", G_CALLBACK(on_close_cb), entry);
 
     gtk_container_add(GTK_CONTAINER(offscreen_win), GTK_WIDGET(web_view));
     gtk_widget_show_all(offscreen_win);
@@ -598,6 +679,399 @@ void ss_linux_webview_snapshot_png_async(
         NULL,
         on_snapshot_cb,
         ctx);
+}
+
+static GdkPixbuf *ensure_rgb24_pixbuf(GdkPixbuf *src) {
+    if (src == NULL || !gdk_pixbuf_get_has_alpha(src)) {
+        return src;
+    }
+    int w = gdk_pixbuf_get_width(src);
+    int h = gdk_pixbuf_get_height(src);
+    GdkPixbuf *rgb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, w, h);
+    if (rgb == NULL) {
+        return src;
+    }
+    int src_stride = gdk_pixbuf_get_rowstride(src);
+    int dst_stride = gdk_pixbuf_get_rowstride(rgb);
+    const guchar *src_pixels = gdk_pixbuf_read_pixels(src);
+    guchar *dst_pixels = gdk_pixbuf_get_pixels(rgb);
+    for (int y = 0; y < h; y++) {
+        const guchar *s = src_pixels + (size_t)y * (size_t)src_stride;
+        guchar *d = dst_pixels + (size_t)y * (size_t)dst_stride;
+        for (int x = 0; x < w; x++) {
+            d[x * 3 + 0] = s[x * 4 + 0];
+            d[x * 3 + 1] = s[x * 4 + 1];
+            d[x * 3 + 2] = s[x * 4 + 2];
+        }
+    }
+    g_object_unref(src);
+    return rgb;
+}
+
+static void on_snapshot_jpeg_cb(
+    GObject *source_object, GAsyncResult *res, gpointer user_data) {
+    SSAsyncReqCtx *ctx = (SSAsyncReqCtx *)user_data;
+    uint64_t req_id = ctx != NULL ? ctx->req_id : 0;
+    g_free(ctx);
+
+    GError *err = NULL;
+    cairo_surface_t *surface = webkit_web_view_get_snapshot_finish(
+        WEBKIT_WEB_VIEW(source_object), res, &err);
+    if (err != NULL || surface == NULL) {
+        const char *msg =
+            (err != NULL && err->message != NULL) ? err->message : "snapshot returned null surface";
+        ss_linux_rust_on_snapshot_jpeg_done(req_id, 0, NULL, 0, msg);
+        if (err != NULL) {
+            g_error_free(err);
+        }
+        if (surface != NULL) {
+            cairo_surface_destroy(surface);
+        }
+        return;
+    }
+
+    int width = cairo_image_surface_get_width(surface);
+    int height = cairo_image_surface_get_height(surface);
+    if (width <= 0 || height <= 0) {
+        cairo_surface_destroy(surface);
+        ss_linux_rust_on_snapshot_jpeg_done(
+            req_id, 0, NULL, 0, "snapshot surface has invalid dimensions");
+        return;
+    }
+
+    GdkPixbuf *pixbuf = ensure_rgb24_pixbuf(gdk_pixbuf_get_from_surface(surface, 0, 0, width, height));
+    cairo_surface_destroy(surface);
+    if (pixbuf == NULL) {
+        ss_linux_rust_on_snapshot_jpeg_done(
+            req_id, 0, NULL, 0, "failed to convert snapshot surface to GdkPixbuf");
+        return;
+    }
+
+    gchar *jpeg_buf = NULL;
+    gsize jpeg_len = 0;
+    GError *save_err = NULL;
+    gboolean ok = gdk_pixbuf_save_to_buffer(
+        pixbuf, &jpeg_buf, &jpeg_len, "jpeg", &save_err, "quality", "82", NULL);
+    g_object_unref(pixbuf);
+
+    if (!ok || jpeg_buf == NULL || jpeg_len == 0) {
+        const char *msg = (save_err != NULL && save_err->message != NULL)
+                              ? save_err->message
+                              : "failed to encode snapshot as JPEG";
+        ss_linux_rust_on_snapshot_jpeg_done(req_id, 0, NULL, 0, msg);
+        if (save_err != NULL) {
+            g_error_free(save_err);
+        }
+        g_free(jpeg_buf);
+        return;
+    }
+
+    ss_linux_rust_on_snapshot_jpeg_done(req_id, 1, (const uint8_t *)jpeg_buf, (size_t)jpeg_len, NULL);
+    g_free(jpeg_buf);
+}
+
+void ss_linux_webview_snapshot_jpeg_async(
+    uint64_t req_id, uint64_t window_id, const char *tab_uuid) {
+    SSTabEntry *entry = lookup_tab(window_id, tab_uuid);
+    if (entry == NULL || entry->web_view == NULL) {
+        ss_linux_rust_on_snapshot_jpeg_done(req_id, 0, NULL, 0, "tab webview not found");
+        return;
+    }
+    SSAsyncReqCtx *ctx = g_new(SSAsyncReqCtx, 1);
+    ctx->req_id = req_id;
+    webkit_web_view_get_snapshot(
+        entry->web_view,
+        WEBKIT_SNAPSHOT_REGION_VISIBLE,
+        WEBKIT_SNAPSHOT_OPTIONS_NONE,
+        NULL,
+        on_snapshot_jpeg_cb,
+        ctx);
+}
+
+static guint32 current_event_time_ms(void) {
+    gint64 ms = g_get_monotonic_time() / 1000;
+    guint32 t = (guint32)(ms & 0xFFFFFFFFu);
+    return t == 0 ? 1u : t;
+}
+
+static GdkWindow *ensure_webview_input_window(SSTabEntry *entry, gboolean grab_focus) {
+    if (entry == NULL || entry->web_view == NULL) {
+        return NULL;
+    }
+    GtkWidget *widget = GTK_WIDGET(entry->web_view);
+    if (!gtk_widget_get_realized(widget)) {
+        if (entry->offscreen_win != NULL) {
+            gtk_widget_show_all(entry->offscreen_win);
+        }
+        gtk_widget_realize(widget);
+    }
+    GdkWindow *gdk_win = gtk_widget_get_window(widget);
+    if (gdk_win == NULL) {
+        return NULL;
+    }
+    if (grab_focus) {
+        gtk_widget_set_can_focus(widget, TRUE);
+        gtk_widget_grab_focus(widget);
+        if (entry->offscreen_win != NULL &&
+            !gtk_window_has_toplevel_focus(GTK_WINDOW(entry->offscreen_win))) {
+            GdkWindow *top_win = gtk_widget_get_window(entry->offscreen_win);
+            if (top_win != NULL) {
+                GdkEvent *fev = gdk_event_new(GDK_FOCUS_CHANGE);
+                fev->focus_change.window = (GdkWindow *)g_object_ref(top_win);
+                fev->focus_change.send_event = TRUE;
+                fev->focus_change.in = TRUE;
+                gtk_main_do_event(fev);
+                gdk_event_free(fev);
+            }
+        }
+    }
+    return gdk_win;
+}
+
+static void dispatch_gdk_motion(
+    GdkWindow *gdk_win, GdkDevice *pointer, double x, double y, guint32 time_ms) {
+    GdkEvent *ev = gdk_event_new(GDK_MOTION_NOTIFY);
+    ev->motion.window = (GdkWindow *)g_object_ref(gdk_win);
+    ev->motion.send_event = TRUE;
+    ev->motion.time = time_ms;
+    ev->motion.x = x;
+    ev->motion.y = y;
+    ev->motion.x_root = x;
+    ev->motion.y_root = y;
+    ev->motion.state = 0;
+    ev->motion.is_hint = FALSE;
+    if (pointer != NULL) {
+        ev->motion.device = pointer;
+        gdk_event_set_source_device(ev, pointer);
+    }
+    gtk_main_do_event(ev);
+    gdk_event_free(ev);
+}
+
+static void dispatch_gdk_button(
+    GdkWindow *gdk_win,
+    GdkDevice *pointer,
+    GdkEventType type,
+    double x,
+    double y,
+    guint gdk_button,
+    guint state,
+    guint32 time_ms) {
+    GdkEvent *ev = gdk_event_new(type);
+    ev->button.window = (GdkWindow *)g_object_ref(gdk_win);
+    ev->button.send_event = TRUE;
+    ev->button.time = time_ms;
+    ev->button.x = x;
+    ev->button.y = y;
+    ev->button.x_root = x;
+    ev->button.y_root = y;
+    ev->button.button = gdk_button;
+    ev->button.state = state;
+    if (pointer != NULL) {
+        ev->button.device = pointer;
+        gdk_event_set_source_device(ev, pointer);
+    }
+    gtk_main_do_event(ev);
+    gdk_event_free(ev);
+}
+
+/* kind: 0 = move, 1 = down, 2 = up, 3 = click; button: 0 = left, 1 = middle, 2 = right */
+int ss_linux_webview_mouse_event(
+    uint64_t window_id, const char *tab_uuid, int kind, double x, double y, int button) {
+    SSTabEntry *entry = lookup_tab(window_id, tab_uuid);
+    GdkWindow *gdk_win = ensure_webview_input_window(entry, kind != 0);
+    if (gdk_win == NULL) {
+        return 0;
+    }
+    GdkDisplay *display = gdk_window_get_display(gdk_win);
+    GdkSeat *seat = display != NULL ? gdk_display_get_default_seat(display) : NULL;
+    GdkDevice *pointer = seat != NULL ? gdk_seat_get_pointer(seat) : NULL;
+
+    guint gdk_btn = (button == 1) ? 2u : ((button == 2) ? 3u : 1u);
+    guint btn_mask =
+        (gdk_btn == 2u) ? GDK_BUTTON2_MASK : ((gdk_btn == 3u) ? GDK_BUTTON3_MASK : GDK_BUTTON1_MASK);
+    guint32 now = current_event_time_ms();
+
+    if (kind == 0) {
+        dispatch_gdk_motion(gdk_win, pointer, x, y, now);
+    } else if (kind == 1) {
+        dispatch_gdk_motion(gdk_win, pointer, x, y, now);
+        dispatch_gdk_button(gdk_win, pointer, GDK_BUTTON_PRESS, x, y, gdk_btn, 0, now);
+    } else if (kind == 2) {
+        dispatch_gdk_button(gdk_win, pointer, GDK_BUTTON_RELEASE, x, y, gdk_btn, btn_mask, now);
+    } else if (kind == 3) {
+        dispatch_gdk_motion(gdk_win, pointer, x, y, now);
+        dispatch_gdk_button(gdk_win, pointer, GDK_BUTTON_PRESS, x, y, gdk_btn, 0, now);
+        dispatch_gdk_button(gdk_win, pointer, GDK_BUTTON_RELEASE, x, y, gdk_btn, btn_mask, now + 1u);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+int ss_linux_webview_wheel_event(
+    uint64_t window_id,
+    const char *tab_uuid,
+    double x,
+    double y,
+    double delta_x,
+    double delta_y) {
+    SSTabEntry *entry = lookup_tab(window_id, tab_uuid);
+    GdkWindow *gdk_win = ensure_webview_input_window(entry, FALSE);
+    if (gdk_win == NULL) {
+        return 0;
+    }
+    GdkDisplay *display = gdk_window_get_display(gdk_win);
+    GdkSeat *seat = display != NULL ? gdk_display_get_default_seat(display) : NULL;
+    GdkDevice *pointer = seat != NULL ? gdk_seat_get_pointer(seat) : NULL;
+
+    GdkEvent *ev = gdk_event_new(GDK_SCROLL);
+    ev->scroll.window = (GdkWindow *)g_object_ref(gdk_win);
+    ev->scroll.send_event = TRUE;
+    ev->scroll.time = current_event_time_ms();
+    ev->scroll.x = x;
+    ev->scroll.y = y;
+    ev->scroll.x_root = x;
+    ev->scroll.y_root = y;
+    ev->scroll.direction = GDK_SCROLL_SMOOTH;
+    ev->scroll.delta_x = delta_x / 40.0;
+    ev->scroll.delta_y = delta_y / 40.0;
+    if (pointer != NULL) {
+        ev->scroll.device = pointer;
+        gdk_event_set_source_device(ev, pointer);
+    }
+    gtk_main_do_event(ev);
+    gdk_event_free(ev);
+    return 1;
+}
+
+static guint resolve_gdk_keyval(const char *key_name, guint16 *fallback_hwcode) {
+    *fallback_hwcode = 0;
+    if (key_name == NULL || key_name[0] == '\0') {
+        return GDK_KEY_VoidSymbol;
+    }
+    if (strcmp(key_name, "Enter") == 0) {
+        *fallback_hwcode = 36;
+        return GDK_KEY_Return;
+    }
+    if (strcmp(key_name, "Tab") == 0) {
+        *fallback_hwcode = 23;
+        return GDK_KEY_Tab;
+    }
+    if (strcmp(key_name, "Backspace") == 0) {
+        *fallback_hwcode = 22;
+        return GDK_KEY_BackSpace;
+    }
+    if (strcmp(key_name, "Delete") == 0) {
+        *fallback_hwcode = 119;
+        return GDK_KEY_Delete;
+    }
+    if (strcmp(key_name, "Escape") == 0) {
+        *fallback_hwcode = 9;
+        return GDK_KEY_Escape;
+    }
+    if (strcmp(key_name, "ArrowLeft") == 0) {
+        *fallback_hwcode = 113;
+        return GDK_KEY_Left;
+    }
+    if (strcmp(key_name, "ArrowRight") == 0) {
+        *fallback_hwcode = 114;
+        return GDK_KEY_Right;
+    }
+    if (strcmp(key_name, "ArrowUp") == 0) {
+        *fallback_hwcode = 111;
+        return GDK_KEY_Up;
+    }
+    if (strcmp(key_name, "ArrowDown") == 0) {
+        *fallback_hwcode = 116;
+        return GDK_KEY_Down;
+    }
+    if (strcmp(key_name, "Home") == 0) {
+        *fallback_hwcode = 110;
+        return GDK_KEY_Home;
+    }
+    if (strcmp(key_name, "End") == 0) {
+        *fallback_hwcode = 115;
+        return GDK_KEY_End;
+    }
+    if (strcmp(key_name, "PageUp") == 0) {
+        *fallback_hwcode = 112;
+        return GDK_KEY_Page_Up;
+    }
+    if (strcmp(key_name, "PageDown") == 0) {
+        *fallback_hwcode = 117;
+        return GDK_KEY_Page_Down;
+    }
+    if (strcmp(key_name, " ") == 0) {
+        *fallback_hwcode = 65;
+        return GDK_KEY_space;
+    }
+    if (g_utf8_validate(key_name, -1, NULL) && g_utf8_strlen(key_name, -1) == 1) {
+        gunichar ch = g_utf8_get_char(key_name);
+        return gdk_unicode_to_keyval(ch);
+    }
+    return GDK_KEY_VoidSymbol;
+}
+
+int ss_linux_webview_key_event(
+    uint64_t window_id,
+    const char *tab_uuid,
+    const char *key_name,
+    int shift,
+    int ctrl,
+    int alt,
+    int meta) {
+    SSTabEntry *entry = lookup_tab(window_id, tab_uuid);
+    GdkWindow *gdk_win = ensure_webview_input_window(entry, TRUE);
+    if (gdk_win == NULL) {
+        return 0;
+    }
+    guint16 hwcode = 0;
+    guint keyval = resolve_gdk_keyval(key_name, &hwcode);
+    if (keyval == 0 || keyval == GDK_KEY_VoidSymbol) {
+        return 0;
+    }
+
+    GdkDisplay *display = gdk_window_get_display(gdk_win);
+    GdkSeat *seat = display != NULL ? gdk_display_get_default_seat(display) : NULL;
+    GdkDevice *keyboard = seat != NULL ? gdk_seat_get_keyboard(seat) : NULL;
+
+    if (display != NULL) {
+        GdkKeymap *keymap = gdk_keymap_get_for_display(display);
+        if (keymap != NULL) {
+            GdkKeymapKey *keys = NULL;
+            gint n_keys = 0;
+            if (gdk_keymap_get_entries_for_keyval(keymap, keyval, &keys, &n_keys) && n_keys > 0) {
+                hwcode = (guint16)keys[0].keycode;
+            }
+            g_free(keys);
+        }
+    }
+
+    guint state = 0;
+    if (shift) state |= GDK_SHIFT_MASK;
+    if (ctrl) state |= GDK_CONTROL_MASK;
+    if (alt) state |= GDK_MOD1_MASK;
+    if (meta) state |= GDK_SUPER_MASK;
+    guint32 now = current_event_time_ms();
+
+    for (int phase = 0; phase < 2; phase++) {
+        GdkEvent *ev = gdk_event_new(phase == 0 ? GDK_KEY_PRESS : GDK_KEY_RELEASE);
+        ev->key.window = (GdkWindow *)g_object_ref(gdk_win);
+        ev->key.send_event = TRUE;
+        ev->key.time = now + (guint32)phase;
+        ev->key.state = state;
+        ev->key.keyval = keyval;
+        ev->key.hardware_keycode = hwcode;
+        ev->key.group = 0;
+        if (keyboard != NULL) {
+            gdk_event_set_device(ev, keyboard);
+            gdk_event_set_source_device(ev, keyboard);
+        }
+        gtk_main_do_event(ev);
+        gdk_event_free(ev);
+    }
+    return 1;
 }
 
 typedef struct {

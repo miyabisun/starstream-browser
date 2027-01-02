@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::url_input::{BLANK_URL, UrlInputError, is_blob_http_url, sanitize_navigable_url};
 
 pub const MAX_LIVE_WEBVIEWS_PER_WINDOW: usize = 2;
+pub const REMOTE_LOGIN_MAX_LIVE_WEBVIEWS: usize = 8;
 pub const MAX_CONFIGURABLE_LIVE_WEBVIEWS: usize = 16;
 pub const MAX_ACTIVE_STACK_LIVE_WEBVIEWS: usize = MAX_CONFIGURABLE_LIVE_WEBVIEWS;
 pub const BLANK_TAB_URL: &str = BLANK_URL;
@@ -308,13 +309,14 @@ impl WindowLiveState {
         }
     }
 
-    pub fn transition(
+    pub fn transition_with_limit(
         &mut self,
         tabs: &mut TabManager,
+        limit: usize,
         action: impl FnOnce(&mut TabManager) -> Result<TabTransition, TabError>,
     ) -> Result<TabTransition, TabError> {
         let previous = tabs.active_tab_id;
-        self.project(tabs);
+        self.project_with_limit(tabs, limit);
         let result = action(tabs);
         if result.is_ok() {
             self.capture(tabs);
@@ -325,28 +327,39 @@ impl WindowLiveState {
         result
     }
 
-    pub fn release_popup_opener(&mut self, tabs: &mut TabManager, id: TabId) -> Vec<TabId> {
-        self.apply_eviction(tabs, |tabs| tabs.release_popup_opener(id))
+    pub fn release_popup_opener_with_limit(
+        &mut self,
+        tabs: &mut TabManager,
+        id: TabId,
+        limit: usize,
+    ) -> Vec<TabId> {
+        self.apply_eviction_with_limit(tabs, limit, |tabs| tabs.release_popup_opener(id))
     }
 
     pub fn effective_live_webview_limit(&self, tabs: &TabManager) -> usize {
         tabs.live_limit_for(self.active, MAX_LIVE_WEBVIEWS_PER_WINDOW)
     }
 
-    pub fn evict_excess_live_tabs(&mut self, tabs: &mut TabManager) -> Vec<TabId> {
-        if self.views.len() <= MAX_LIVE_WEBVIEWS_PER_WINDOW {
-            return Vec::new();
-        }
-        self.apply_eviction(tabs, TabManager::evict_excess_live_tabs)
-    }
-
-    fn apply_eviction(
+    pub fn evict_excess_live_tabs_with_limit(
         &mut self,
         tabs: &mut TabManager,
+        limit: usize,
+    ) -> Vec<TabId> {
+        let clamped = limit.clamp(1, MAX_CONFIGURABLE_LIVE_WEBVIEWS);
+        if self.views.len() <= clamped {
+            return Vec::new();
+        }
+        self.apply_eviction_with_limit(tabs, clamped, TabManager::evict_excess_live_tabs)
+    }
+
+    fn apply_eviction_with_limit(
+        &mut self,
+        tabs: &mut TabManager,
+        limit: usize,
         evict: impl FnOnce(&mut TabManager) -> Vec<TabId>,
     ) -> Vec<TabId> {
         let previous = tabs.active_tab_id;
-        self.project(tabs);
+        self.project_with_limit(tabs, limit);
         let removed = evict(tabs);
         self.capture(tabs);
         tabs.active_tab_id = previous;
@@ -354,9 +367,9 @@ impl WindowLiveState {
         removed
     }
 
-    fn project(&self, tabs: &mut TabManager) {
+    fn project_with_limit(&self, tabs: &mut TabManager, limit: usize) {
         tabs.active_tab_id = self.active;
-        tabs.max_live_webviews = MAX_LIVE_WEBVIEWS_PER_WINDOW;
+        tabs.max_live_webviews = limit.clamp(1, MAX_CONFIGURABLE_LIVE_WEBVIEWS);
         for tab in &mut tabs.tabs {
             if let Some(view) = self.views.get(&tab.id) {
                 tab.residency = TabResidency::Live;
@@ -396,7 +409,7 @@ impl WindowLiveState {
             .collect();
     }
 
-    pub fn reconcile(&mut self, tabs: &mut TabManager) -> TabTransition {
+    pub fn reconcile_with_limit(&mut self, tabs: &mut TabManager, limit: usize) -> TabTransition {
         let mut destroy_webviews = Vec::new();
         self.views.retain(|&id, _| {
             let keep = tabs.tab(id).is_some();
@@ -417,7 +430,7 @@ impl WindowLiveState {
                 .or_insert_with(|| LiveView::restored(target))
                 .seq = tabs.seq_counter;
         }
-        destroy_webviews.extend(self.evict_excess_live_tabs(tabs));
+        destroy_webviews.extend(self.evict_excess_live_tabs_with_limit(tabs, limit));
         TabTransition {
             active_tab_id: self.active,
             destroy_webviews,
@@ -425,9 +438,10 @@ impl WindowLiveState {
         }
     }
 
-    pub fn reconcile_synced(
+    pub fn reconcile_synced_with_limit(
         &mut self,
         tabs: &mut TabManager,
+        limit: usize,
     ) -> (TabTransition, Vec<(TabId, String)>) {
         let mut destroy_webviews = Vec::new();
         let mut navigate_webviews = Vec::new();
@@ -460,7 +474,7 @@ impl WindowLiveState {
                 .or_insert_with(|| LiveView::restored(target))
                 .seq = tabs.seq_counter;
         }
-        destroy_webviews.extend(self.evict_excess_live_tabs(tabs));
+        destroy_webviews.extend(self.evict_excess_live_tabs_with_limit(tabs, limit));
         (
             TabTransition {
                 active_tab_id: self.active,
@@ -2728,9 +2742,15 @@ mod tests {
         x.retain_popup_opener(a);
         for (window, protected) in [(&mut x, true), (&mut y, false)] {
             let open = |tabs: &mut TabManager| Ok(tabs.open_blank_tab());
-            let b = window.transition(&mut tabs, open).unwrap().active_tab_id;
+            let b = window
+                .transition_with_limit(&mut tabs, MAX_LIVE_WEBVIEWS_PER_WINDOW, open)
+                .unwrap()
+                .active_tab_id;
             assert_eq!(
-                window.transition(&mut tabs, open).unwrap().destroy_webviews,
+                window
+                    .transition_with_limit(&mut tabs, MAX_LIVE_WEBVIEWS_PER_WINDOW, open)
+                    .unwrap()
+                    .destroy_webviews,
                 vec![if protected { b } else { a }]
             );
         }

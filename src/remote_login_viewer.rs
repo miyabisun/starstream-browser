@@ -18,21 +18,26 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tungstenite::Message;
 
 use crate::{
-    remote_login::{RemoteInputAction, RemoteTabSummary, SessionStatus},
-    ui_state::{RectF, parse_png_dimensions},
+    remote_login::{
+        RemoteCursorKind, RemoteDomState, RemoteInputAction, RemoteRect, RemoteTabSummary,
+        SessionStatus, connect_websocket, http_to_ws_url, is_ws_timeout_error,
+    },
+    ui_state::{RectF, parse_image_dimensions},
     url_clean_sync,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const VIEWER_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(400);
-const POST_INPUT_REFRESH_DELAY: Duration = Duration::from_millis(160);
 const MAX_SESSION_ID_CHARS: usize = 128;
+const MIN_OVERLAY_INPUT_WIDTH: f64 = 40.0;
+const MIN_OVERLAY_INPUT_HEIGHT: f64 = 24.0;
 
 /// Summary of an active or recently closed remote login session returned by `starstream-sync`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteLoginSessionSummary {
     pub session_id: String,
     pub status: SessionStatus,
@@ -58,6 +63,8 @@ pub struct RemoteLoginSessionSummary {
     pub created_at: String,
     #[serde(default)]
     pub expires_at: String,
+    #[serde(default)]
+    pub dom_state: Option<RemoteDomState>,
 }
 
 /// Response from `POST /api/v1/remote-login/sessions/{id}/input`.
@@ -150,6 +157,156 @@ pub fn map_view_point_to_remote(
     let rx = ((local_x - fit.x) / fit.width * vw).clamp(0.0, vw);
     let ry = ((local_y - fit.y) / fit.height * vh).clamp(0.0, vh);
     Some((rx, ry))
+}
+
+/// Maps a remote DOM viewport rectangle into local container coordinates aligned with the
+/// aspect-fit frame, clamped inside the visible frame and enforcing a minimum operable size.
+pub fn map_remote_rect_to_view(
+    rect: RemoteRect,
+    container_width: f64,
+    container_height: f64,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Option<RectF> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    let fit = compute_aspect_fit_rect(
+        container_width,
+        container_height,
+        viewport_width,
+        viewport_height,
+    )?;
+    let vw = f64::from(viewport_width);
+    let vh = f64::from(viewport_height);
+    if rect.x + rect.width <= 0.0 || rect.y + rect.height <= 0.0 || rect.x >= vw || rect.y >= vh {
+        return None;
+    }
+
+    let scale_x = fit.width / vw;
+    let scale_y = fit.height / vh;
+    let raw_w = (rect.width * scale_x).max(MIN_OVERLAY_INPUT_WIDTH);
+    let raw_h = (rect.height * scale_y).max(MIN_OVERLAY_INPUT_HEIGHT);
+    let width = raw_w.min(fit.width).max(1.0);
+    let height = raw_h.min(fit.height).max(1.0);
+
+    let raw_x = fit.x + rect.x * scale_x;
+    let raw_y = fit.y + rect.y * scale_y;
+    let max_x = (fit.right() - width).max(fit.x);
+    let max_y = (fit.bottom() - height).max(fit.y);
+    let x = raw_x.clamp(fit.x, max_x);
+    let y = raw_y.clamp(fit.y, max_y);
+
+    Some(RectF::new(x, y, width, height))
+}
+
+fn rect_contains_point(rect: RemoteRect, x: f64, y: f64) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+        && x >= rect.x
+        && x <= rect.x + rect.width
+        && y >= rect.y
+        && y <= rect.y + rect.height
+}
+
+/// Resolves the local cursor kind at a container point from the latest `RemoteDomState` without
+/// waiting for a host roundtrip.
+pub fn resolve_cursor_at_view_point(
+    local_x: f64,
+    local_y: f64,
+    container_width: f64,
+    container_height: f64,
+    viewport_width: u32,
+    viewport_height: u32,
+    dom_state: Option<&RemoteDomState>,
+) -> RemoteCursorKind {
+    let Some(dom) = dom_state else {
+        return RemoteCursorKind::Default;
+    };
+    let Some((rx, ry)) = map_view_point_to_remote(
+        local_x,
+        local_y,
+        container_width,
+        container_height,
+        viewport_width,
+        viewport_height,
+    ) else {
+        return RemoteCursorKind::Default;
+    };
+    if let Some(focused) = &dom.focused_input
+        && !focused.read_only
+        && rect_contains_point(focused.rect, rx, ry)
+    {
+        return RemoteCursorKind::Text;
+    }
+    for region in dom.hit_regions.iter().rev() {
+        if rect_contains_point(region.rect, rx, ry) {
+            return region.cursor;
+        }
+    }
+    RemoteCursorKind::Default
+}
+
+/// Coalesces consecutive high-frequency viewer input actions queued during a drain tick.
+pub fn coalesce_viewer_commands(actions: Vec<RemoteInputAction>) -> Vec<RemoteInputAction> {
+    let mut out: Vec<RemoteInputAction> = Vec::with_capacity(actions.len());
+    for action in actions {
+        match (out.last_mut(), action) {
+            (
+                Some(RemoteInputAction::PointerMove { x, y }),
+                RemoteInputAction::PointerMove { x: nx, y: ny },
+            ) => {
+                *x = nx;
+                *y = ny;
+            }
+            (
+                Some(RemoteInputAction::Wheel {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                }),
+                RemoteInputAction::Wheel {
+                    x: nx,
+                    y: ny,
+                    delta_x: ndx,
+                    delta_y: ndy,
+                },
+            ) if (*delta_x * ndx >= 0.0) && (*delta_y * ndy >= 0.0) => {
+                *x = nx;
+                *y = ny;
+                *delta_x += ndx;
+                *delta_y += ndy;
+            }
+            (
+                Some(RemoteInputAction::SetFocusedValue {
+                    element_id: prev_id,
+                    value: prev_val,
+                    submit: prev_submit,
+                }),
+                RemoteInputAction::SetFocusedValue {
+                    element_id: next_id,
+                    value: next_val,
+                    submit: next_submit,
+                },
+            ) if !*prev_submit && *prev_id == next_id => {
+                *prev_val = next_val;
+                *prev_submit = next_submit;
+            }
+            (_, next) => out.push(next),
+        }
+    }
+    out
 }
 
 fn build_http_agent() -> ureq::Agent {
@@ -264,7 +421,7 @@ fn fetch_frame_png_with_agent(agent: &ureq::Agent, url: &str) -> Result<Option<V
     if buf.len() > MAX_FRAME_BYTES {
         return Err("遠隔画面データが大きすぎます。".to_owned());
     }
-    parse_png_dimensions(&buf).map_err(|_| "遠隔画面が有効な PNG ではありません。".to_owned())?;
+    parse_image_dimensions(&buf).map_err(|_| "遠隔画面が有効な画像ではありません。".to_owned())?;
     Ok(Some(buf))
 }
 
@@ -387,13 +544,24 @@ enum ActiveCommand {
     Cancel,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ViewerWsIncoming {
+    Session {
+        session: Box<RemoteLoginSessionSummary>,
+    },
+    Error {
+        #[serde(default)]
+        message: String,
+    },
+}
+
 struct ActiveStreamHandle {
     session_id: String,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
     cmd_tx: mpsc::Sender<ActiveCommand>,
-    poll_thread: Option<JoinHandle<()>>,
-    cmd_thread: Option<JoinHandle<()>>,
+    stream_thread: Option<JoinHandle<()>>,
 }
 
 impl ActiveStreamHandle {
@@ -407,8 +575,7 @@ impl ActiveStreamHandle {
             }
         }
         drop(self.cmd_tx);
-        let _ = self.poll_thread.take();
-        let _ = self.cmd_thread.take();
+        let _ = self.stream_thread.take();
     }
 }
 
@@ -468,30 +635,27 @@ impl ViewerClient {
         true
     }
 
-    /// Starts streaming metadata and PNG frames for a specific remote login session.
+    /// Starts streaming metadata and image frames for a specific remote login session,
+    /// preferring bidirectional WebSocket and falling back automatically to HTTP.
     pub fn start_session_stream(&mut self, base_url: String, session_id: String) {
         self.stop_session_stream();
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<ActiveCommand>();
 
-        let poll_stop = Arc::clone(&stop);
-        let poll_wake = Arc::clone(&wake);
-        let poll_tx = self.event_tx.clone();
-        let poll_base = base_url.clone();
-        let poll_sid = session_id.clone();
-        let poll_thread = thread::spawn(move || {
-            run_session_poll_loop(&poll_base, &poll_sid, &poll_stop, &poll_wake, &poll_tx);
-        });
-
-        let cmd_stop = Arc::clone(&stop);
-        let cmd_wake = Arc::clone(&wake);
-        let cmd_tx_ev = self.event_tx.clone();
-        let cmd_base = base_url;
-        let cmd_sid = session_id.clone();
-        let cmd_thread = thread::spawn(move || {
-            run_command_loop(
-                &cmd_base, &cmd_sid, &cmd_rx, &cmd_stop, &cmd_wake, &cmd_tx_ev,
+        let stream_stop = Arc::clone(&stop);
+        let stream_wake = Arc::clone(&wake);
+        let stream_tx = self.event_tx.clone();
+        let stream_base = base_url;
+        let stream_sid = session_id.clone();
+        let stream_thread = thread::spawn(move || {
+            run_session_stream_entry(
+                &stream_base,
+                &stream_sid,
+                cmd_rx,
+                &stream_stop,
+                &stream_wake,
+                &stream_tx,
             );
         });
 
@@ -500,8 +664,7 @@ impl ViewerClient {
             stop,
             wake,
             cmd_tx,
-            poll_thread: Some(poll_thread),
-            cmd_thread: Some(cmd_thread),
+            stream_thread: Some(stream_thread),
         });
     }
 
@@ -583,11 +746,35 @@ fn wait_interruptible(
     }
 }
 
-fn run_session_poll_loop(
+fn drain_coalesced_commands(
+    rx: &mpsc::Receiver<ActiveCommand>,
+) -> (Vec<RemoteInputAction>, Option<ActiveCommand>, bool) {
+    let mut raw_inputs = Vec::new();
+    let mut terminal = None;
+    let mut disconnected = false;
+    loop {
+        match rx.try_recv() {
+            Ok(ActiveCommand::Input(act)) => raw_inputs.push(act),
+            Ok(cmd @ (ActiveCommand::Complete | ActiveCommand::Cancel)) => {
+                terminal = Some(cmd);
+                break;
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
+        }
+    }
+    (coalesce_viewer_commands(raw_inputs), terminal, disconnected)
+}
+
+fn run_session_stream_entry(
     base_url: &str,
     session_id: &str,
-    stop: &AtomicBool,
-    wake: &(Mutex<u64>, Condvar),
+    cmd_rx: mpsc::Receiver<ActiveCommand>,
+    stop: &Arc<AtomicBool>,
+    wake: &Arc<(Mutex<u64>, Condvar)>,
     tx: &mpsc::Sender<ViewerWorkerEvent>,
 ) {
     let Ok(base) = normalize_base_url(base_url) else {
@@ -607,6 +794,190 @@ fn run_session_poll_loop(
         return;
     };
 
+    if let Some(ws_url) = http_to_ws_url(&base, &format!("/api/v1/remote-login/sessions/{sid}/ws"))
+        && let Ok(ws) = connect_websocket(&ws_url, None)
+        && run_session_ws_loop(ws, sid, &cmd_rx, stop, tx)
+    {
+        return;
+    }
+
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Fallback to HTTP polling + immediate command delivery when WS is unavailable.
+    let cmd_stop = Arc::clone(stop);
+    let cmd_wake = Arc::clone(wake);
+    let cmd_tx_ev = tx.clone();
+    let cmd_base = base.clone();
+    let cmd_sid = sid.to_owned();
+    let cmd_handle = thread::spawn(move || {
+        run_command_loop_http(
+            &cmd_base, &cmd_sid, &cmd_rx, &cmd_stop, &cmd_wake, &cmd_tx_ev,
+        );
+    });
+    run_session_poll_loop_http(&base, sid, stop, wake, tx);
+    let _ = cmd_handle.join();
+}
+
+enum WsCommandStep {
+    Continue,
+    Finished,
+    Disconnected,
+}
+
+fn flush_ws_viewer_commands(
+    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    sid: &str,
+    cmd_rx: &mpsc::Receiver<ActiveCommand>,
+    stop: &AtomicBool,
+    tx: &mpsc::Sender<ViewerWorkerEvent>,
+) -> WsCommandStep {
+    let (inputs, terminal, disconnected) = drain_coalesced_commands(cmd_rx);
+    for action in inputs {
+        let payload = serde_json::json!({
+            "type": "input",
+            "action": action,
+        });
+        let res = ws
+            .send(Message::Text(payload.to_string().into()))
+            .map(|()| None)
+            .map_err(|_| "遠隔操作の送信に失敗しました。".to_owned());
+        let failed = res.is_err();
+        let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
+            session_id: sid.to_owned(),
+            kind: ViewerActionKind::Input,
+            result: res,
+        });
+        wake_ui();
+        if failed {
+            return WsCommandStep::Disconnected;
+        }
+    }
+    if let Some(term) = terminal {
+        let (kind, msg_type) = match term {
+            ActiveCommand::Complete => (ViewerActionKind::Complete, "complete"),
+            ActiveCommand::Cancel => (ViewerActionKind::Cancel, "cancel"),
+            ActiveCommand::Input(_) => unreachable!(),
+        };
+        let payload = serde_json::json!({ "type": msg_type });
+        let res = ws
+            .send(Message::Text(payload.to_string().into()))
+            .map(|()| None)
+            .map_err(|_| "遠隔ログインの終了送信に失敗しました。".to_owned());
+        let ok = res.is_ok();
+        let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
+            session_id: sid.to_owned(),
+            kind,
+            result: res,
+        });
+        wake_ui();
+        if ok {
+            stop.store(true, Ordering::Release);
+            let _ = ws.close(None);
+            return WsCommandStep::Finished;
+        }
+        return WsCommandStep::Disconnected;
+    }
+    if disconnected {
+        let _ = ws.close(None);
+        return WsCommandStep::Finished;
+    }
+    WsCommandStep::Continue
+}
+
+/// Returns `true` when the session ended cleanly or was stopped; `false` on unexpected disconnect.
+fn run_session_ws_loop(
+    mut ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    sid: &str,
+    cmd_rx: &mpsc::Receiver<ActiveCommand>,
+    stop: &AtomicBool,
+    tx: &mpsc::Sender<ViewerWorkerEvent>,
+) -> bool {
+    let mut last_summary: Option<RemoteLoginSessionSummary> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        match flush_ws_viewer_commands(&mut ws, sid, cmd_rx, stop, tx) {
+            WsCommandStep::Continue => {}
+            WsCommandStep::Finished => return true,
+            WsCommandStep::Disconnected => return false,
+        }
+
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    match serde_json::from_str::<ViewerWsIncoming>(text.as_str()) {
+                        Ok(ViewerWsIncoming::Session { session }) => {
+                            let summary = *session;
+                            if summary.status != SessionStatus::Active {
+                                let _ = tx.send(ViewerWorkerEvent::SessionClosed {
+                                    session_id: sid.to_owned(),
+                                    status: summary.status,
+                                    summary: Some(summary),
+                                });
+                                wake_ui();
+                                let _ = ws.close(None);
+                                return true;
+                            }
+                            last_summary = Some(summary.clone());
+                            let _ = tx.send(ViewerWorkerEvent::SessionSnapshot {
+                                session_id: sid.to_owned(),
+                                summary,
+                                frame_png: None,
+                            });
+                            wake_ui();
+                        }
+                        Ok(ViewerWsIncoming::Error { message }) => {
+                            let err = if message.trim().is_empty() {
+                                "遠隔ログインサーバーエラーが発生しました。".to_owned()
+                            } else {
+                                message
+                            };
+                            let _ = tx.send(ViewerWorkerEvent::SessionError {
+                                session_id: sid.to_owned(),
+                                error: err,
+                            });
+                            wake_ui();
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok(Message::Binary(bytes)) => {
+                    if bytes.len() <= MAX_FRAME_BYTES
+                        && parse_image_dimensions(&bytes).is_ok()
+                        && let Some(summary) = last_summary.clone()
+                    {
+                        let _ = tx.send(ViewerWorkerEvent::SessionSnapshot {
+                            session_id: sid.to_owned(),
+                            summary,
+                            frame_png: Some(bytes.to_vec()),
+                        });
+                        wake_ui();
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    if ws.send(Message::Pong(payload)).is_err() {
+                        return false;
+                    }
+                }
+                Ok(Message::Pong(_) | Message::Frame(_)) => {}
+                Err(ref err) if is_ws_timeout_error(err) => break,
+                Ok(Message::Close(_)) | Err(_) => return false,
+            }
+        }
+    }
+
+    let _ = ws.close(None);
+    true
+}
+
+fn run_session_poll_loop_http(
+    base: &str,
+    sid: &str,
+    stop: &AtomicBool,
+    wake: &(Mutex<u64>, Condvar),
+    tx: &mpsc::Sender<ViewerWorkerEvent>,
+) {
     let agent = build_http_agent();
     let summary_url = format!("{base}/api/v1/remote-login/sessions/{sid}");
     let frame_url = format!("{base}/api/v1/remote-login/sessions/{sid}/frame");
@@ -660,71 +1031,67 @@ fn run_session_poll_loop(
     }
 }
 
-fn run_command_loop(
-    base_url: &str,
-    session_id: &str,
+fn run_command_loop_http(
+    base: &str,
+    sid: &str,
     rx: &mpsc::Receiver<ActiveCommand>,
     stop: &AtomicBool,
     wake: &(Mutex<u64>, Condvar),
     tx: &mpsc::Sender<ViewerWorkerEvent>,
 ) {
-    let Ok(base) = normalize_base_url(base_url) else {
-        return;
-    };
-    let Ok(sid) = validate_session_id(session_id) else {
-        return;
-    };
     let agent = build_http_agent();
     let input_url = format!("{base}/api/v1/remote-login/sessions/{sid}/input");
     let complete_url = format!("{base}/api/v1/remote-login/sessions/{sid}/complete");
     let cancel_url = format!("{base}/api/v1/remote-login/sessions/{sid}/cancel");
 
-    while let Ok(cmd) = rx.recv() {
+    while let Ok(first) = rx.recv() {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match cmd {
-            ActiveCommand::Input(action) => {
-                let res = send_input_action_with_agent(&agent, &input_url, &action).map(|_| None);
-                let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
-                    session_id: sid.to_owned(),
-                    kind: ViewerActionKind::Input,
-                    result: res,
-                });
-                wake_ui();
-                notify_poll_wake(wake);
-                thread::sleep(POST_INPUT_REFRESH_DELAY);
-                notify_poll_wake(wake);
+        let mut raw_inputs = Vec::new();
+        let mut terminal = None;
+        match first {
+            ActiveCommand::Input(act) => raw_inputs.push(act),
+            cmd @ (ActiveCommand::Complete | ActiveCommand::Cancel) => terminal = Some(cmd),
+        }
+        if terminal.is_none() {
+            let (more_inputs, more_term, _) = drain_coalesced_commands(rx);
+            raw_inputs.extend(more_inputs);
+            terminal = more_term;
+        }
+
+        for action in coalesce_viewer_commands(raw_inputs) {
+            if stop.load(Ordering::Acquire) {
+                return;
             }
-            ActiveCommand::Complete => {
-                let res = post_terminal_with_agent(&agent, &complete_url, "完了").map(Some);
-                let ok = res.is_ok();
-                let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
-                    session_id: sid.to_owned(),
-                    kind: ViewerActionKind::Complete,
-                    result: res,
-                });
-                wake_ui();
-                if ok {
-                    stop.store(true, Ordering::Release);
-                    notify_poll_wake(wake);
-                    break;
-                }
-            }
-            ActiveCommand::Cancel => {
-                let res = post_terminal_with_agent(&agent, &cancel_url, "中止").map(Some);
-                let ok = res.is_ok();
-                let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
-                    session_id: sid.to_owned(),
-                    kind: ViewerActionKind::Cancel,
-                    result: res,
-                });
-                wake_ui();
-                if ok {
-                    stop.store(true, Ordering::Release);
-                    notify_poll_wake(wake);
-                    break;
-                }
+            let res = send_input_action_with_agent(&agent, &input_url, &action).map(|_| None);
+            let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
+                session_id: sid.to_owned(),
+                kind: ViewerActionKind::Input,
+                result: res,
+            });
+            wake_ui();
+            notify_poll_wake(wake);
+        }
+
+        if let Some(term) = terminal {
+            let (kind, url, label) = match term {
+                ActiveCommand::Complete => (ViewerActionKind::Complete, &complete_url, "完了"),
+                ActiveCommand::Cancel => (ViewerActionKind::Cancel, &cancel_url, "中止"),
+                ActiveCommand::Input(_) => unreachable!(),
+            };
+            let res = post_terminal_with_agent(&agent, url, label).map(Some);
+            let ok = res.is_ok();
+            let _ = tx.send(ViewerWorkerEvent::ActionCompleted {
+                session_id: sid.to_owned(),
+                kind,
+                result: res,
+            });
+            wake_ui();
+            if ok {
+                stop.store(true, Ordering::Release);
+                notify_poll_wake(wake);
+                break;
             }
         }
     }
@@ -761,6 +1128,7 @@ mod tests {
             viewer_connected: false,
             created_at: "2027-01-01T00:00:00Z".to_owned(),
             expires_at: "2027-01-01T00:15:00Z".to_owned(),
+            dom_state: None,
         }
     }
 
@@ -961,5 +1329,329 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn map_remote_rect_handles_letterboxing_clamping_and_min_size() {
+        // Container 1000x500 with 1280x800 viewport -> fit rect is x=100, y=0, w=800, h=500 (scale 0.625).
+        let mapped = map_remote_rect_to_view(
+            RemoteRect {
+                x: 160.0,
+                y: 80.0,
+                width: 320.0,
+                height: 48.0,
+            },
+            1000.0,
+            500.0,
+            1280,
+            800,
+        )
+        .expect("visible rect maps into fit box");
+        assert!(
+            (mapped.x - 200.0).abs() < 1e-6
+                && (mapped.y - 50.0).abs() < 1e-6
+                && (mapped.width - 200.0).abs() < 1e-6
+                && (mapped.height - 30.0).abs() < 1e-6,
+            "expected scaled rect (200, 50, 200, 30), got {mapped:?}"
+        );
+
+        let tiny = map_remote_rect_to_view(
+            RemoteRect {
+                x: 1270.0,
+                y: 790.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            1000.0,
+            500.0,
+            1280,
+            800,
+        )
+        .expect("edge rect maps and clamps");
+        assert!(
+            tiny.width >= 40.0 && tiny.height >= 24.0,
+            "minimum operable overlay dimensions must be enforced: {tiny:?}"
+        );
+        assert!(
+            tiny.right() <= 900.0 + 1e-6 && tiny.bottom() <= 500.0 + 1e-6,
+            "clamped overlay must stay inside fit rect: {tiny:?}"
+        );
+        assert!(
+            map_remote_rect_to_view(
+                RemoteRect {
+                    x: 1400.0,
+                    y: 100.0,
+                    width: 100.0,
+                    height: 30.0,
+                },
+                1000.0,
+                500.0,
+                1280,
+                800,
+            )
+            .is_none(),
+            "off-viewport rect must return None"
+        );
+    }
+
+    #[test]
+    fn cursor_resolution_prefers_focused_input_and_innermost_hit_region() {
+        use crate::remote_login::{RemoteFocusedInput, RemoteHitRegion};
+
+        let dom = RemoteDomState {
+            focused_input: Some(RemoteFocusedInput {
+                element_id: "ss-el-1".into(),
+                rect: RemoteRect {
+                    x: 160.0,
+                    y: 80.0,
+                    width: 320.0,
+                    height: 48.0,
+                },
+                input_kind: "email".into(),
+                value: Some("a@example.com".into()),
+                value_len: 13,
+                placeholder: String::new(),
+                read_only: false,
+            }),
+            hit_regions: vec![
+                RemoteHitRegion {
+                    rect: RemoteRect {
+                        x: 100.0,
+                        y: 200.0,
+                        width: 400.0,
+                        height: 100.0,
+                    },
+                    cursor: RemoteCursorKind::Pointer,
+                },
+                RemoteHitRegion {
+                    rect: RemoteRect {
+                        x: 150.0,
+                        y: 220.0,
+                        width: 120.0,
+                        height: 32.0,
+                    },
+                    cursor: RemoteCursorKind::Text,
+                },
+            ],
+        };
+
+        assert_eq!(
+            resolve_cursor_at_view_point(50.0, 250.0, 1000.0, 500.0, 1280, 800, Some(&dom)),
+            RemoteCursorKind::Default,
+            "pillarbox margin resolves to Default cursor"
+        );
+        assert_eq!(
+            resolve_cursor_at_view_point(250.0, 65.0, 1000.0, 500.0, 1280, 800, Some(&dom)),
+            RemoteCursorKind::Text,
+            "focused editable input resolves to Text cursor"
+        );
+        assert_eq!(
+            resolve_cursor_at_view_point(210.0, 145.0, 1000.0, 500.0, 1280, 800, Some(&dom)),
+            RemoteCursorKind::Text,
+            "inner text hit region overrides outer pointer region"
+        );
+        assert_eq!(
+            resolve_cursor_at_view_point(350.0, 145.0, 1000.0, 500.0, 1280, 800, Some(&dom)),
+            RemoteCursorKind::Pointer,
+            "outer button/link hit region resolves to Pointer cursor"
+        );
+    }
+
+    #[test]
+    fn coalesce_viewer_commands_merges_pointer_wheel_and_unsubmitted_values() {
+        let coalesced = coalesce_viewer_commands(vec![
+            RemoteInputAction::PointerMove { x: 10.0, y: 10.0 },
+            RemoteInputAction::PointerMove { x: 25.0, y: 30.0 },
+            RemoteInputAction::Wheel {
+                x: 25.0,
+                y: 30.0,
+                delta_x: 0.0,
+                delta_y: 40.0,
+            },
+            RemoteInputAction::Wheel {
+                x: 25.0,
+                y: 32.0,
+                delta_x: 0.0,
+                delta_y: 60.0,
+            },
+            RemoteInputAction::Wheel {
+                x: 25.0,
+                y: 32.0,
+                delta_x: 0.0,
+                delta_y: -20.0,
+            },
+            RemoteInputAction::SetFocusedValue {
+                element_id: "e1".into(),
+                value: "a".into(),
+                submit: false,
+            },
+            RemoteInputAction::SetFocusedValue {
+                element_id: "e1".into(),
+                value: "abc".into(),
+                submit: true,
+            },
+            RemoteInputAction::SetFocusedValue {
+                element_id: "e1".into(),
+                value: "after-submit".into(),
+                submit: false,
+            },
+        ]);
+        assert_eq!(
+            coalesced,
+            vec![
+                RemoteInputAction::PointerMove { x: 25.0, y: 30.0 },
+                RemoteInputAction::Wheel {
+                    x: 25.0,
+                    y: 32.0,
+                    delta_x: 0.0,
+                    delta_y: 100.0,
+                },
+                RemoteInputAction::Wheel {
+                    x: 25.0,
+                    y: 32.0,
+                    delta_x: 0.0,
+                    delta_y: -20.0,
+                },
+                RemoteInputAction::SetFocusedValue {
+                    element_id: "e1".into(),
+                    value: "abc".into(),
+                    submit: true,
+                },
+                RemoteInputAction::SetFocusedValue {
+                    element_id: "e1".into(),
+                    value: "after-submit".into(),
+                    submit: false,
+                },
+            ],
+            "coalescer merges consecutive pointer moves, same-direction wheels, and unsubmitted edits"
+        );
+    }
+
+    fn start_viewer_ws_mock(
+        jpeg_frame: Vec<u8>,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind viewer ws mock");
+        let addr = listener.local_addr().expect("addr");
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recv_bg = Arc::clone(&received);
+
+        let srv = thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut ws) = tungstenite::accept(stream) else {
+                return;
+            };
+            let mut summary = sample_summary("sess-ws-1", SessionStatus::Active);
+            summary.dom_state = Some(RemoteDomState {
+                focused_input: Some(crate::remote_login::RemoteFocusedInput {
+                    element_id: "email-box".into(),
+                    rect: RemoteRect {
+                        x: 100.0,
+                        y: 120.0,
+                        width: 240.0,
+                        height: 36.0,
+                    },
+                    input_kind: "email".into(),
+                    value: Some("u@example.com".into()),
+                    value_len: 13,
+                    placeholder: "Email".into(),
+                    read_only: false,
+                }),
+                hit_regions: Vec::new(),
+            });
+            let _ = ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "session",
+                    "session": summary,
+                    "frame_media_type": "image/jpeg"
+                })
+                .to_string()
+                .into(),
+            ));
+            let _ = ws.send(Message::Binary(jpeg_frame.into()));
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match ws.read() {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
+                            let is_complete = val["type"] == "complete";
+                            recv_bg.lock().expect("lock").push(val);
+                            if is_complete {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (format!("http://{addr}"), received, srv)
+    }
+
+    #[test]
+    fn viewer_ws_bidirectional_stream_receives_jpeg_and_sends_inputs_without_delay() {
+        let jpeg_frame = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0x90, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        let (base_url, received, srv) = start_viewer_ws_mock(jpeg_frame.clone());
+
+        let mut client = ViewerClient::new();
+        client.start_session_stream(base_url, "sess-ws-1".to_owned());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_jpeg = false;
+        let mut got_dom = false;
+        while Instant::now() < deadline && (!got_jpeg || !got_dom) {
+            for ev in client.drain_events() {
+                if let ViewerWorkerEvent::SessionSnapshot {
+                    summary, frame_png, ..
+                } = ev
+                {
+                    if summary
+                        .dom_state
+                        .as_ref()
+                        .and_then(|d| d.focused_input.as_ref())
+                        .is_some_and(|f| f.element_id == "email-box")
+                    {
+                        got_dom = true;
+                    }
+                    if frame_png.as_deref() == Some(jpeg_frame.as_slice()) {
+                        got_jpeg = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_dom, "viewer WS must deliver dom_state summary");
+        assert!(got_jpeg, "viewer WS must deliver binary JPEG frame");
+
+        assert!(
+            client.send_input(RemoteInputAction::SetFocusedValue {
+                element_id: "email-box".into(),
+                value: "done@example.com".into(),
+                submit: true,
+            }),
+            "send SetFocusedValue over WS"
+        );
+        assert!(client.send_complete(), "send complete over WS");
+
+        let _ = srv.join();
+        let msgs = received.lock().expect("lock");
+        assert!(
+            msgs.iter().any(|m| {
+                m["type"] == "input"
+                    && m["action"]["type"] == "set_focused_value"
+                    && m["action"]["value"] == "done@example.com"
+            }),
+            "server must receive SetFocusedValue over viewer WS: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["type"] == "complete"),
+            "server must receive complete over viewer WS: {msgs:?}"
+        );
     }
 }

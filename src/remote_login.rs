@@ -6,8 +6,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::ErrorKind,
+    net::{TcpStream, ToSocketAddrs},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -17,10 +19,17 @@ use std::{
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tungstenite::{
+    Message, WebSocket, client::IntoClientRequest, protocol::WebSocketConfig,
+    stream::MaybeTlsStream,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{mcp::McpBackendError, tabs::TabId, ui_state::parse_png_dimensions};
+use crate::{
+    autofill::autofill_function_body, mcp::McpBackendError, tabs::TabId,
+    ui_state::parse_image_dimensions,
+};
 
 const MIN_VIEWPORT_DIM: u32 = 160;
 const MAX_VIEWPORT_DIM: u32 = 4096;
@@ -32,6 +41,12 @@ const MAX_TABS: usize = 256;
 const IDLE_POLL_WAIT_MS: u64 = 2_000;
 const ACTIVE_VIEWER_POLL_WAIT_MS: u64 = 450;
 const ACTIVE_VIEWER_REFRESH_INTERVAL: Duration = Duration::from_millis(450);
+const WS_BURST_WINDOW: Duration = Duration::from_millis(1_500);
+const WS_BURST_REFRESH_INTERVAL: Duration = Duration::from_millis(90);
+const WS_STEADY_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+const WS_READ_TIMEOUT: Duration = Duration::from_millis(15);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
 const POST_EVENT_RECAPTURE_DELAY: Duration = Duration::from_millis(150);
 const POST_NAV_RECAPTURE_DELAY: Duration = Duration::from_millis(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,6 +85,58 @@ pub enum NavigateAction {
     Back,
     Forward,
     Reload,
+}
+
+/// Viewport-relative rectangle reported by the remote host DOM.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Interactive cursor hint resolved from remote DOM hit regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCursorKind {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
+
+/// Active editable input element mirrored for native local text/IME input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteFocusedInput {
+    pub element_id: String,
+    pub rect: RemoteRect,
+    pub input_kind: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub value_len: u32,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Visible interactive region used for zero-latency local cursor updates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteHitRegion {
+    pub rect: RemoteRect,
+    #[serde(default)]
+    pub cursor: RemoteCursorKind,
+}
+
+/// Lightweight DOM overlay state synchronized from host to viewer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteDomState {
+    #[serde(default)]
+    pub focused_input: Option<RemoteFocusedInput>,
+    #[serde(default)]
+    pub hit_regions: Vec<RemoteHitRegion>,
 }
 
 /// Remote viewer input action matching `starstream-sync`'s wire schema.
@@ -126,6 +193,24 @@ pub enum RemoteInputAction {
     SwitchTab {
         tab_id: String,
     },
+    SetFocusedValue {
+        element_id: String,
+        value: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    BlurFocused {
+        element_id: String,
+    },
+    Autofill {
+        expected_origin: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        totp: Option<String>,
+    },
 }
 
 /// Sequenced input event returned by `GET /api/v1/remote-login/sessions/{id}/events`.
@@ -176,6 +261,8 @@ struct FrameMetaUpdate {
     viewport_width: Option<u32>,
     viewport_height: Option<u32>,
     tabs: Option<Vec<RemoteTabSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dom_state: Option<RemoteDomState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +349,43 @@ pub trait RemoteLoginHost: Send + Sync + 'static {
         &self,
         workspace_id: Uuid,
     ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>), McpBackendError>;
+
+    fn capture_page_frame(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>, &'static str), McpBackendError> {
+        let (snap, bytes) = self.capture_page_snapshot(workspace_id)?;
+        Ok((snap, bytes, "image/png"))
+    }
+
+    fn extract_dom_state(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Option<RemoteDomState>, McpBackendError> {
+        let raw = self.eval_page_js(workspace_id, js::extract_dom_state_script())?;
+        Ok(js::parse_dom_state_json(&raw))
+    }
+
+    fn dispatch_native_input(
+        &self,
+        _workspace_id: Uuid,
+        _action: &RemoteInputAction,
+    ) -> Result<bool, McpBackendError> {
+        Ok(false)
+    }
+
+    fn autofill_remote_page(
+        &self,
+        workspace_id: Uuid,
+        expected_origin: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        totp: Option<&str>,
+    ) -> Result<(), McpBackendError> {
+        let script = js::build_autofill_eval_script(expected_origin, username, password, totp)?;
+        let _ = self.eval_page_js(workspace_id, &script)?;
+        Ok(())
+    }
 
     fn read_page_snapshot(
         &self,
@@ -356,8 +480,9 @@ impl RemoteLoginManager {
 
         self.cancel_active_for_workspace(ws_id);
 
-        let (snapshot, png_bytes) = self.host.capture_page_snapshot(ws_id)?;
-        let (viewport_width, viewport_height) = clamped_viewport_from_png(&png_bytes)?;
+        let (snapshot, frame_bytes, media_type) = self.host.capture_page_frame(ws_id)?;
+        let (viewport_width, viewport_height) = clamped_viewport_from_image(&frame_bytes)?;
+        let initial_dom_state = self.host.extract_dom_state(ws_id).ok().flatten();
 
         let normalized_url = normalize_relay_url(&snapshot.url);
         let normalized_title = truncate_chars(snapshot.title.trim(), MAX_TITLE_CHARS);
@@ -382,23 +507,25 @@ impl RemoteLoginManager {
         let host_token = Zeroizing::new(created.host_token);
         let viewer_url = build_viewer_url(&base_url, &created.viewer_path, &created.session_id);
 
-        let initial_meta = FrameMetaUpdate {
-            tab_id: Some(snapshot.tab_id.to_string()),
-            url: Some(normalized_url.clone()),
-            title: Some(normalized_title.clone()),
-            viewport_width: Some(viewport_width),
-            viewport_height: Some(viewport_height),
-            tabs: Some(normalized_tabs),
-        };
+        let initial_meta = build_frame_meta(
+            &snapshot,
+            &normalized_url,
+            &normalized_title,
+            viewport_width,
+            viewport_height,
+            initial_dom_state,
+        );
         let initial_upload = put_frame(
             &agent,
             &base_url,
             &created.session_id,
             &host_token,
-            &png_bytes,
+            &frame_bytes,
+            media_type,
             &initial_meta,
         )?;
-        let initial_hash = compute_frame_fingerprint(&snapshot, &png_bytes);
+        let initial_meta_hash = compute_meta_fingerprint(&initial_meta);
+        let initial_frame_hash = compute_bytes_fingerprint(&frame_bytes);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_ctx = RelayWorkerContext {
@@ -409,7 +536,8 @@ impl RemoteLoginManager {
             host_token,
             workspace_id: ws_id,
             stop_flag: Arc::clone(&stop_flag),
-            initial_hash,
+            initial_meta_hash,
+            initial_frame_hash,
             initial_viewer_connected: initial_upload.viewer_connected,
         };
         let worker = thread::spawn(move || run_relay_worker(&worker_ctx));
@@ -426,39 +554,39 @@ impl RemoteLoginManager {
             expires_at: created.expires_at.clone(),
         };
 
-        let (lock, cvar) = &*self.sync;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .latest_by_workspace
-            .insert(ws_id, created.session_id.clone());
-        guard.sessions.insert(
-            created.session_id.clone(),
-            SessionEntry {
-                session_id: created.session_id,
-                viewer_url,
-                base_url,
-                status: initial_upload.status,
-                viewer_connected: initial_upload.viewer_connected,
-                workspace_id: ws_id,
-                workspace_name: normalized_ws_name,
-                tab_id: snapshot.tab_id,
-                url: normalized_url,
-                title: normalized_title,
-                expires_at: created.expires_at,
-                stop_flag,
-                worker: Some(worker),
-            },
-        );
-        cvar.notify_all();
-        drop(guard);
+        self.insert_session_entry(SessionEntry {
+            session_id: created.session_id,
+            viewer_url,
+            base_url,
+            status: initial_upload.status,
+            viewer_connected: initial_upload.viewer_connected,
+            workspace_id: ws_id,
+            workspace_name: normalized_ws_name,
+            tab_id: snapshot.tab_id,
+            url: normalized_url,
+            title: normalized_title,
+            expires_at: created.expires_at,
+            stop_flag,
+            worker: Some(worker),
+        });
 
         if initial_upload.status == SessionStatus::Active {
             self.host.on_session_started(&result.session_id, ws_id);
         }
 
         Ok(result)
+    }
+
+    fn insert_session_entry(&self, entry: SessionEntry) {
+        let (lock, cvar) = &*self.sync;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .latest_by_workspace
+            .insert(entry.workspace_id, entry.session_id.clone());
+        guard.sessions.insert(entry.session_id.clone(), entry);
+        cvar.notify_all();
     }
 
     pub fn remote_login_status(
@@ -768,8 +896,40 @@ struct RelayWorkerContext {
     host_token: Zeroizing<String>,
     workspace_id: Uuid,
     stop_flag: Arc<AtomicBool>,
-    initial_hash: [u8; 32],
+    initial_meta_hash: [u8; 32],
+    initial_frame_hash: [u8; 32],
     initial_viewer_connected: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HostWsIncoming {
+    State {
+        status: SessionStatus,
+        viewer_connected: bool,
+        last_seq: u64,
+    },
+    Events {
+        status: SessionStatus,
+        viewer_connected: bool,
+        last_seq: u64,
+        events: Vec<RemoteInputEvent>,
+    },
+    Error {},
+}
+
+struct RelayTrackState {
+    last_seq: u64,
+    last_meta_hash: [u8; 32],
+    last_frame_hash: [u8; 32],
+    viewer_connected: bool,
+    last_refresh: Instant,
+    last_action_at: Option<Instant>,
+}
+
+enum WsLoopExit {
+    Finished,
+    Disconnected,
 }
 
 enum PollResult {
@@ -778,23 +938,356 @@ enum PollResult {
     TransientError,
 }
 
-#[allow(clippy::too_many_lines)]
+static RUSTLS_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
+
+pub(crate) fn ensure_rustls_crypto_provider() {
+    RUSTLS_PROVIDER_INIT.get_or_init(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
+/// Converts an HTTP(S) base URL and path into a `ws://` or `wss://` WebSocket URL.
+pub(crate) fn http_to_ws_url(base_url: &str, path: &str) -> Option<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        format!("wss://{r}")
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        format!("ws://{r}")
+    };
+    let clean_path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    Some(format!("{rest}{clean_path}"))
+}
+
+pub(crate) fn set_ws_read_timeout(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    timeout: Option<Duration>,
+) {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(timeout);
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.get_ref().set_read_timeout(timeout);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn is_ws_timeout_error(err: &tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tungstenite::Error::Io(io_err)
+            if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    )
+}
+
+/// Opens a low-latency `TCP_NODELAY` WebSocket connection using the shared `rustls` provider.
+pub(crate) fn connect_websocket(
+    ws_url: &str,
+    auth_bearer: Option<&str>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    ensure_rustls_crypto_provider();
+    let parsed = url::Url::parse(ws_url).map_err(|e| format!("invalid websocket URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "websocket URL missing host".to_owned())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "websocket URL missing port".to_owned())?;
+
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve websocket host: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("websocket host resolved to no addresses".into());
+    }
+    let mut tcp = None;
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, WS_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+    let tcp = tcp.ok_or_else(|| format!("websocket TCP connect failed: {last_err}"))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(WS_CONNECT_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
+
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("invalid websocket request: {e}"))?;
+    if let Some(token) = auth_bearer {
+        let auth_val = Zeroizing::new(format!("Bearer {token}"));
+        let header_val = tungstenite::http::HeaderValue::from_str(auth_val.as_str())
+            .map_err(|e| format!("invalid authorization header: {e}"))?;
+        req.headers_mut()
+            .insert(tungstenite::http::header::AUTHORIZATION, header_val);
+    }
+
+    let ws_cfg = WebSocketConfig::default()
+        .write_buffer_size(0)
+        .max_message_size(Some(WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(WS_MAX_MESSAGE_BYTES));
+
+    let (mut ws, _) = tungstenite::client_tls_with_config(req, tcp, Some(ws_cfg), None)
+        .map_err(|e| format!("websocket handshake failed: {e}"))?;
+    set_ws_read_timeout(&mut ws, Some(WS_READ_TIMEOUT));
+    Ok(ws)
+}
+
 fn run_relay_worker(ctx: &RelayWorkerContext) {
+    let mut track = RelayTrackState {
+        last_seq: 0,
+        last_meta_hash: ctx.initial_meta_hash,
+        last_frame_hash: ctx.initial_frame_hash,
+        viewer_connected: ctx.initial_viewer_connected,
+        last_refresh: Instant::now(),
+        last_action_at: None,
+    };
+
+    if let Some(ws_url) = http_to_ws_url(
+        &ctx.base_url,
+        &format!("/api/v1/remote-login/sessions/{}/host-ws", ctx.session_id),
+    ) && let Ok(ws) = connect_websocket(&ws_url, Some(ctx.host_token.as_str()))
+    {
+        match run_relay_worker_ws(ws, ctx, &mut track) {
+            WsLoopExit::Finished => return,
+            WsLoopExit::Disconnected => {
+                if ctx.stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+        }
+    }
+
+    run_relay_worker_http(ctx, &mut track);
+}
+
+fn handle_host_ws_text(
+    text: &str,
+    ctx: &RelayWorkerContext,
+    track: &mut RelayTrackState,
+    received_action: &mut bool,
+    viewer_just_connected: &mut bool,
+) -> Option<SessionStatus> {
+    match serde_json::from_str::<HostWsIncoming>(text) {
+        Ok(HostWsIncoming::State {
+            status,
+            viewer_connected,
+            last_seq,
+        }) => {
+            if viewer_connected && !track.viewer_connected {
+                *viewer_just_connected = true;
+            }
+            track.viewer_connected = viewer_connected;
+            track.last_seq = track.last_seq.max(last_seq);
+            update_session_live_state(&ctx.sync, &ctx.session_id, status, viewer_connected);
+            (status != SessionStatus::Active).then_some(status)
+        }
+        Ok(HostWsIncoming::Events {
+            status,
+            viewer_connected,
+            last_seq,
+            events,
+        }) => {
+            if viewer_connected && !track.viewer_connected {
+                *viewer_just_connected = true;
+            }
+            track.viewer_connected = viewer_connected;
+            update_session_live_state(&ctx.sync, &ctx.session_id, status, viewer_connected);
+            if status != SessionStatus::Active {
+                return Some(status);
+            }
+            for ev in &events {
+                if ev.seq > track.last_seq {
+                    track.last_seq = ev.seq;
+                    apply_remote_action(ctx.host.as_ref(), ctx.workspace_id, &ev.action);
+                    *received_action = true;
+                }
+            }
+            track.last_seq = track.last_seq.max(last_seq);
+            None
+        }
+        Ok(HostWsIncoming::Error {}) | Err(_) => None,
+    }
+}
+
+fn run_relay_worker_ws(
+    mut ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ctx: &RelayWorkerContext,
+    track: &mut RelayTrackState,
+) -> WsLoopExit {
+    while !ctx.stop_flag.load(Ordering::Acquire) {
+        let mut received_action = false;
+        let mut viewer_just_connected = false;
+
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    if let Some(status) = handle_host_ws_text(
+                        text.as_str(),
+                        ctx,
+                        track,
+                        &mut received_action,
+                        &mut viewer_just_connected,
+                    ) {
+                        ctx.host
+                            .on_session_finished(&ctx.session_id, ctx.workspace_id, status);
+                        let _ = ws.close(None);
+                        return WsLoopExit::Finished;
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    if ws.send(Message::Pong(payload)).is_err() {
+                        return WsLoopExit::Disconnected;
+                    }
+                }
+                Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_)) => {}
+                Err(ref err) if is_ws_timeout_error(err) => break,
+                Ok(Message::Close(_)) | Err(_) => return WsLoopExit::Disconnected,
+            }
+        }
+
+        if received_action {
+            track.last_action_at = Some(Instant::now());
+            if !push_ws_frame_and_meta(&mut ws, ctx, track, true) {
+                return WsLoopExit::Disconnected;
+            }
+            continue;
+        }
+
+        if viewer_just_connected {
+            if !push_ws_frame_and_meta(&mut ws, ctx, track, false) {
+                return WsLoopExit::Disconnected;
+            }
+            continue;
+        }
+
+        if track.viewer_connected {
+            let interval = if track
+                .last_action_at
+                .is_some_and(|at| at.elapsed() < WS_BURST_WINDOW)
+            {
+                WS_BURST_REFRESH_INTERVAL
+            } else {
+                WS_STEADY_REFRESH_INTERVAL
+            };
+            if track.last_refresh.elapsed() >= interval
+                && !push_ws_frame_and_meta(&mut ws, ctx, track, false)
+            {
+                return WsLoopExit::Disconnected;
+            }
+        }
+    }
+
+    let _ = ws.close(None);
+    WsLoopExit::Finished
+}
+
+fn build_frame_meta(
+    snapshot: &RemoteLoginPageSnapshot,
+    normalized_url: &str,
+    normalized_title: &str,
+    viewport_width: u32,
+    viewport_height: u32,
+    dom_state: Option<RemoteDomState>,
+) -> FrameMetaUpdate {
+    FrameMetaUpdate {
+        tab_id: Some(snapshot.tab_id.to_string()),
+        url: Some(normalized_url.to_owned()),
+        title: Some(normalized_title.to_owned()),
+        viewport_width: Some(viewport_width),
+        viewport_height: Some(viewport_height),
+        tabs: Some(normalize_tabs(snapshot)),
+        dom_state,
+    }
+}
+
+fn push_ws_frame_and_meta(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    ctx: &RelayWorkerContext,
+    track: &mut RelayTrackState,
+    force_frame: bool,
+) -> bool {
+    track.last_refresh = Instant::now();
+    let Ok((snapshot, frame_bytes, _media_type)) = ctx.host.capture_page_frame(ctx.workspace_id)
+    else {
+        return true;
+    };
+    let Ok((viewport_width, viewport_height)) = clamped_viewport_from_image(&frame_bytes) else {
+        return true;
+    };
+    let dom_state = ctx.host.extract_dom_state(ctx.workspace_id).ok().flatten();
+    let normalized_url = normalize_relay_url(&snapshot.url);
+    let normalized_title = truncate_chars(snapshot.title.trim(), MAX_TITLE_CHARS);
+    let meta = FrameMetaUpdate {
+        tab_id: Some(snapshot.tab_id.to_string()),
+        url: Some(normalized_url.clone()),
+        title: Some(normalized_title.clone()),
+        viewport_width: Some(viewport_width),
+        viewport_height: Some(viewport_height),
+        tabs: Some(normalize_tabs(&snapshot)),
+        dom_state,
+    };
+
+    let meta_hash = compute_meta_fingerprint(&meta);
+    let frame_hash = compute_bytes_fingerprint(&frame_bytes);
+
+    if meta_hash != track.last_meta_hash {
+        let payload = serde_json::json!({
+            "type": "meta",
+            "meta": meta,
+        });
+        if ws.send(Message::Text(payload.to_string().into())).is_err() {
+            return false;
+        }
+        track.last_meta_hash = meta_hash;
+        update_session_snapshot_meta(
+            &ctx.sync,
+            &ctx.session_id,
+            &snapshot.workspace_name,
+            snapshot.tab_id,
+            &normalized_url,
+            &normalized_title,
+        );
+    }
+
+    if force_frame || frame_hash != track.last_frame_hash {
+        if ws.send(Message::Binary(frame_bytes.into())).is_err() {
+            return false;
+        }
+        track.last_frame_hash = frame_hash;
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_relay_worker_http(ctx: &RelayWorkerContext, track: &mut RelayTrackState) {
     let agent = build_http_agent();
-    let mut last_seq = 0u64;
-    let mut last_hash = ctx.initial_hash;
-    let mut last_frame_sent = Instant::now();
-    let mut viewer_connected = ctx.initial_viewer_connected;
 
     while !ctx.stop_flag.load(Ordering::Acquire) {
-        if viewer_connected && last_frame_sent.elapsed() >= ACTIVE_VIEWER_REFRESH_INTERVAL {
-            match push_frame_update(&agent, ctx, &mut last_hash, false) {
+        if track.viewer_connected && track.last_refresh.elapsed() >= ACTIVE_VIEWER_REFRESH_INTERVAL
+        {
+            match push_frame_update(&agent, ctx, track, false) {
                 FramePushOutcome::Uploaded {
                     status,
                     viewer_connected: vc,
                 } => {
-                    last_frame_sent = Instant::now();
-                    viewer_connected = vc;
+                    track.last_refresh = Instant::now();
+                    track.viewer_connected = vc;
                     update_session_live_state(&ctx.sync, &ctx.session_id, status, vc);
                     if status != SessionStatus::Active {
                         ctx.host
@@ -809,12 +1302,12 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
                     return;
                 }
                 FramePushOutcome::Unchanged | FramePushOutcome::TransientError => {
-                    last_frame_sent = Instant::now();
+                    track.last_refresh = Instant::now();
                 }
             }
         }
 
-        let wait_ms = if viewer_connected {
+        let wait_ms = if track.viewer_connected {
             ACTIVE_VIEWER_POLL_WAIT_MS
         } else {
             IDLE_POLL_WAIT_MS
@@ -825,11 +1318,11 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
             &ctx.base_url,
             &ctx.session_id,
             &ctx.host_token,
-            last_seq,
+            track.last_seq,
             wait_ms,
         ) {
             PollResult::Ok(resp) => {
-                viewer_connected = resp.viewer_connected;
+                track.viewer_connected = resp.viewer_connected;
                 update_session_live_state(
                     &ctx.sync,
                     &ctx.session_id,
@@ -841,17 +1334,7 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
                         .on_session_finished(&ctx.session_id, ctx.workspace_id, resp.status);
                     return;
                 }
-                if !resp.events.is_empty()
-                    && !process_polled_events(
-                        &agent,
-                        ctx,
-                        &resp,
-                        &mut last_seq,
-                        &mut last_hash,
-                        &mut viewer_connected,
-                        &mut last_frame_sent,
-                    )
-                {
+                if !resp.events.is_empty() && !process_polled_events(&agent, ctx, &resp, track) {
                     let final_status = {
                         let (lock, _) = &*ctx.sync;
                         let g = lock
@@ -890,43 +1373,43 @@ fn process_polled_events(
     agent: &ureq::Agent,
     ctx: &RelayWorkerContext,
     resp: &EventsResponse,
-    last_seq: &mut u64,
-    last_hash: &mut [u8; 32],
-    viewer_connected: &mut bool,
-    last_frame_sent: &mut Instant,
+    track: &mut RelayTrackState,
 ) -> bool {
     let mut may_trigger_nav = false;
     for ev in &resp.events {
-        *last_seq = (*last_seq).max(ev.seq);
+        if ev.seq <= track.last_seq {
+            continue;
+        }
+        track.last_seq = ev.seq;
         if action_may_trigger_navigation(&ev.action) {
             may_trigger_nav = true;
         }
         apply_remote_action(ctx.host.as_ref(), ctx.workspace_id, &ev.action);
     }
-    *last_seq = (*last_seq).max(resp.last_seq);
+    track.last_seq = track.last_seq.max(resp.last_seq);
 
-    if !upload_post_event_frames(agent, ctx, last_hash, viewer_connected) {
+    if !upload_post_event_frames(agent, ctx, track) {
         return false;
     }
     if sleep_interruptible(POST_EVENT_RECAPTURE_DELAY, &ctx.stop_flag) {
         return false;
     }
-    if !upload_post_event_frames(agent, ctx, last_hash, viewer_connected) {
+    if !upload_post_event_frames(agent, ctx, track) {
         return false;
     }
-    *last_frame_sent = Instant::now();
+    track.last_refresh = Instant::now();
 
     if may_trigger_nav {
         if sleep_interruptible(POST_NAV_RECAPTURE_DELAY, &ctx.stop_flag) {
             return false;
         }
-        match push_frame_update(agent, ctx, last_hash, false) {
+        match push_frame_update(agent, ctx, track, false) {
             FramePushOutcome::Uploaded {
                 status,
                 viewer_connected: vc,
             } => {
-                *viewer_connected = vc;
-                *last_frame_sent = Instant::now();
+                track.viewer_connected = vc;
+                track.last_refresh = Instant::now();
                 update_session_live_state(&ctx.sync, &ctx.session_id, status, vc);
                 if status != SessionStatus::Active {
                     return false;
@@ -945,15 +1428,14 @@ fn process_polled_events(
 fn upload_post_event_frames(
     agent: &ureq::Agent,
     ctx: &RelayWorkerContext,
-    last_hash: &mut [u8; 32],
-    viewer_connected: &mut bool,
+    track: &mut RelayTrackState,
 ) -> bool {
-    match push_frame_update(agent, ctx, last_hash, true) {
+    match push_frame_update(agent, ctx, track, true) {
         FramePushOutcome::Uploaded {
             status,
             viewer_connected: vc,
         } => {
-            *viewer_connected = vc;
+            track.viewer_connected = vc;
             update_session_live_state(&ctx.sync, &ctx.session_id, status, vc);
             status == SessionStatus::Active
         }
@@ -978,19 +1460,17 @@ enum FramePushOutcome {
 fn push_frame_update(
     agent: &ureq::Agent,
     ctx: &RelayWorkerContext,
-    last_hash: &mut [u8; 32],
+    track: &mut RelayTrackState,
     force: bool,
 ) -> FramePushOutcome {
-    let Ok((snapshot, png_bytes)) = ctx.host.capture_page_snapshot(ctx.workspace_id) else {
+    let Ok((snapshot, frame_bytes, media_type)) = ctx.host.capture_page_frame(ctx.workspace_id)
+    else {
         return FramePushOutcome::TransientError;
     };
-    let hash = compute_frame_fingerprint(&snapshot, &png_bytes);
-    if !force && hash == *last_hash {
-        return FramePushOutcome::Unchanged;
-    }
-    let Ok((viewport_width, viewport_height)) = clamped_viewport_from_png(&png_bytes) else {
+    let Ok((viewport_width, viewport_height)) = clamped_viewport_from_image(&frame_bytes) else {
         return FramePushOutcome::TransientError;
     };
+    let dom_state = ctx.host.extract_dom_state(ctx.workspace_id).ok().flatten();
     let normalized_url = normalize_relay_url(&snapshot.url);
     let normalized_title = truncate_chars(snapshot.title.trim(), MAX_TITLE_CHARS);
     let meta = FrameMetaUpdate {
@@ -1000,18 +1480,26 @@ fn push_frame_update(
         viewport_width: Some(viewport_width),
         viewport_height: Some(viewport_height),
         tabs: Some(normalize_tabs(&snapshot)),
+        dom_state,
     };
+    let meta_hash = compute_meta_fingerprint(&meta);
+    let frame_hash = compute_bytes_fingerprint(&frame_bytes);
+    if !force && meta_hash == track.last_meta_hash && frame_hash == track.last_frame_hash {
+        return FramePushOutcome::Unchanged;
+    }
 
     match put_frame_status(
         agent,
         &ctx.base_url,
         &ctx.session_id,
         &ctx.host_token,
-        &png_bytes,
+        &frame_bytes,
+        media_type,
         &meta,
     ) {
         FrameHttpOutcome::Ok(resp) => {
-            *last_hash = hash;
+            track.last_meta_hash = meta_hash;
+            track.last_frame_hash = frame_hash;
             update_session_snapshot_meta(
                 &ctx.sync,
                 &ctx.session_id,
@@ -1035,7 +1523,8 @@ fn action_may_trigger_navigation(action: &RemoteInputAction) -> bool {
         RemoteInputAction::Click { .. }
         | RemoteInputAction::NavigateAction { .. }
         | RemoteInputAction::SwitchTab { .. }
-        | RemoteInputAction::InsertText { submit: true, .. } => true,
+        | RemoteInputAction::InsertText { submit: true, .. }
+        | RemoteInputAction::SetFocusedValue { submit: true, .. } => true,
         RemoteInputAction::Key { key, .. } => key == "Enter",
         _ => false,
     }
@@ -1063,7 +1552,60 @@ fn apply_remote_action(host: &dyn RemoteLoginHost, workspace_id: Uuid, action: &
                 let _ = host.switch_tab(workspace_id, TabId(uuid));
             }
         }
-        _ => {
+        RemoteInputAction::Autofill {
+            expected_origin,
+            username,
+            password,
+            totp,
+        } => {
+            let _ = host.autofill_remote_page(
+                workspace_id,
+                expected_origin,
+                username.as_deref(),
+                password.as_deref(),
+                totp.as_deref(),
+            );
+        }
+        RemoteInputAction::SetFocusedValue {
+            element_id,
+            value,
+            submit,
+        } => {
+            let script = Zeroizing::new(js::set_focused_value_script(element_id, value));
+            let _ = host.eval_page_js(workspace_id, &script);
+            if *submit {
+                let enter_action = RemoteInputAction::Key {
+                    key: "Enter".to_owned(),
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                    meta: false,
+                };
+                if !matches!(
+                    host.dispatch_native_input(workspace_id, &enter_action),
+                    Ok(true)
+                ) {
+                    let submit_script = js::submit_focused_script(element_id);
+                    let _ = host.eval_page_js(workspace_id, &submit_script);
+                }
+            }
+        }
+        RemoteInputAction::BlurFocused { element_id } => {
+            let script = js::blur_focused_script(element_id);
+            let _ = host.eval_page_js(workspace_id, &script);
+        }
+        RemoteInputAction::Click { .. }
+        | RemoteInputAction::PointerDown { .. }
+        | RemoteInputAction::PointerMove { .. }
+        | RemoteInputAction::PointerUp { .. }
+        | RemoteInputAction::Wheel { .. }
+        | RemoteInputAction::Key { .. } => {
+            if !matches!(host.dispatch_native_input(workspace_id, action), Ok(true)) {
+                let script = Zeroizing::new(js::dispatch_input_script(action));
+                let _ = host.eval_page_js(workspace_id, &script);
+            }
+        }
+        RemoteInputAction::InsertText { .. } => {
             let script = Zeroizing::new(js::dispatch_input_script(action));
             let _ = host.eval_page_js(workspace_id, &script);
         }
@@ -1228,32 +1770,25 @@ fn normalize_tabs(snapshot: &RemoteLoginPageSnapshot) -> Vec<RemoteTabSummary> {
     out
 }
 
-fn clamped_viewport_from_png(png_bytes: &[u8]) -> Result<(u32, u32), McpBackendError> {
-    let (w, h) = parse_png_dimensions(png_bytes).map_err(McpBackendError::Screenshot)?;
+fn clamped_viewport_from_image(image_bytes: &[u8]) -> Result<(u32, u32), McpBackendError> {
+    let (w, h) = parse_image_dimensions(image_bytes).map_err(McpBackendError::Screenshot)?;
     Ok((
         w.clamp(MIN_VIEWPORT_DIM, MAX_VIEWPORT_DIM),
         h.clamp(MIN_VIEWPORT_DIM, MAX_VIEWPORT_DIM),
     ))
 }
 
-fn compute_frame_fingerprint(snapshot: &RemoteLoginPageSnapshot, png_bytes: &[u8]) -> [u8; 32] {
+fn compute_meta_fingerprint(meta: &FrameMetaUpdate) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(snapshot.tab_id.to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(snapshot.url.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(snapshot.title.as_bytes());
-    hasher.update(b"\0");
-    for tab in &snapshot.tabs {
-        hasher.update(tab.id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(tab.url.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(tab.title.as_bytes());
-        hasher.update([u8::from(tab.is_active)]);
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        hasher.update(bytes);
     }
-    hasher.update(b"\0");
-    hasher.update(png_bytes);
+    hasher.finalize().into()
+}
+
+fn compute_bytes_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
     hasher.finalize().into()
 }
 
@@ -1302,10 +1837,19 @@ fn put_frame(
     base_url: &str,
     session_id: &str,
     host_token: &str,
-    png_bytes: &[u8],
+    frame_bytes: &[u8],
+    media_type: &str,
     meta: &FrameMetaUpdate,
 ) -> Result<FrameUploadResponse, McpBackendError> {
-    match put_frame_status(agent, base_url, session_id, host_token, png_bytes, meta) {
+    match put_frame_status(
+        agent,
+        base_url,
+        session_id,
+        host_token,
+        frame_bytes,
+        media_type,
+        meta,
+    ) {
         FrameHttpOutcome::Ok(resp) => Ok(resp),
         FrameHttpOutcome::Closed(st) => Err(McpBackendError::Internal(format!(
             "remote login session closed during initial frame upload: {st:?}"
@@ -1321,7 +1865,8 @@ fn put_frame_status(
     base_url: &str,
     session_id: &str,
     host_token: &str,
-    png_bytes: &[u8],
+    frame_bytes: &[u8],
+    media_type: &str,
     meta: &FrameMetaUpdate,
 ) -> FrameHttpOutcome {
     let Ok(meta_b64) = encode_meta_header(meta) else {
@@ -1332,9 +1877,9 @@ fn put_frame_status(
     let Ok(mut resp) = agent
         .put(&url)
         .header("Authorization", auth.as_str())
-        .header("Content-Type", "image/png")
+        .header("Content-Type", media_type)
         .header("X-Starstream-Meta", &meta_b64)
-        .send(png_bytes)
+        .send(frame_bytes)
     else {
         return FrameHttpOutcome::TransientError;
     };
@@ -1400,8 +1945,10 @@ fn post_cancel_session(agent: &ureq::Agent, base_url: &str, session_id: &str) ->
 /// events.
 pub mod js {
     use serde_json::json;
+    use zeroize::Zeroizing;
 
-    use super::{MouseButton, RemoteInputAction};
+    use super::{MouseButton, RemoteDomState, RemoteInputAction, autofill_function_body};
+    use crate::mcp::McpBackendError;
 
     const fn mouse_button_code(button: MouseButton) -> u8 {
         match button {
@@ -1409,6 +1956,92 @@ pub mod js {
             MouseButton::Middle => 1,
             MouseButton::Right => 2,
         }
+    }
+
+    /// Returns a self-contained IIFE script that extracts the focused editable input (with
+    /// password values masked as `null`) and up to 128 visible interactive hit regions.
+    pub const fn extract_dom_state_script() -> &'static str {
+        EXTRACT_DOM_STATE_JS
+    }
+
+    /// Parses JSON returned by `extract_dom_state_script` and defensively strips any plaintext
+    /// value from password inputs.
+    pub fn parse_dom_state_json(raw: &str) -> Option<RemoteDomState> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "null" {
+            return None;
+        }
+        let mut parsed: RemoteDomState = serde_json::from_str(trimmed).ok()?;
+        if let Some(focused) = parsed.focused_input.as_mut()
+            && focused.input_kind.eq_ignore_ascii_case("password")
+        {
+            focused.value = None;
+        }
+        parsed.hit_regions.truncate(128);
+        Some(parsed)
+    }
+
+    /// Builds an IIFE script that sets the value of the mirrored focused input using native
+    /// prototype setters and dispatches `input` + `change` events.
+    pub fn set_focused_value_script(element_id: &str, value: &str) -> String {
+        let payload = json!({
+            "element_id": element_id,
+            "value": value,
+        });
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        format!("(function(act) {{\n{SET_FOCUSED_VALUE_JS_BODY}\n}})({payload_json})")
+    }
+
+    /// Builds an IIFE script that submits the mirrored focused input (fallback when native Enter
+    /// dispatch is unavailable).
+    pub fn submit_focused_script(element_id: &str) -> String {
+        let payload = json!({ "element_id": element_id });
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        format!("(function(act) {{\n{SUBMIT_FOCUSED_JS_BODY}\n}})({payload_json})")
+    }
+
+    /// Builds an IIFE script that blurs the mirrored focused input.
+    pub fn blur_focused_script(element_id: &str) -> String {
+        let payload = json!({ "element_id": element_id });
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        format!("(function(act) {{\n{BLUR_FOCUSED_JS_BODY}\n}})({payload_json})")
+    }
+
+    /// Builds a zeroize-protected IIFE script invoking `autofill_function_body()` with verified
+    /// origin and credential arguments.
+    pub fn build_autofill_eval_script(
+        expected_origin: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        totp: Option<&str>,
+    ) -> Result<Zeroizing<String>, McpBackendError> {
+        let origin_json = serde_json::to_string(expected_origin)
+            .map_err(|e| McpBackendError::Internal(format!("origin JSON encode failed: {e}")))?;
+        let user_json = Zeroizing::new(match username {
+            Some(u) => serde_json::to_string(u).map_err(|e| {
+                McpBackendError::Internal(format!("username JSON encode failed: {e}"))
+            })?,
+            None => "null".to_owned(),
+        });
+        let pass_json = Zeroizing::new(match password {
+            Some(p) => serde_json::to_string(p).map_err(|e| {
+                McpBackendError::Internal(format!("password JSON encode failed: {e}"))
+            })?,
+            None => "null".to_owned(),
+        });
+        let totp_json = Zeroizing::new(match totp {
+            Some(t) => serde_json::to_string(t)
+                .map_err(|e| McpBackendError::Internal(format!("totp JSON encode failed: {e}")))?,
+            None => "null".to_owned(),
+        });
+        Ok(Zeroizing::new(format!(
+            "(function(expectedOrigin, username, password, totp) {{\n{}\n}})({}, {}, {}, {})",
+            autofill_function_body(),
+            origin_json,
+            *user_json,
+            *pass_json,
+            *totp_json
+        )))
     }
 
     /// Builds a self-contained IIFE script that dispatches a single `RemoteInputAction` in the
@@ -1470,13 +2103,210 @@ pub mod js {
                 "text": text,
                 "submit": submit,
             }),
-            RemoteInputAction::NavigateAction { .. } | RemoteInputAction::SwitchTab { .. } => {
+            RemoteInputAction::SetFocusedValue {
+                element_id, value, ..
+            } => return set_focused_value_script(element_id, value),
+            RemoteInputAction::BlurFocused { element_id } => {
+                return blur_focused_script(element_id);
+            }
+            RemoteInputAction::NavigateAction { .. }
+            | RemoteInputAction::SwitchTab { .. }
+            | RemoteInputAction::Autofill { .. } => {
                 return "JSON.stringify({ ok: true, noop: true })".to_owned();
             }
         };
         let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
         format!("(function(act) {{\n{DISPATCH_INPUT_JS_BODY}\n}})({payload_json})")
     }
+
+    const EXTRACT_DOM_STATE_JS: &str = r#"(function() {
+  const excludedTypes = new Set([
+    'button', 'submit', 'reset', 'checkbox', 'radio',
+    'file', 'hidden', 'image', 'range', 'color'
+  ]);
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+
+  function isVisibleRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') {
+      return null;
+    }
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return null;
+    return {
+      x: Math.round(r.left * 100) / 100,
+      y: Math.round(r.top * 100) / 100,
+      width: Math.round(r.width * 100) / 100,
+      height: Math.round(r.height * 100) / 100
+    };
+  }
+
+  function isEditableControl(el) {
+    if (!el || el.disabled) return false;
+    if (el instanceof window.HTMLTextAreaElement) return true;
+    if (el instanceof window.HTMLInputElement) {
+      const t = (el.type || 'text').toLowerCase().trim();
+      return !excludedTypes.has(t);
+    }
+    return false;
+  }
+
+  function resolveInputKind(el) {
+    if (el instanceof window.HTMLTextAreaElement) return 'textarea';
+    const raw = (el.type || 'text').toLowerCase().trim() || 'text';
+    if (raw === 'password') return 'password';
+    const st = window.getComputedStyle(el);
+    const sec = st && (st.webkitTextSecurity || st.getPropertyValue('-webkit-text-security') || '');
+    if (sec && sec !== 'none') return 'password';
+    return raw.slice(0, 32);
+  }
+
+  let focusedInput = null;
+  let active = document.activeElement;
+  for (let depth = 0; depth < 8 && active && active.shadowRoot && active.shadowRoot.activeElement; depth++) {
+    active = active.shadowRoot.activeElement;
+  }
+  if (isEditableControl(active)) {
+    const rect = isVisibleRect(active);
+    if (rect) {
+      if (!active.dataset.ssRemoteId) {
+        window.__ssRemoteElSeq = (window.__ssRemoteElSeq || 0) + 1;
+        active.dataset.ssRemoteId = 'ss-el-' + String(window.__ssRemoteElSeq);
+      }
+      const kind = resolveInputKind(active);
+      const rawVal = String(active.value || '');
+      focusedInput = {
+        element_id: String(active.dataset.ssRemoteId).slice(0, 128),
+        rect,
+        input_kind: kind,
+        value: kind === 'password' ? null : rawVal.slice(0, 2048),
+        value_len: rawVal.length,
+        placeholder: String(active.placeholder || '').slice(0, 512),
+        read_only: Boolean(active.readOnly)
+      };
+    }
+  }
+
+  const selector = [
+    'a[href]',
+    'button',
+    'input',
+    'textarea',
+    'select',
+    'summary',
+    'label',
+    'iframe',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="textbox"]',
+    '[onclick]'
+  ].join(',');
+  const nodes = document.querySelectorAll(selector);
+  const hitRegions = [];
+  for (let i = 0; i < nodes.length && hitRegions.length < 128; i++) {
+    const el = nodes[i];
+    if (el.disabled) continue;
+    const rect = isVisibleRect(el);
+    if (!rect) continue;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const isText = isEditableControl(el) || role === 'textbox';
+    hitRegions.push({
+      rect,
+      cursor: isText ? 'text' : 'pointer'
+    });
+  }
+
+  return JSON.stringify({
+    focused_input: focusedInput,
+    hit_regions: hitRegions
+  });
+})()"#;
+
+    const SET_FOCUSED_VALUE_JS_BODY: &str = r"  function findTarget(targetId) {
+    if (targetId) {
+      const tagged = document.querySelectorAll('[data-ss-remote-id]');
+      for (let i = 0; i < tagged.length; i++) {
+        if (tagged[i].dataset && tagged[i].dataset.ssRemoteId === targetId) {
+          return tagged[i];
+        }
+      }
+    }
+    let active = document.activeElement;
+    for (let depth = 0; depth < 8 && active && active.shadowRoot && active.shadowRoot.activeElement; depth++) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
+  const el = findTarget(String(act.element_id || ''));
+  if (!el || el.disabled || el.readOnly) {
+    return JSON.stringify({ ok: false, reason: 'no_editable_target' });
+  }
+  const isTextarea = el instanceof window.HTMLTextAreaElement;
+  const isInput = el instanceof window.HTMLInputElement;
+  if (!isTextarea && !isInput) {
+    return JSON.stringify({ ok: false, reason: 'not_input' });
+  }
+  if (document.activeElement !== el && typeof el.focus === 'function') {
+    try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+  }
+  const nextVal = String(act.value == null ? '' : act.value);
+  const proto = isTextarea ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (desc && typeof desc.set === 'function') {
+    desc.set.call(el, nextVal);
+  } else {
+    el.value = nextVal;
+  }
+  const inputEvt = typeof window.InputEvent === 'function'
+    ? new window.InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText', data: nextVal })
+    : new window.Event('input', { bubbles: true, composed: true });
+  el.dispatchEvent(inputEvt);
+  el.dispatchEvent(new window.Event('change', { bubbles: true, composed: true }));
+  return JSON.stringify({ ok: true });";
+
+    const SUBMIT_FOCUSED_JS_BODY: &str = r"  let el = null;
+  const targetId = String(act.element_id || '');
+  if (targetId) {
+    const tagged = document.querySelectorAll('[data-ss-remote-id]');
+    for (let i = 0; i < tagged.length; i++) {
+      if (tagged[i].dataset && tagged[i].dataset.ssRemoteId === targetId) {
+        el = tagged[i];
+        break;
+      }
+    }
+  }
+  if (!el) el = document.activeElement;
+  if (!el) return JSON.stringify({ ok: false });
+  const init = { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true };
+  const kd = new window.KeyboardEvent('keydown', init);
+  el.dispatchEvent(kd);
+  if (!kd.defaultPrevented && el.form) {
+    if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+    else if (typeof el.form.submit === 'function') el.form.submit();
+  }
+  el.dispatchEvent(new window.KeyboardEvent('keyup', init));
+  return JSON.stringify({ ok: true });";
+
+    const BLUR_FOCUSED_JS_BODY: &str = r"  let el = null;
+  const targetId = String(act.element_id || '');
+  if (targetId) {
+    const tagged = document.querySelectorAll('[data-ss-remote-id]');
+    for (let i = 0; i < tagged.length; i++) {
+      if (tagged[i].dataset && tagged[i].dataset.ssRemoteId === targetId) {
+        el = tagged[i];
+        break;
+      }
+    }
+  }
+  if (!el) el = document.activeElement;
+  if (el && typeof el.blur === 'function') {
+    el.blur();
+  }
+  return JSON.stringify({ ok: true });";
 
     const DISPATCH_INPUT_JS_BODY: &str = r#"  function deepElementFromPoint(x, y) {
     let doc = document;
@@ -2381,5 +3211,375 @@ mod tests {
             srv.state.lock().expect("lock").cancelled_calls >= 1,
             "cancel must call sync server /cancel endpoint"
         );
+    }
+
+    #[test]
+    fn dom_state_parser_strips_password_values_and_truncates_hit_regions() {
+        let raw = json!({
+            "focused_input": {
+                "element_id": "ss-el-2",
+                "rect": { "x": 100.0, "y": 200.0, "width": 300.0, "height": 40.0 },
+                "input_kind": "password",
+                "value": "never-expose-me",
+                "value_len": 15,
+                "placeholder": "Password",
+                "read_only": false
+            },
+            "hit_regions": [
+                { "rect": { "x": 10.0, "y": 10.0, "width": 80.0, "height": 30.0 }, "cursor": "pointer" },
+                { "rect": { "x": 100.0, "y": 200.0, "width": 300.0, "height": 40.0 }, "cursor": "text" }
+            ]
+        })
+        .to_string();
+        let parsed = js::parse_dom_state_json(&raw).expect("valid dom state json");
+        let focused = parsed.focused_input.expect("focused input present");
+        assert_eq!(focused.element_id, "ss-el-2", "element_id preserved");
+        assert_eq!(
+            focused.value, None,
+            "password input value must always be stripped to None"
+        );
+        assert_eq!(focused.value_len, 15, "password length metadata preserved");
+        assert_eq!(parsed.hit_regions.len(), 2, "hit regions preserved");
+        assert_eq!(
+            parsed.hit_regions[0].cursor,
+            RemoteCursorKind::Pointer,
+            "pointer cursor parsed"
+        );
+        assert_eq!(
+            parsed.hit_regions[1].cursor,
+            RemoteCursorKind::Text,
+            "text cursor parsed"
+        );
+        assert!(
+            js::parse_dom_state_json("null").is_none(),
+            "null JSON yields None"
+        );
+    }
+
+    type RecordedAutofill = (String, Option<String>, Option<String>);
+
+    struct WsMockHost {
+        sync_url: String,
+        ws_id: Uuid,
+        tab_id: TabId,
+        autofill_calls: Mutex<Vec<RecordedAutofill>>,
+        eval_scripts: Mutex<Vec<String>>,
+    }
+
+    impl RemoteLoginHost for WsMockHost {
+        fn sync_server_url(&self) -> Result<Option<String>, McpBackendError> {
+            Ok(Some(self.sync_url.clone()))
+        }
+
+        fn resolve_workspace_id(
+            &self,
+            workspace_id: Option<Uuid>,
+        ) -> Result<Uuid, McpBackendError> {
+            Ok(workspace_id.unwrap_or(self.ws_id))
+        }
+
+        fn capture_page_snapshot(
+            &self,
+            workspace_id: Uuid,
+        ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>), McpBackendError> {
+            Ok((
+                self.read_page_snapshot(workspace_id)?,
+                build_png(160, 160, 1),
+            ))
+        }
+
+        fn capture_page_frame(
+            &self,
+            workspace_id: Uuid,
+        ) -> Result<(RemoteLoginPageSnapshot, Vec<u8>, &'static str), McpBackendError> {
+            let jpeg = vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0xA0, 0x00, 0xA0, 0x01, 0x01, 0x11,
+                0x00, 0xFF, 0xD9,
+            ];
+            Ok((self.read_page_snapshot(workspace_id)?, jpeg, "image/jpeg"))
+        }
+
+        fn extract_dom_state(
+            &self,
+            _workspace_id: Uuid,
+        ) -> Result<Option<RemoteDomState>, McpBackendError> {
+            Ok(Some(RemoteDomState {
+                focused_input: Some(RemoteFocusedInput {
+                    element_id: "ss-el-1".into(),
+                    rect: RemoteRect {
+                        x: 20.0,
+                        y: 30.0,
+                        width: 120.0,
+                        height: 28.0,
+                    },
+                    input_kind: "email".into(),
+                    value: Some("ws@example.com".into()),
+                    value_len: 14,
+                    placeholder: "Email".into(),
+                    read_only: false,
+                }),
+                hit_regions: Vec::new(),
+            }))
+        }
+
+        fn read_page_snapshot(
+            &self,
+            workspace_id: Uuid,
+        ) -> Result<RemoteLoginPageSnapshot, McpBackendError> {
+            Ok(RemoteLoginPageSnapshot {
+                workspace_id,
+                workspace_name: "WS Test".into(),
+                tab_id: self.tab_id,
+                url: "https://ws.example.com/login".into(),
+                title: "WS Login".into(),
+                tabs: vec![RemoteTabSummary {
+                    id: self.tab_id.to_string(),
+                    url: "https://ws.example.com/login".into(),
+                    title: "WS Login".into(),
+                    is_active: true,
+                }],
+            })
+        }
+
+        fn eval_page_js(
+            &self,
+            _workspace_id: Uuid,
+            script: &str,
+        ) -> Result<String, McpBackendError> {
+            self.eval_scripts
+                .lock()
+                .expect("lock")
+                .push(script.to_owned());
+            Ok(r#"{"ok":true}"#.into())
+        }
+
+        fn autofill_remote_page(
+            &self,
+            _workspace_id: Uuid,
+            expected_origin: &str,
+            username: Option<&str>,
+            password: Option<&str>,
+            _totp: Option<&str>,
+        ) -> Result<(), McpBackendError> {
+            self.autofill_calls.lock().expect("lock").push((
+                expected_origin.to_owned(),
+                username.map(str::to_owned),
+                password.map(str::to_owned),
+            ));
+            Ok(())
+        }
+
+        fn go_back(&self, _workspace_id: Uuid) -> Result<(), McpBackendError> {
+            Ok(())
+        }
+        fn go_forward(&self, _workspace_id: Uuid) -> Result<(), McpBackendError> {
+            Ok(())
+        }
+        fn reload(&self, _workspace_id: Uuid) -> Result<(), McpBackendError> {
+            Ok(())
+        }
+        fn switch_tab(&self, _workspace_id: Uuid, _tab_id: TabId) -> Result<(), McpBackendError> {
+            Ok(())
+        }
+    }
+
+    fn serve_mock_host_ws_peer(stream: TcpStream, bin_counter: &Arc<Mutex<usize>>) {
+        let Ok(mut ws) = tungstenite::accept_hdr(
+            stream,
+            |req: &tungstenite::handshake::server::Request,
+             resp: tungstenite::handshake::server::Response| {
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok());
+                assert_eq!(
+                    auth,
+                    Some("Bearer ws-host-secret-token"),
+                    "host-ws must send bearer host token"
+                );
+                Ok(resp)
+            },
+        ) else {
+            return;
+        };
+        let _ = ws.send(Message::Text(
+            json!({
+                "type": "events",
+                "status": "active",
+                "viewer_connected": true,
+                "last_seq": 2,
+                "events": [
+                    {
+                        "seq": 1,
+                        "action": {
+                            "type": "set_focused_value",
+                            "element_id": "ss-el-1",
+                            "value": "updated@example.com",
+                            "submit": false
+                        }
+                    },
+                    {
+                        "seq": 2,
+                        "action": {
+                            "type": "autofill",
+                            "expected_origin": "https://ws.example.com",
+                            "username": "auto-user",
+                            "password": "auto-password"
+                        }
+                    }
+                ]
+            })
+            .to_string()
+            .into(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match ws.read() {
+                Ok(Message::Binary(bytes)) => {
+                    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                        *bin_counter.lock().expect("lock") += 1;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = ws.send(Message::Text(
+            json!({
+                "type": "state",
+                "status": "completed",
+                "viewer_connected": false,
+                "last_seq": 2
+            })
+            .to_string()
+            .into(),
+        ));
+    }
+
+    fn start_mock_host_ws_server() -> (String, Arc<Mutex<usize>>, Arc<AtomicBool>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws relay");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let ws_received_binary = Arc::new(Mutex::new(0usize));
+        let ws_bin_bg = Arc::clone(&ws_received_binary);
+        let _ = listener.set_nonblocking(true);
+
+        let srv_handle = thread::spawn(move || {
+            let token = "ws-host-secret-token";
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut peek = [0u8; 256];
+                let n = stream.peek(&mut peek).unwrap_or(0);
+                if String::from_utf8_lossy(&peek[..n]).contains("/host-ws") {
+                    let bin_counter = Arc::clone(&ws_bin_bg);
+                    thread::spawn(move || serve_mock_host_ws_peer(stream, &bin_counter));
+                    continue;
+                }
+                let Some(req) = read_http_req(&mut stream) else {
+                    continue;
+                };
+                let (status, body) =
+                    if req.method == "POST" && req.target == "/api/v1/remote-login/sessions" {
+                        (
+                            "201 Created",
+                            json!({
+                                "session_id": "ws-sess-1",
+                                "host_token": token,
+                                "viewer_path": "/login/ws-sess-1",
+                                "status": "active",
+                                "created_at": "2027-01-01T00:00:00Z",
+                                "expires_at": "2027-01-01T00:15:00Z",
+                                "ttl_seconds": 900
+                            })
+                            .to_string(),
+                        )
+                    } else if req.method == "PUT" && req.target.ends_with("/frame") {
+                        assert_eq!(
+                            req.headers.get("content-type").map(String::as_str),
+                            Some("image/jpeg"),
+                            "initial frame upload must advertise image/jpeg"
+                        );
+                        (
+                            "200 OK",
+                            json!({
+                                "frame_seq": 1,
+                                "status": "active",
+                                "viewer_connected": true
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"status":"cancelled"}"#.to_owned())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (
+            format!("http://{addr}"),
+            ws_received_binary,
+            stop,
+            srv_handle,
+        )
+    }
+
+    #[test]
+    fn host_ws_bidirectional_relay_streams_events_meta_and_jpeg_frames() {
+        let (base_url, ws_received_binary, stop, srv_handle) = start_mock_host_ws_server();
+        let host = Arc::new(WsMockHost {
+            sync_url: base_url,
+            ws_id: Uuid::new_v4(),
+            tab_id: TabId(Uuid::new_v4()),
+            autofill_calls: Mutex::new(Vec::new()),
+            eval_scripts: Mutex::new(Vec::new()),
+        });
+        let mgr = RemoteLoginManager::new(Arc::clone(&host) as Arc<dyn RemoteLoginHost>);
+        let created = mgr
+            .request_remote_login(None, Some("WS relay test"))
+            .expect("create ws session");
+        let waited = mgr
+            .wait_remote_login(&created.session_id, 5_000)
+            .expect("ws session completes");
+        assert_eq!(
+            waited.status,
+            SessionStatus::Completed,
+            "WS relay must transition to completed on server state message"
+        );
+        assert!(
+            *ws_received_binary.lock().expect("lock") >= 1,
+            "host WS must push binary JPEG frame after receiving viewer events"
+        );
+        assert!(
+            host.eval_scripts
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|s| s.contains("updated@example.com")),
+            "SetFocusedValue must invoke JS value setter"
+        );
+        let fills = host.autofill_calls.lock().expect("lock");
+        assert_eq!(fills.len(), 1, "Autofill action must invoke host autofill");
+        assert_eq!(
+            fills[0],
+            (
+                "https://ws.example.com".to_owned(),
+                Some("auto-user".to_owned()),
+                Some("auto-password".to_owned()),
+            ),
+            "Autofill arguments must match"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv_handle.join();
     }
 }

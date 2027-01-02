@@ -146,6 +146,7 @@ extern void ss_rust_process_mcp_queue(void);
 extern void ss_rust_mcp_nav_poll_tick(uint64_t req_id);
 extern void ss_rust_complete_mcp_js(uint64_t req_id, bool ok, const char *utf8_or_err);
 extern void ss_rust_complete_mcp_png(uint64_t req_id, const uint8_t *bytes, size_t len, const char *err_or_null);
+extern void ss_rust_complete_mcp_jpeg(uint64_t req_id, const uint8_t *bytes, size_t len, const char *err_or_null);
 extern void ss_rust_complete_mcp_autofill(uint64_t req_id, const char *report_json);
 typedef struct {
     uint64_t req_id;
@@ -163,6 +164,12 @@ extern void ss_rust_remote_login_open(uint64_t win_id, const char *session_id);
 extern void ss_rust_remote_login_close(uint64_t win_id);
 extern void ss_rust_remote_login_complete(uint64_t win_id);
 extern void ss_rust_remote_login_cancel(uint64_t win_id);
+typedef struct {
+    double x;
+    double y;
+    double width;
+    double height;
+} SSRemoteLoginRectF;
 extern void ss_rust_remote_login_click(
     uint64_t win_id,
     double local_x,
@@ -171,6 +178,34 @@ extern void ss_rust_remote_login_click(
     double container_h,
     uint32_t button_code
 );
+extern void ss_rust_remote_login_pointer_move(
+    uint64_t win_id,
+    double local_x,
+    double local_y,
+    double container_w,
+    double container_h
+);
+extern uint32_t ss_rust_remote_login_cursor_at(
+    uint64_t win_id,
+    double local_x,
+    double local_y,
+    double container_w,
+    double container_h
+);
+extern bool ss_rust_remote_login_map_rect(
+    uint64_t win_id,
+    SSRemoteLoginRectF src,
+    double container_w,
+    double container_h,
+    SSRemoteLoginRectF *out
+);
+extern void ss_rust_remote_login_set_focused_value(
+    uint64_t win_id,
+    const char *element_id,
+    const char *value,
+    bool submit
+);
+extern void ss_rust_remote_login_blur_focused(uint64_t win_id, const char *element_id);
 extern void ss_rust_remote_login_wheel(
     uint64_t win_id,
     double local_x,
@@ -1205,6 +1240,8 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 @property (nonatomic, copy) void (^onSubmit)(NSString *value);
 @property (nonatomic, copy) void (^onEscape)(void);
 @property (nonatomic, copy) void (^onInput)(NSString *);
+@property (nonatomic, copy) void (^onTextChanged)(NSString *value);
+@property (nonatomic, copy) void (^onTab)(BOOL shift);
 @property (nonatomic, copy) void (^onBlurUnsubmitted)(void);
 @property (nonatomic) BOOL isSubmitting;
 - (void)setCommittedTextValue:(NSString *)text;
@@ -1310,7 +1347,9 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 
 - (void)controlTextDidChange:(NSNotification *)note {
     (void)note;
-    if (self.onInput) self.onInput(self.textField.stringValue);
+    NSString *val = self.textField.stringValue ?: @"";
+    if (self.onInput) self.onInput(val);
+    if (self.onTextChanged) self.onTextChanged(val);
 }
 
 - (void)controlTextDidBeginEditing:(NSNotification *)obj {
@@ -1340,8 +1379,18 @@ static void ssWireClosedKeyViewLoop(NSArray<NSView *> *candidates) {
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
     (void)control;
     (void)textView;
-    if (commandSelector == @selector(insertTab:) && self.onBlurUnsubmitted) {
-        [self.window selectKeyViewFollowingView:self.textField];
+    if (commandSelector == @selector(insertTab:)) {
+        if (self.onTab) {
+            self.onTab(NO);
+            return YES;
+        }
+        if (self.onBlurUnsubmitted) {
+            [self.window selectKeyViewFollowingView:self.textField];
+            return YES;
+        }
+    }
+    if (commandSelector == @selector(insertBacktab:) && self.onTab) {
+        self.onTab(YES);
         return YES;
     }
     if (commandSelector == @selector(insertNewline:)) {
@@ -3017,9 +3066,201 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) NSImage *frameImage;
 @property (nonatomic) uint32_t viewportWidth;
 @property (nonatomic) uint32_t viewportHeight;
+@property (nonatomic, strong) NSTrackingArea *hoverTrackingArea;
+@property (nonatomic) NSTimeInterval lastPointerMoveAt;
+@property (nonatomic) NSPoint clickRipplePoint;
+@property (nonatomic) BOOL clickRippleVisible;
+@property (nonatomic, strong) SSInputBoxView *domTextOverlay;
+@property (nonatomic, strong) SSInputBoxView *domSecureOverlay;
+@property (nonatomic, copy) NSString *activeDomElementId;
+@property (nonatomic) BOOL activeDomIsSecure;
+@property (nonatomic) BOOL suppressDomSync;
+- (void)applyDomState:(NSDictionary *)domState palette:(SSPalette *)p;
+- (BOOL)hasVisibleDomOverlay;
 @end
 
 @implementation SSRemoteScreenView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (!self) return nil;
+    _domTextOverlay = [[SSInputBoxView alloc] initWithFrame:NSZeroRect secure:NO];
+    _domTextOverlay.hidden = YES;
+    _domSecureOverlay = [[SSInputBoxView alloc] initWithFrame:NSZeroRect secure:YES];
+    _domSecureOverlay.hidden = YES;
+    [self configureDomOverlay:_domTextOverlay];
+    [self configureDomOverlay:_domSecureOverlay];
+    [self addSubview:_domTextOverlay];
+    [self addSubview:_domSecureOverlay];
+    return self;
+}
+- (void)configureDomOverlay:(SSInputBoxView *)box {
+    __weak SSRemoteScreenView *weakSelf = self;
+    __weak SSInputBoxView *weakBox = box;
+    box.onTextChanged = ^(NSString *value) {
+        SSRemoteScreenView *s = weakSelf;
+        SSInputBoxView *b = weakBox;
+        if (!s || !b || s.suppressDomSync || s.activeDomElementId.length == 0) return;
+        // Wait for IME composition commit before syncing to the remote page.
+        NSTextView *editor = (NSTextView *)[s.window fieldEditor:NO forObject:b.textField];
+        if (editor && [editor hasMarkedText]) return;
+        ss_rust_remote_login_set_focused_value(
+            s.windowId, s.activeDomElementId.UTF8String, (value ?: @"").UTF8String, false);
+    };
+    box.onSubmit = ^(NSString *value) {
+        SSRemoteScreenView *s = weakSelf;
+        if (!s || s.activeDomElementId.length == 0) return;
+        ss_rust_remote_login_set_focused_value(
+            s.windowId, s.activeDomElementId.UTF8String, (value ?: @"").UTF8String, true);
+    };
+    box.onTab = ^(BOOL shift) {
+        SSRemoteScreenView *s = weakSelf;
+        if (!s) return;
+        ss_rust_remote_login_key(s.windowId, "Tab", shift, false, false, false);
+    };
+    box.onEscape = ^{
+        SSRemoteScreenView *s = weakSelf;
+        if (!s) return;
+        if (s.activeDomElementId.length > 0) {
+            ss_rust_remote_login_blur_focused(s.windowId, s.activeDomElementId.UTF8String);
+        }
+        s.domTextOverlay.hidden = YES;
+        s.domSecureOverlay.hidden = YES;
+        s.activeDomElementId = nil;
+        [s.window makeFirstResponder:s];
+        [s setNeedsDisplay:YES];
+    };
+}
+- (BOOL)hasVisibleDomOverlay {
+    return !self.domTextOverlay.hidden || !self.domSecureOverlay.hidden;
+}
+- (void)applyDomState:(NSDictionary *)domState palette:(SSPalette *)p {
+    NSDictionary *focused =
+        [domState isKindOfClass:NSDictionary.class] && [domState[@"focused_input"] isKindOfClass:NSDictionary.class]
+            ? domState[@"focused_input"]
+            : nil;
+    if (!focused || [focused[@"read_only"] boolValue]) {
+        self.domTextOverlay.hidden = YES;
+        self.domSecureOverlay.hidden = YES;
+        self.activeDomElementId = nil;
+        return;
+    }
+    NSString *elemId = [focused[@"element_id"] isKindOfClass:NSString.class] ? focused[@"element_id"] : @"";
+    NSDictionary *rectDict = [focused[@"rect"] isKindOfClass:NSDictionary.class] ? focused[@"rect"] : nil;
+    if (elemId.length == 0 || !rectDict) {
+        self.domTextOverlay.hidden = YES;
+        self.domSecureOverlay.hidden = YES;
+        self.activeDomElementId = nil;
+        return;
+    }
+    SSRemoteLoginRectF src = {
+        .x = [rectDict[@"x"] doubleValue],
+        .y = [rectDict[@"y"] doubleValue],
+        .width = [rectDict[@"width"] doubleValue],
+        .height = [rectDict[@"height"] doubleValue],
+    };
+    SSRemoteLoginRectF mapped = {0, 0, 0, 0};
+    if (!ss_rust_remote_login_map_rect(
+            self.windowId, src, NSWidth(self.bounds), NSHeight(self.bounds), &mapped)) {
+        self.domTextOverlay.hidden = YES;
+        self.domSecureOverlay.hidden = YES;
+        self.activeDomElementId = nil;
+        return;
+    }
+
+    NSString *inputKind = [focused[@"input_kind"] isKindOfClass:NSString.class] ? focused[@"input_kind"] : @"text";
+    BOOL isSecure = [[inputKind lowercaseString] isEqualToString:@"password"];
+    NSString *placeholder = [focused[@"placeholder"] isKindOfClass:NSString.class] ? focused[@"placeholder"] : @"";
+    NSString *valStr = [focused[@"value"] isKindOfClass:NSString.class] ? focused[@"value"] : @"";
+
+    SSInputBoxView *activeBox = isSecure ? self.domSecureOverlay : self.domTextOverlay;
+    SSInputBoxView *inactiveBox = isSecure ? self.domTextOverlay : self.domSecureOverlay;
+    inactiveBox.hidden = YES;
+
+    BOOL wasInteracting = (self.window.firstResponder == self)
+        || [self.domTextOverlay isFieldFocused]
+        || [self.domSecureOverlay isFieldFocused];
+    BOOL switched = ![elemId isEqualToString:(self.activeDomElementId ?: @"")]
+        || (isSecure != self.activeDomIsSecure)
+        || activeBox.hidden;
+
+    NSRect nextFrame = NSMakeRect(mapped.x, mapped.y, mapped.width, mapped.height);
+    if (!NSEqualRects(activeBox.frame, nextFrame)) {
+        activeBox.frame = nextFrame;
+    }
+    activeBox.placeholderText = placeholder;
+    if (placeholder.length == 0) {
+        activeBox.textField.placeholderAttributedString = nil;
+    }
+    [activeBox applyPalette:p];
+    activeBox.hidden = NO;
+
+    self.activeDomElementId = elemId;
+    self.activeDomIsSecure = isSecure;
+    if (switched) {
+        self.suppressDomSync = YES;
+        [activeBox setCommittedTextValue:(isSecure ? @"" : valStr)];
+        self.suppressDomSync = NO;
+        if (wasInteracting) {
+            [self.window makeFirstResponder:activeBox.textField];
+        }
+    }
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverTrackingArea) {
+        [self removeTrackingArea:self.hoverTrackingArea];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved
+        | NSTrackingCursorUpdate
+        | NSTrackingActiveAlways
+        | NSTrackingInVisibleRect;
+    self.hoverTrackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                          options:opts
+                                                            owner:self
+                                                         userInfo:nil];
+    [self addTrackingArea:self.hoverTrackingArea];
+}
+- (void)applyCursorAtLocalPoint:(NSPoint)pt {
+    uint32_t kind = ss_rust_remote_login_cursor_at(
+        self.windowId, pt.x, pt.y, NSWidth(self.bounds), NSHeight(self.bounds));
+    if (kind == 1) {
+        [[NSCursor pointingHandCursor] set];
+    } else if (kind == 2) {
+        [[NSCursor IBeamCursor] set];
+    } else {
+        [[NSCursor arrowCursor] set];
+    }
+}
+- (void)cursorUpdate:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self applyCursorAtLocalPoint:pt];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self applyCursorAtLocalPoint:pt];
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    if (now - self.lastPointerMoveAt >= 0.05) {
+        self.lastPointerMoveAt = now;
+        ss_rust_remote_login_pointer_move(
+            self.windowId, pt.x, pt.y, NSWidth(self.bounds), NSHeight(self.bounds));
+    }
+}
+- (void)triggerClickRippleAt:(NSPoint)pt {
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        return;
+    }
+    self.clickRipplePoint = pt;
+    self.clickRippleVisible = YES;
+    [self setNeedsDisplay:YES];
+    __weak SSRemoteScreenView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(140 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        SSRemoteScreenView *s = weakSelf;
+        if (!s) return;
+        s.clickRippleVisible = NO;
+        [s setNeedsDisplay:YES];
+    });
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)becomeFirstResponder {
@@ -3066,6 +3307,16 @@ static void ssPresentWindow(NSWindow *window) {
           withAttributes:attrs];
     }
 
+    if (self.clickRippleVisible) {
+        CGFloat r = 10.0;
+        NSRect rippleRect = NSMakeRect(
+            self.clickRipplePoint.x - r, self.clickRipplePoint.y - r, r * 2.0, r * 2.0);
+        NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:rippleRect];
+        ring.lineWidth = 2.0;
+        [p.primary setStroke];
+        [ring stroke];
+    }
+
     BOOL focused = (self.window.firstResponder == self);
     NSRect borderRect = NSInsetRect(self.bounds, focused ? 1.0 : 0.5, focused ? 1.0 : 0.5);
     NSBezierPath *border = [NSBezierPath bezierPathWithRect:borderRect];
@@ -3076,6 +3327,7 @@ static void ssPresentWindow(NSWindow *window) {
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self triggerClickRippleAt:pt];
     ss_rust_remote_login_click(
         self.windowId, pt.x, pt.y, NSWidth(self.bounds), NSHeight(self.bounds), 0);
 }
@@ -3577,6 +3829,7 @@ static void ssPresentWindow(NSWindow *window) {
         self.lastFrameSeq = 0;
         self.hasRenderedFrame = NO;
         self.screenView.frameImage = nil;
+        [self.screenView applyDomState:nil palette:p];
     }
     if (hasFrame && (!self.hasRenderedFrame || frameSeq != self.lastFrameSeq)) {
         size_t pngLen = 0;
@@ -3594,6 +3847,8 @@ static void ssPresentWindow(NSWindow *window) {
             ss_rust_free_bytes(pngPtr, pngLen);
         }
     }
+    NSDictionary *domState = [pane[@"dom_state"] isKindOfClass:NSDictionary.class] ? pane[@"dom_state"] : nil;
+    [self.screenView applyDomState:domState palette:p];
     [self.screenView setNeedsDisplay:YES];
 
     self.auxBar.frame = NSMakeRect(0.0, curY + screenH, width, auxH);
@@ -11929,6 +12184,62 @@ void ss_macos_webview_snapshot_png_async_for_mcp(
             }
             ss_rust_complete_mcp_png(req_id, (const uint8_t *)png.bytes, png.length, NULL);
         }];
+    }
+}
+
+void ss_macos_webview_snapshot_jpeg_async_for_mcp(
+    uint64_t req_id,
+    uint64_t win_id,
+    const char *tab_uuid
+) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !tab_uuid) {
+            ss_rust_complete_mcp_jpeg(req_id, NULL, 0, "invalid window or tab for JPEG snapshot");
+            return;
+        }
+        SSTabWebViewEntry *entry = ctrl.liveWebViews[[NSString stringWithUTF8String:tab_uuid]];
+        if (!entry.webView) {
+            ss_rust_complete_mcp_jpeg(req_id, NULL, 0, "active tab has no live WKWebView");
+            return;
+        }
+        [entry.webView layoutSubtreeIfNeeded];
+        [entry.webView takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *image, NSError *error) {
+            if (error || !image) {
+                ss_rust_complete_mcp_jpeg(req_id, NULL, 0, error.localizedDescription.UTF8String ?: "WKWebView snapshot failed");
+                return;
+            }
+            CGImageRef cgImg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+            NSBitmapImageRep *rep = nil;
+            if (cgImg) {
+                rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+            } else {
+                NSData *tiff = [image TIFFRepresentation];
+                rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+            }
+            NSData *encoded = rep
+                ? [rep representationUsingType:NSBitmapImageFileTypeJPEG
+                                    properties:@{NSImageCompressionFactor: @0.82}]
+                : nil;
+            if (!encoded.length && rep) {
+                encoded = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+            if (!encoded.length) {
+                ss_rust_complete_mcp_jpeg(req_id, NULL, 0, "failed to encode WKWebView snapshot as JPEG");
+                return;
+            }
+            ss_rust_complete_mcp_jpeg(req_id, (const uint8_t *)encoded.bytes, encoded.length, NULL);
+        }];
+    }
+}
+
+bool ss_macos_remote_login_dom_overlay_visible(uint64_t win_id) {
+    @autoreleasepool {
+        SSBrowserWindowController *ctrl = gWindows[@(win_id)];
+        if (!ctrl || !ctrl.remoteLoginPane || ctrl.remoteLoginPane.hidden) {
+            return false;
+        }
+        return [ctrl.remoteLoginPane.screenView hasVisibleDomOverlay];
     }
 }
 

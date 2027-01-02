@@ -1555,6 +1555,76 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
+const fn is_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
+/// Parses and validates JPEG pixel dimensions (`width`, `height`) from SOI/SOF markers.
+pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("missing JPEG SOI signature".into());
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return Err("invalid JPEG marker alignment".into());
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0x00 || marker == 0xD8 {
+            return Err(format!("unexpected JPEG marker 0x{marker:02X}"));
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if pos + 2 > bytes.len() {
+            return Err("truncated JPEG segment length".into());
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos.checked_add(seg_len).is_none_or(|end| end > bytes.len()) {
+            return Err("truncated JPEG segment payload".into());
+        }
+        if is_jpeg_sof_marker(marker) {
+            if seg_len < 7 {
+                return Err("truncated JPEG SOF segment".into());
+            }
+            let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            if width == 0 || height == 0 {
+                return Err(format!("invalid zero JPEG dimension ({width}x{height})"));
+            }
+            return Ok((width, height));
+        }
+        pos += seg_len;
+    }
+    Err("JPEG missing valid SOF segment".into())
+}
+
+/// Parses and validates PNG or JPEG pixel dimensions (`width`, `height`).
+pub fn parse_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE {
+        return parse_png_dimensions(bytes);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return parse_jpeg_dimensions(bytes);
+    }
+    Err("unsupported image format (expected PNG or JPEG)".into())
+}
+
 pub fn macos_info_plist_xml(version: &str) -> String {
     let clean_ver = escape_plist_xml(version.trim());
     format!(
@@ -2785,6 +2855,65 @@ mod tests {
         assert!(
             many.tooltip.contains("12"),
             "tooltip keeps exact count for accessibility"
+        );
+    }
+
+    #[test]
+    fn parses_png_and_jpeg_image_dimensions_and_rejects_malformed_inputs() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 320, 200);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer
+                .write_image_data(&vec![0u8; 320 * 200 * 4])
+                .expect("png pixels");
+        }
+        assert_eq!(
+            parse_image_dimensions(&png_bytes),
+            Ok((320, 200)),
+            "parse_image_dimensions accepts valid PNG"
+        );
+
+        // Minimal valid JPEG with APP0 + SOF0 (1280x800) + EOI.
+        let jpeg_sof0 = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0, len=11, precision=8
+            0x03, 0x20, // height = 800
+            0x05, 0x00, // width = 1280
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(
+            parse_image_dimensions(&jpeg_sof0),
+            Ok((1280, 800)),
+            "parse_image_dimensions accepts valid SOF0 JPEG"
+        );
+
+        // Progressive SOF2 JPEG (640x480) with padding FF bytes and RST0 standalone marker.
+        let jpeg_sof2 = vec![
+            0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80,
+            0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            parse_image_dimensions(&jpeg_sof2),
+            Ok((640, 480)),
+            "parse_image_dimensions accepts valid SOF2 JPEG"
+        );
+
+        let zero_dim_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x00, 0x05, 0x00, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        assert!(
+            parse_image_dimensions(&zero_dim_jpeg).is_err(),
+            "zero-dimension JPEG must be rejected"
+        );
+        assert!(
+            parse_image_dimensions(b"not an image").is_err(),
+            "non-image bytes must be rejected"
         );
     }
 }

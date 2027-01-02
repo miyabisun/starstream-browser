@@ -61,7 +61,7 @@ use crate::{
         DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_CHROME_HEIGHT_PX, MIN_WINDOW_HEIGHT,
         MIN_WINDOW_WIDTH, SystemAppearance, ThemeMode,
     },
-    ui_state::{ActiveOverlay, ShortcutCommand, parse_png_dimensions},
+    ui_state::{ActiveOverlay, ShortcutCommand, parse_image_dimensions, parse_png_dimensions},
     vaultwarden::{
         BITWARDEN_CLIENT_NAME, BITWARDEN_CLIENT_VERSION, KdfConfig, SecretString, SymmetricKey,
         SyncCipher, SyncFolder, SyncLogin, SyncPayload, SyncProfile, SyncUri, VaultError,
@@ -9650,7 +9650,7 @@ fn handle_smoke_remote_sync_conn(
             .to_string(),
         )
     } else if method == "PUT" && path.ends_with("/frame") {
-        if parse_png_dimensions(body).is_err() {
+        if parse_image_dimensions(body).is_err() {
             ("400 Bad Request", r#"{"error":"invalid_frame"}"#.to_owned())
         } else {
             let mut g = state.lock().expect("smoke relay lock");
@@ -9855,6 +9855,7 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
     let mock_png = build_smoke_remote_login_mock_png();
     let inputs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let status_cell: Arc<Mutex<String>> = Arc::new(Mutex::new("active".to_owned()));
+    let dom_state_cell: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to bind bell smoke sync server: {e}"))?;
     let addr = listener
@@ -9865,6 +9866,7 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
     let stop_bg = Arc::clone(&stop);
     let inputs_bg = Arc::clone(&inputs);
     let status_bg = Arc::clone(&status_cell);
+    let dom_state_bg = Arc::clone(&dom_state_cell);
     let url_bg = login_url.clone();
     let png_bg = mock_png;
 
@@ -9896,6 +9898,7 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
             }
             let summary = || {
                 let st = status_bg.lock().expect("bell status lock").clone();
+                let dom_state = dom_state_bg.lock().expect("bell dom_state lock").clone();
                 serde_json::json!({
                     "session_id": "smoke-bell-1",
                     "status": st,
@@ -9915,7 +9918,8 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
                     "has_frame": true,
                     "viewer_connected": true,
                     "created_at": "2027-01-01T00:00:00Z",
-                    "expires_at": "2027-01-01T00:15:00Z"
+                    "expires_at": "2027-01-01T00:15:00Z",
+                    "dom_state": dom_state
                 })
             };
             let (status_line, resp_body) = match (method, path) {
@@ -10006,7 +10010,68 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
         };
         capture_remote_login_matrix(w, env, "remote-login-pane")?;
 
-        // Send direct click, direct text, and Bitwarden one-click username InsertText.
+        // Publish focused DOM input state + hit regions and verify native SSInputBoxView overlay.
+        *dom_state_cell.lock().expect("bell dom_state lock") = Some(serde_json::json!({
+            "focused_input": {
+                "element_id": "email-input",
+                "rect": { "x": 200.0, "y": 135.0, "width": 240.0, "height": 35.0 },
+                "input_kind": "email",
+                "value": "alice@example.com",
+                "value_len": 17,
+                "placeholder": "メールアドレス",
+                "read_only": false
+            },
+            "hit_regions": [
+                { "rect": { "x": 200.0, "y": 135.0, "width": 240.0, "height": 35.0 }, "cursor": "text" },
+                { "rect": { "x": 200.0, "y": 188.0, "width": 240.0, "height": 35.0 }, "cursor": "text" },
+                { "rect": { "x": 200.0, "y": 250.0, "width": 240.0, "height": 40.0 }, "cursor": "pointer" }
+            ]
+        }));
+        let dom_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_ms(40);
+            let dom_ready = with_controller(|c| {
+                c.remote_login_pane_dom_state(w)
+                    .and_then(|(_, _, dom)| dom.and_then(|d| d.focused_input.as_ref()))
+                    .is_some()
+            })
+            .unwrap_or(false);
+            // SAFETY: Main-thread read of native overlay visibility on the smoke window.
+            let overlay_visible = unsafe { super::ss_macos_remote_login_dom_overlay_visible(w.0) };
+            if dom_ready && overlay_visible {
+                break;
+            }
+            if Instant::now() >= dom_deadline {
+                return Err(format!(
+                    "native DOM input overlay did not become visible: dom_ready={dom_ready} overlay_visible={overlay_visible}"
+                ));
+            }
+        }
+        capture_remote_login_matrix(w, env, "remote-login-dom-input")?;
+
+        // Trigger top-right toolbar Bitwarden key button -> sends RemoteInputAction::Autofill
+        // (or opens candidate popover when multiple matches exist, then selects the candidate).
+        let cand_count = with_controller(|c| {
+            c.build_window_view_model(w, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                .map_or(0, |vm| vm.candidates.len())
+        })
+        .unwrap_or(0);
+        super::ss_rust_on_toolbar_action(w.0, 5);
+        if cand_count > 1 {
+            let cid_cstr = CString::new(selected_cipher.as_str()).expect("cstr");
+            super::ss_rust_on_candidate_selected(w.0, cid_cstr.as_ptr());
+        }
+
+        // Send native focused input sync (SetFocusedValue), direct click, direct text, and
+        // Bitwarden one-click field InsertText.
+        let elem_id_cstr = CString::new("email-input").expect("cstr");
+        let focused_val_cstr = CString::new("alice@example.com").expect("cstr");
+        super::ss_rust_remote_login_set_focused_value(
+            w.0,
+            elem_id_cstr.as_ptr(),
+            focused_val_cstr.as_ptr(),
+            true,
+        );
         super::ss_rust_remote_login_click(w.0, 320.0, 200.0, 640.0, 400.0, 0);
         let direct_text = CString::new("hello-direct").expect("cstr");
         super::ss_rust_remote_login_insert_text(w.0, direct_text.as_ptr(), false);
@@ -10016,13 +10081,21 @@ fn verify_macos_remote_login_bell_and_inapp_pane(
         let input_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             pump_ms(40);
-            if inputs.lock().expect("bell inputs lock").len() >= 3 {
+            let sent = inputs.lock().expect("bell inputs lock");
+            let has_autofill = sent.iter().any(|v| v["type"] == "autofill");
+            let has_set_focused = sent.iter().any(|v| {
+                v["type"] == "set_focused_value"
+                    && v["element_id"] == "email-input"
+                    && v["submit"] == true
+            });
+            if sent.len() >= 5 && has_autofill && has_set_focused {
                 break;
             }
+            drop(sent);
             if Instant::now() >= input_deadline {
                 return Err(format!(
-                    "expected >= 3 remote inputs, got {}",
-                    inputs.lock().expect("bell inputs lock").len()
+                    "expected Autofill + SetFocusedValue + 3 legacy inputs, got {:?}",
+                    *inputs.lock().expect("bell inputs lock")
                 ));
             }
         }

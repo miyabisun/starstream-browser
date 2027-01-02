@@ -2379,6 +2379,28 @@ pub fn decrypt_sync_payload(
     decrypt_sync_payload_with_master_key(payload, fallback_key, &master_key)
 }
 
+/// Returns whether two registrable domains belong to a standard equivalent domain group
+/// (for example `x.com` and `twitter.com`).
+pub fn are_equivalent_registrable_domains(a: &str, b: &str) -> bool {
+    const EQUIVALENT_GROUPS: &[&[&str]] = &[
+        &["x.com", "twitter.com"],
+        &["live.com", "outlook.com", "hotmail.com"],
+        &["apple.com", "icloud.com", "me.com"],
+    ];
+
+    let norm_a = a.trim().trim_end_matches('.').to_ascii_lowercase();
+    let norm_b = b.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm_a.is_empty() || norm_b.is_empty() {
+        return false;
+    }
+    if norm_a == norm_b {
+        return true;
+    }
+    EQUIVALENT_GROUPS
+        .iter()
+        .any(|group| group.contains(&norm_a.as_str()) && group.contains(&norm_b.as_str()))
+}
+
 pub fn match_url_against_uri(tab_url: &str, login_uri: &VaultLoginUri) -> Option<OriginMatchKind> {
     let clean_tab_url = sanitize_external_http_url(tab_url).ok()?;
     let tab_origin = WebOrigin::from_url_str(&clean_tab_url)?;
@@ -2424,7 +2446,7 @@ pub fn match_url_against_uri(tab_url: &str, login_uri: &VaultLoginUri) -> Option
                     tab_origin.registrable_domain(),
                     login_uri.origin.registrable_domain(),
                 )
-                && tab_reg == uri_reg
+                && (tab_reg == uri_reg || are_equivalent_registrable_domains(&tab_reg, &uri_reg))
             {
                 return Some(OriginMatchKind::RegistrableDomain);
             }
@@ -5338,5 +5360,58 @@ mod tests {
             .verify_mcp_autofill_target(None, url, Some("AI"), &allowed)
             .expect("auto-select allowed AI item");
         assert_eq!(verified.cipher_id, "cipher-ai", "auto-select picks AI item");
+    }
+
+    #[test]
+    fn equivalent_registrable_domains_match_x_and_twitter_safely() {
+        assert!(
+            are_equivalent_registrable_domains("x.com", "twitter.com"),
+            "x.com and twitter.com must be equivalent"
+        );
+        assert!(
+            are_equivalent_registrable_domains("TWITTER.COM", "x.com."),
+            "case and trailing dot normalization must match"
+        );
+        assert!(
+            !are_equivalent_registrable_domains("x.com", "example.com"),
+            "unrelated domains must not match"
+        );
+
+        let twitter_uri = VaultLoginUri {
+            raw_url: "https://twitter.com/i/flow/login".into(),
+            origin: WebOrigin::from_url_str("https://twitter.com/i/flow/login")
+                .expect("valid twitter origin"),
+            match_mode: UriMatchMode::Default,
+        };
+        assert_eq!(
+            match_url_against_uri("https://x.com/i/flow/login", &twitter_uri),
+            Some(OriginMatchKind::RegistrableDomain),
+            "HTTPS x.com matches HTTPS twitter.com under Default mode"
+        );
+        assert_eq!(
+            match_url_against_uri("https://mobile.x.com/login", &twitter_uri),
+            Some(OriginMatchKind::RegistrableDomain),
+            "subdomain of x.com matches twitter.com under Default mode"
+        );
+        assert_eq!(
+            match_url_against_uri("http://x.com/login", &twitter_uri),
+            None,
+            "HTTPS twitter.com credential must never downgrade to plaintext HTTP x.com"
+        );
+        assert_eq!(
+            match_url_against_uri("https://x.com:8443/login", &twitter_uri),
+            None,
+            "non-default port must not match equivalent registrable domain"
+        );
+
+        let host_only = VaultLoginUri {
+            match_mode: UriMatchMode::Host,
+            ..twitter_uri
+        };
+        assert_eq!(
+            match_url_against_uri("https://x.com/login", &host_only),
+            None,
+            "Host match mode must not expand to equivalent domains"
+        );
     }
 }
