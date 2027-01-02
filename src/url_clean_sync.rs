@@ -126,6 +126,8 @@ impl Session {
             let _ = tx.send(sync(&base, revision, &rules));
             #[cfg(target_os = "macos")]
             crate::macos::wake_clean_sync();
+            #[cfg(target_os = "linux")]
+            crate::linux::wake_sync();
         });
     }
     pub fn finish(&mut self, state: &mut crate::storage::PersistedBrowserState) -> bool {

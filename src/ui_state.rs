@@ -284,12 +284,22 @@ pub enum WorkspaceCliCommand {
     },
 }
 
+/// Subcommands under `starstream-browser sync`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncCliCommand {
+    Status,
+    SetUrl(String),
+    ClearUrl,
+    Now,
+}
+
 /// Local operator administration CLI commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminCliCommand {
     Status,
     Vault(VaultCliCommand),
     Workspace(WorkspaceCliCommand),
+    Sync(SyncCliCommand),
 }
 
 /// Parsed command-line action for `starstream-browser`.
@@ -758,7 +768,8 @@ pub fn cli_usage_text() -> &'static str {
      starstream-browser mcp [--url <HTTP_MCP_URL>]\n       \
      starstream-browser status [--state <PATH>]\n       \
      starstream-browser vault <status|unlock|lock|sync|allow-folder|disallow-folder> [ARGS]\n       \
-     starstream-browser workspace <list|create|delete|set-mcp-access> [ARGS]\n\n\
+     starstream-browser workspace <list|create|delete|set-mcp-access> [ARGS]\n       \
+     starstream-browser sync <status|set-url|clear-url|now> [ARGS]\n\n\
      Commands:\n  \
        mcp [--url <HTTP_MCP_URL>]          Run MCP stdio bridge to a local Starstream HTTP MCP server\n  \
        status [--state <PATH>]             Show headless daemon, vault, and workspace status\n  \
@@ -771,7 +782,11 @@ pub fn cli_usage_text() -> &'static str {
        workspace list [--state <PATH>]     List workspaces and MCP access flags\n  \
        workspace create <NAME> [--preferred-folder <FOLDER>]\n  \
        workspace delete <UUID_OR_NAME>     Delete a workspace and purge its site data\n  \
-       workspace set-mcp-access <UUID_OR_NAME> <allow|deny>\n\n\
+       workspace set-mcp-access <UUID_OR_NAME> <allow|deny>\n  \
+       sync status [--state <PATH>]        Show Starstream Sync URL and revision state\n  \
+       sync set-url <URL> [--state <PATH>] Set Starstream Sync server URL and sync immediately\n  \
+       sync clear-url [--state <PATH>]     Clear Starstream Sync server URL and reset sync state\n  \
+       sync now [--state <PATH>]           Run immediate rules and Workspace synchronization\n\n\
      Options:\n  \
        --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
        --mcp-listen <HOST:PORT|off>        Override local MCP HTTP listen address (default: 127.0.0.1:45921)\n  \
@@ -1201,6 +1216,82 @@ fn parse_workspace_cli_args(
     }
 }
 
+fn parse_sync_cli_args(
+    args: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("sync requires a subcommand: status, set-url, clear-url, now".into());
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "status" | "clear-url" | "now" => {
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other => return Err(format!("unrecognized sync {sub} option: {other}")),
+                }
+            }
+            let cmd = match sub.as_str() {
+                "status" => SyncCliCommand::Status,
+                "clear-url" => SyncCliCommand::ClearUrl,
+                _ => SyncCliCommand::Now,
+            };
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Sync(cmd),
+            })
+        }
+        "set-url" => {
+            let mut raw_url: Option<String> = None;
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other if other.starts_with('-') => {
+                        return Err(format!("unrecognized sync set-url option: {other}"));
+                    }
+                    other => {
+                        if raw_url.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument for sync set-url: {other}"
+                            ));
+                        }
+                        raw_url = Some(other.to_owned());
+                    }
+                }
+            }
+            let Some(raw_url) = raw_url else {
+                return Err("sync set-url requires <URL>".into());
+            };
+            let normalized = crate::url_clean_sync::normalize_url(&raw_url)?
+                .ok_or_else(|| "sync set-url requires a non-empty http(s) URL".to_owned())?;
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Sync(SyncCliCommand::SetUrl(normalized)),
+            })
+        }
+        other => Err(format!("unrecognized sync subcommand: {other}")),
+    }
+}
+
 fn parse_admin_cli_args(
     subcommand: &str,
     rest: &[String],
@@ -1230,6 +1321,7 @@ fn parse_admin_cli_args(
         }
         "vault" => parse_vault_cli_args(rest, env_state_path, default_state_path),
         "workspace" => parse_workspace_cli_args(rest, env_state_path, default_state_path),
+        "sync" => parse_sync_cli_args(rest, env_state_path, default_state_path),
         other => Err(format!("unrecognized subcommand: {other}")),
     }
 }
@@ -1280,7 +1372,7 @@ where
     if let Some(sub) = iter
         .peek()
         .map(AsRef::as_ref)
-        .filter(|s| matches!(*s, "status" | "vault" | "workspace"))
+        .filter(|s| matches!(*s, "status" | "vault" | "workspace" | "sync"))
         .map(str::to_owned)
     {
         let _ = iter.next();
@@ -2501,17 +2593,101 @@ mod tests {
                     "deny",
                 ],
                 None,
-                default_path.clone(),
+                default_path,
             )
             .expect("workspace set-mcp-access parses"),
             CliAction::Admin {
-                state_path: default_path,
+                state_path: PathBuf::from("/tmp/default-state.json"),
                 command: AdminCliCommand::Workspace(WorkspaceCliCommand::SetMcpAccess {
                     target: "Agent".into(),
                     allow: false,
                 }),
             },
             "workspace set-mcp-access parses deny"
+        );
+    }
+
+    #[test]
+    fn parses_admin_sync_subcommands() {
+        let default_path = PathBuf::from("/tmp/default-state.json");
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "sync", "status"],
+                None,
+                default_path.clone(),
+            )
+            .expect("sync status parses"),
+            CliAction::Admin {
+                state_path: default_path.clone(),
+                command: AdminCliCommand::Sync(SyncCliCommand::Status),
+            },
+            "sync status parses"
+        );
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "sync",
+                    "set-url",
+                    "https://sync.example.com/",
+                    "--state",
+                    "/tmp/custom-state.json",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .expect("sync set-url parses"),
+            CliAction::Admin {
+                state_path: PathBuf::from("/tmp/custom-state.json"),
+                command: AdminCliCommand::Sync(SyncCliCommand::SetUrl(
+                    "https://sync.example.com".into()
+                )),
+            },
+            "sync set-url normalizes trailing slash and parses --state"
+        );
+        assert!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "sync",
+                    "set-url",
+                    "ftp://sync.example.com"
+                ],
+                None,
+                default_path.clone(),
+            )
+            .is_err(),
+            "sync set-url rejects non-http(s) URLs"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "sync", "clear-url"],
+                None,
+                default_path.clone(),
+            )
+            .expect("sync clear-url parses"),
+            CliAction::Admin {
+                state_path: default_path.clone(),
+                command: AdminCliCommand::Sync(SyncCliCommand::ClearUrl),
+            },
+            "sync clear-url parses"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "sync", "now"],
+                None,
+                default_path.clone(),
+            )
+            .expect("sync now parses"),
+            CliAction::Admin {
+                state_path: default_path,
+                command: AdminCliCommand::Sync(SyncCliCommand::Now),
+            },
+            "sync now parses"
+        );
+        assert!(
+            cli_usage_text().contains("sync <status|set-url|clear-url|now>"),
+            "usage text documents sync subcommands"
         );
     }
 }

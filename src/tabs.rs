@@ -424,6 +424,52 @@ impl WindowLiveState {
             spawn_or_restore,
         }
     }
+
+    pub fn reconcile_synced(
+        &mut self,
+        tabs: &mut TabManager,
+    ) -> (TabTransition, Vec<(TabId, String)>) {
+        let mut destroy_webviews = Vec::new();
+        let mut navigate_webviews = Vec::new();
+        self.views.retain(|&id, view| {
+            if let Some(tab) = tabs.tab(id) {
+                if !is_blob_http_url(&view.url) && view.url != tab.url {
+                    view.url.clone_from(&tab.url);
+                    view.title.clone_from(&tab.title);
+                    view.favicon_key.clone_from(&tab.favicon_key);
+                    view.scroll = Some(tab.scroll);
+                    navigate_webviews.push((id, tab.url.clone()));
+                } else if view.url == tab.url {
+                    view.title.clone_from(&tab.title);
+                }
+                true
+            } else {
+                destroy_webviews.push(id);
+                false
+            }
+        });
+        let target = tabs.active_tab();
+        let mut spawn_or_restore = None;
+        if self.active != target.id || !self.contains(self.active) {
+            self.active = target.id;
+            if !self.contains(target.id) {
+                spawn_or_restore = Some(target.restore_plan());
+            }
+            self.views
+                .entry(target.id)
+                .or_insert_with(|| LiveView::restored(target))
+                .seq = tabs.seq_counter;
+        }
+        destroy_webviews.extend(self.evict_excess_live_tabs(tabs));
+        (
+            TabTransition {
+                active_tab_id: self.active,
+                destroy_webviews,
+                spawn_or_restore,
+            },
+            navigate_webviews,
+        )
+    }
 }
 
 impl VirtualTab {
@@ -458,6 +504,32 @@ impl VirtualTab {
             tab_id: self.id,
             url: self.url.clone(),
             scroll: self.scroll,
+        }
+    }
+
+    pub(crate) fn from_synced(
+        id: TabId,
+        url: String,
+        title: String,
+        pinned: bool,
+        stack_id: Option<TabStackId>,
+        seq: u64,
+    ) -> Self {
+        Self {
+            id,
+            url,
+            title,
+            favicon_key: None,
+            scroll: ScrollPosition::default(),
+            residency: TabResidency::Suspended,
+            pinned,
+            stack_id: if pinned { None } else { stack_id },
+            is_loading: false,
+            history: TabHistoryState::default(),
+            opener: None,
+            active_popup_count: 0,
+            has_blob_document: false,
+            last_active_seq: seq,
         }
     }
 }
@@ -1475,6 +1547,51 @@ impl TabManager {
             spawn_or_restore: Some(self.active_tab().restore_plan()),
             destroy_webviews: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_synced(
+        tabs: Vec<VirtualTab>,
+        stacks: Vec<TabStack>,
+        active_tab_id: TabId,
+    ) -> Result<Self, String> {
+        let mut mgr = Self {
+            max_live_webviews: MAX_LIVE_WEBVIEWS_PER_WINDOW,
+            tabs,
+            stacks,
+            active_tab_id,
+            seq_counter: 1,
+        };
+        mgr.validate_invariants()?;
+        mgr.reset_residency();
+        Ok(mgr)
+    }
+
+    pub(crate) fn apply_synced(
+        &mut self,
+        mut tabs: Vec<VirtualTab>,
+        stacks: Vec<TabStack>,
+        active_tab_id: TabId,
+    ) -> Result<(), String> {
+        for incoming in &mut tabs {
+            if let Some(existing) = self.tab(incoming.id)
+                && existing.url == incoming.url
+            {
+                incoming.scroll = existing.scroll;
+                incoming.favicon_key.clone_from(&existing.favicon_key);
+                incoming.last_active_seq = existing.last_active_seq;
+            }
+        }
+        let mut next = Self {
+            max_live_webviews: self.max_live_webviews,
+            tabs,
+            stacks,
+            active_tab_id,
+            seq_counter: self.seq_counter.max(1),
+        };
+        next.validate_invariants()?;
+        next.reset_residency();
+        *self = next;
+        Ok(())
     }
 
     pub(crate) fn reset_residency(&mut self) {

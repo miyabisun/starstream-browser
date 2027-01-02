@@ -434,6 +434,46 @@ impl Workspace {
     pub const fn active_tab_id(&self) -> TabId {
         self.tabs.active_tab_id()
     }
+
+    pub(crate) fn from_synced(
+        id: Uuid,
+        name: impl Into<String>,
+        preferred_vault_folder: Option<String>,
+        tabs: TabManager,
+    ) -> Result<Self, WorkspaceError> {
+        let clean_name = normalize_name(name)?;
+        Ok(Self {
+            id,
+            name: clean_name,
+            preferred_vault_folder: normalize_folder(preferred_vault_folder),
+            mcp_allowed: default_mcp_allowed(),
+            window_rect: WindowRect::default(),
+            display_meta: WindowDisplayMeta::default(),
+            tabs,
+        })
+    }
+
+    pub(crate) fn apply_synced(
+        &mut self,
+        name: impl Into<String>,
+        preferred_vault_folder: Option<String>,
+        tabs: TabManager,
+    ) -> Result<(), WorkspaceError> {
+        let clean_name = normalize_name(name)?;
+        self.name = clean_name;
+        self.preferred_vault_folder = normalize_folder(preferred_vault_folder);
+        self.tabs = tabs;
+        Ok(())
+    }
+
+    pub(crate) fn is_initial_unedited_default(&self) -> bool {
+        self.name == DEFAULT_WORKSPACE_NAME
+            && self.preferred_vault_folder.is_none()
+            && self.tabs.stacks().is_empty()
+            && self.tabs.tabs().len() == 1
+            && self.tabs.tabs()[0].url == crate::tabs::BLANK_TAB_URL
+            && !self.tabs.tabs()[0].pinned
+    }
 }
 
 /// Collection of Workspaces and active `WindowId -> Workspace Uuid` bindings.
@@ -689,6 +729,39 @@ impl WorkspaceRegistry {
 
     pub fn workspace_for_window(&self, window_id: WindowId) -> Option<Uuid> {
         self.open_windows.get(&window_id).copied()
+    }
+
+    pub fn is_initial_unedited_default(&self) -> bool {
+        self.workspaces.len() == 1 && self.workspaces[0].is_initial_unedited_default()
+    }
+
+    /// Replaces the workspace list while preserving open window bindings where possible.
+    ///
+    /// Returns the removed workspace IDs and the windows rebound to the fallback workspace.
+    pub(crate) fn replace_workspaces(
+        &mut self,
+        mut workspaces: Vec<Workspace>,
+    ) -> (Vec<Uuid>, Vec<WindowId>, Uuid) {
+        if workspaces.is_empty() {
+            workspaces.push(Workspace::new_default());
+        }
+        let next_ids: BTreeSet<Uuid> = workspaces.iter().map(Workspace::id).collect();
+        let removed_ids: Vec<Uuid> = self
+            .workspaces
+            .iter()
+            .map(Workspace::id)
+            .filter(|id| !next_ids.contains(id))
+            .collect();
+        let fallback_workspace_id = workspaces[0].id();
+        let mut rebound_windows = Vec::new();
+        for (&win_id, ws_id) in &mut self.open_windows {
+            if !next_ids.contains(ws_id) {
+                *ws_id = fallback_workspace_id;
+                rebound_windows.push(win_id);
+            }
+        }
+        self.workspaces = workspaces;
+        (removed_ids, rebound_windows, fallback_workspace_id)
     }
 
     pub(crate) fn validate_invariants(&mut self) -> Result<(), String> {

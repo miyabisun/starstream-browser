@@ -803,6 +803,7 @@ enum WindowStart {
 /// Multi-window browser controller coordinating Workspaces, virtual tab LRU, and Bitwarden.
 pub struct AppController {
     clean_sync: crate::url_clean_sync::Session,
+    workspace_sync: crate::workspace_sync::Session,
     url_share: crate::url_share::Dispatcher,
     update: SettingsPaneViewModel,
     state_path: PathBuf,
@@ -976,6 +977,7 @@ impl AppController {
         clean_sync.start(&recovered.state, false);
         Self {
             clean_sync,
+            workspace_sync: crate::workspace_sync::Session::default(),
             url_share: crate::url_share::Dispatcher::default(),
             state_path,
             persisted: recovered.state,
@@ -1003,6 +1005,7 @@ impl AppController {
         Self {
             state_path,
             clean_sync: crate::url_clean_sync::Session::default(),
+            workspace_sync: crate::workspace_sync::Session::default(),
             url_share: crate::url_share::Dispatcher::default(),
             persisted: PersistedBrowserState::default(),
             update: SettingsPaneViewModel::default(),
@@ -1199,6 +1202,7 @@ impl AppController {
             .registry
             .set_workspace_mcp_allowed(workspace_id, mcp_allowed)?;
         self.persist();
+        self.schedule_workspace_sync_push();
         Ok(self.sync_all_windows_effects())
     }
 
@@ -1211,6 +1215,7 @@ impl AppController {
             .registry
             .set_workspace_mcp_allowed(workspace_id, mcp_allowed)?;
         self.persist();
+        self.schedule_workspace_sync_push();
         Ok(self.sync_all_windows_effects())
     }
 
@@ -1520,6 +1525,7 @@ impl AppController {
                 return Vec::new();
             };
             self.persist();
+            self.schedule_workspace_sync_push();
             (id, effects)
         };
         effects.push(PlatformEffect::ActivateWindow { window_id });
@@ -1813,6 +1819,7 @@ impl AppController {
         }
         // Closing tabs can change the active selection in any sibling window.
         self.persist();
+        self.schedule_workspace_sync_push();
         effects.extend(self.sync_workspace(workspace_id));
         effects
     }
@@ -2112,6 +2119,7 @@ impl AppController {
 
     fn finish_tab_topology_change(&mut self, ws_id: Uuid) -> Vec<PlatformEffect> {
         self.persist();
+        self.schedule_workspace_sync_push();
         let mut effects = self.evict_excess_in_workspace(ws_id);
         effects.extend(self.sync_workspace(ws_id));
         effects
@@ -2469,12 +2477,16 @@ impl AppController {
         let mut rules = self.persisted.url_clean_rules.clone();
         let old_url = self.persisted.url_clean_sync_url.clone();
         let old_revision = self.persisted.url_clean_sync_revision;
+        let old_ws_revision = self.persisted.workspace_sync_revision;
+        let old_ws_known = self.persisted.workspace_sync_known_ids.clone();
+        let old_ws_deleted = self.persisted.workspace_sync_deleted_ids.clone();
         let missing = "対象のルールがありません。";
         match action {
             "connect" => {
                 let url = url_clean_sync::normalize_url(value)?;
                 if url != old_url {
                     self.persisted.url_clean_sync_revision = 0;
+                    self.persisted.reset_workspace_sync_state();
                 }
                 self.persisted.url_clean_sync_url = url;
             }
@@ -2515,13 +2527,150 @@ impl AppController {
             self.persisted.url_clean_rules = previous;
             self.persisted.url_clean_sync_url = old_url;
             self.persisted.url_clean_sync_revision = old_revision;
+            self.persisted.workspace_sync_revision = old_ws_revision;
+            self.persisted.workspace_sync_known_ids = old_ws_known;
+            self.persisted.workspace_sync_deleted_ids = old_ws_deleted;
             return Err(error);
         }
         if self.persisted.url_clean_sync_url != old_url {
             self.clean_sync = url_clean_sync::Session::default();
+            self.workspace_sync = crate::workspace_sync::Session::default();
         }
         self.clean_sync.start(&self.persisted, push);
         Ok(self.sync_all_windows_effects())
+    }
+
+    pub fn start_workspace_sync(&mut self, push: bool) {
+        if self.persisted.url_clean_sync_url.is_some() {
+            self.workspace_sync.start(&self.persisted, push);
+        }
+    }
+
+    fn schedule_workspace_sync_push(&mut self) {
+        self.start_workspace_sync(true);
+    }
+
+    pub(crate) fn apply_workspace_sync_outcome(
+        &mut self,
+        outcome: crate::workspace_sync::SyncOutcome,
+    ) -> Vec<PlatformEffect> {
+        if outcome.unsupported {
+            return Vec::new();
+        }
+        self.persisted.workspace_sync_revision = outcome.revision;
+        self.persisted.workspace_sync_known_ids = outcome.known_ids;
+        self.persisted.workspace_sync_deleted_ids.clear();
+
+        let (removed_ids, rebound_windows, fallback_ws_id) = self
+            .persisted
+            .registry
+            .replace_workspaces(outcome.workspaces);
+        let mut effects = Vec::new();
+        if self
+            .last_workspace
+            .is_some_and(|id| removed_ids.contains(&id))
+        {
+            self.last_workspace = Some(fallback_ws_id);
+        }
+        for &win_id in &rebound_windows {
+            effects.extend(self.restore_workspace(win_id, fallback_ws_id));
+        }
+        for &removed_id in &removed_ids {
+            effects.push(PlatformEffect::RemoveWebsiteDataStore {
+                workspace_id: removed_id,
+            });
+        }
+        let open_windows = self.open_window_ids();
+        for win_id in open_windows {
+            if rebound_windows.contains(&win_id) {
+                continue;
+            }
+            let Some(ws_id) = self.persisted.registry.workspace_for_window(win_id) else {
+                continue;
+            };
+            let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
+                continue;
+            };
+            let Some(session) = self.sessions.get_mut(&win_id) else {
+                continue;
+            };
+            let Some(live) = session.live.as_mut() else {
+                continue;
+            };
+            let old_active = live.active;
+            let (transition, navigations) = live.reconcile_synced(ws.tabs_mut());
+            let active_changed = old_active != transition.active_tab_id;
+            if active_changed {
+                session.status_notice = None;
+                if session.overlay == ActiveOverlay::VaultCandidatePopover {
+                    session.overlay = ActiveOverlay::None;
+                }
+            }
+            Self::emit_transition(&mut effects, win_id, ws_id, transition, active_changed);
+            for (tab_id, url) in navigations {
+                effects.push(PlatformEffect::WebViewNavigate {
+                    window_id: win_id,
+                    tab_id,
+                    url,
+                });
+            }
+        }
+        if !removed_ids.is_empty() {
+            crate::favicon::prune_unreferenced_favicons(&self.state_path, &self.favicon_keys());
+        }
+        effects
+    }
+
+    pub(crate) fn set_sync_url_for_admin(&mut self, url: Option<String>) -> Result<(), String> {
+        let old_url = self.persisted.url_clean_sync_url.clone();
+        let old_rev = self.persisted.url_clean_sync_revision;
+        let old_ws_rev = self.persisted.workspace_sync_revision;
+        let old_ws_known = self.persisted.workspace_sync_known_ids.clone();
+        let old_ws_deleted = self.persisted.workspace_sync_deleted_ids.clone();
+        if url != old_url {
+            self.persisted.url_clean_sync_revision = 0;
+            self.persisted.reset_workspace_sync_state();
+        }
+        self.persisted.url_clean_sync_url = url;
+        if let Err(err) = self.write_state() {
+            self.persisted.url_clean_sync_url = old_url;
+            self.persisted.url_clean_sync_revision = old_rev;
+            self.persisted.workspace_sync_revision = old_ws_rev;
+            self.persisted.workspace_sync_known_ids = old_ws_known;
+            self.persisted.workspace_sync_deleted_ids = old_ws_deleted;
+            return Err(err);
+        }
+        if self.persisted.url_clean_sync_url != old_url {
+            self.clean_sync = crate::url_clean_sync::Session::default();
+            self.workspace_sync = crate::workspace_sync::Session::default();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_admin_sync_results(
+        &mut self,
+        rules_result: Result<crate::url_clean_sync::Outcome, String>,
+        workspace_result: Result<crate::workspace_sync::SyncOutcome, String>,
+    ) -> Result<Vec<PlatformEffect>, String> {
+        let rules_out = rules_result?;
+        let ws_out = workspace_result?;
+        self.persisted.url_clean_rules = rules_out.state.rules;
+        self.persisted.url_clean_sync_revision = rules_out.state.revision;
+        self.clean_sync.failed = rules_out.conflict;
+        self.clean_sync.status = if rules_out.conflict {
+            "競合のためサーバーの最新ルールを反映しました。".into()
+        } else {
+            format!("同期済み（リビジョン {}）", rules_out.state.revision)
+        };
+        let mut effects = self.apply_workspace_sync_outcome(ws_out);
+        self.workspace_sync.failed = false;
+        self.workspace_sync.status = format!(
+            "同期済み（リビジョン {}）",
+            self.persisted.workspace_sync_revision
+        );
+        self.write_state()?;
+        effects.extend(self.sync_all_windows_effects());
+        Ok(effects)
     }
 
     pub fn finish_clean_sync(&mut self) -> Vec<PlatformEffect> {
@@ -2534,6 +2683,25 @@ impl AppController {
             self.state_dirty = true;
         }
         self.sync_all_windows_effects()
+    }
+
+    pub fn finish_workspace_sync(&mut self) -> Vec<PlatformEffect> {
+        let (ws_done, ws_outcome) = self.workspace_sync.finish(&mut self.persisted);
+        if !ws_done {
+            return vec![];
+        }
+        let mut effects = if let Some(out) = ws_outcome {
+            self.apply_workspace_sync_outcome(out)
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = self.write_state() {
+            self.workspace_sync.status = error;
+            self.workspace_sync.failed = true;
+            self.state_dirty = true;
+        }
+        effects.extend(self.sync_all_windows_effects());
+        effects
     }
 
     pub fn has_share_endpoint(&self) -> bool {
@@ -2692,6 +2860,7 @@ impl AppController {
             }
         }
         self.persist();
+        self.schedule_workspace_sync_push();
         let mut effects = vec![PlatformEffect::WebViewNavigate {
             window_id,
             tab_id: active_id,
@@ -2907,6 +3076,7 @@ impl AppController {
                 .is_ok()
         {
             self.persist();
+            self.schedule_workspace_sync_push();
             return self.sync_workspace(ws_id);
         }
         vec![PlatformEffect::SyncWindowUi { window_id }]
@@ -3058,7 +3228,9 @@ impl AppController {
             }
         };
 
-        self.select_workspace_from_sheet(caller_window_id, new_ws_id)
+        let effects = self.select_workspace_from_sheet(caller_window_id, new_ws_id);
+        self.schedule_workspace_sync_push();
+        effects
     }
 
     pub fn select_workspace_from_sheet(
@@ -3183,7 +3355,10 @@ impl AppController {
         }
         crate::favicon::prune_unreferenced_favicons(&self.state_path, &self.favicon_keys());
         effects.push(PlatformEffect::RemoveWebsiteDataStore { workspace_id });
+        self.persisted
+            .record_deleted_workspace_for_sync(workspace_id);
         self.persist();
+        self.schedule_workspace_sync_push();
         effects.extend(self.sync_all_windows_effects());
         effects
     }
@@ -4733,12 +4908,20 @@ impl AppController {
                     .url_clean_sync_url
                     .clone()
                     .unwrap_or_default(),
-                sync_status: if self.clean_sync.status.is_empty() {
+                sync_status: if self.persisted.url_clean_sync_url.is_none() {
                     "ローカル保存のみ".into()
-                } else {
+                } else if self.clean_sync.failed {
                     self.clean_sync.status.clone()
+                } else if self.workspace_sync.failed {
+                    self.workspace_sync.status.clone()
+                } else if !self.clean_sync.status.is_empty() {
+                    self.clean_sync.status.clone()
+                } else if !self.workspace_sync.status.is_empty() {
+                    self.workspace_sync.status.clone()
+                } else {
+                    "ローカル保存のみ".into()
                 },
-                sync_failed: self.clean_sync.failed,
+                sync_failed: self.clean_sync.failed || self.workspace_sync.failed,
             },
             share_endpoint: self
                 .persisted
@@ -8866,6 +9049,110 @@ mod tests {
             reloaded.mcp_allowed_vault_folders,
             vec!["AI".to_owned(), "Automation".to_owned()],
             "mcp_allowed_vault_folders persisted to disk"
+        );
+    }
+
+    fn synced_workspace_fixture(
+        ws_id: Uuid,
+        tabs: Vec<(TabId, &str, &str)>,
+        active: TabId,
+    ) -> crate::workspace::Workspace {
+        let virtual_tabs = tabs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (id, url, title))| {
+                crate::tabs::VirtualTab::from_synced(
+                    id,
+                    url.to_owned(),
+                    title.to_owned(),
+                    false,
+                    None,
+                    u64::try_from(idx + 1).unwrap_or(1),
+                )
+            })
+            .collect();
+        let mgr = crate::tabs::TabManager::from_synced(virtual_tabs, vec![], active)
+            .expect("synced tab manager");
+        crate::workspace::Workspace::from_synced(ws_id, "Synced", Some("Work".into()), mgr)
+            .expect("synced workspace")
+    }
+
+    #[test]
+    fn workspace_sync_outcome_reconciles_deleted_workspaces_and_live_tab_urls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::new_in_memory(state_path, SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        let old_ws_id = ctrl
+            .persisted()
+            .registry
+            .workspace_for_window(win)
+            .expect("initial workspace");
+
+        let new_ws_id = Uuid::new_v4();
+        let tab_a = TabId::new();
+        let tab_b = TabId::new();
+        let ws = synced_workspace_fixture(
+            new_ws_id,
+            vec![
+                (tab_a, "https://example.com/one", "One"),
+                (tab_b, "https://example.com/two", "Two"),
+            ],
+            tab_a,
+        );
+
+        let fx1 = ctrl.apply_workspace_sync_outcome(crate::workspace_sync::SyncOutcome {
+            revision: 2,
+            updated_at: None,
+            workspaces: vec![ws],
+            known_ids: vec![new_ws_id],
+            pushed: false,
+            conflict_resolved: false,
+            unsupported: false,
+        });
+        assert_eq!(
+            ctrl.persisted().registry.workspace_for_window(win),
+            Some(new_ws_id),
+            "open window rebounds to surviving workspace"
+        );
+        assert!(
+            fx1.iter().any(|e| matches!(
+                e,
+                PlatformEffect::RemoveWebsiteDataStore { workspace_id } if *workspace_id == old_ws_id
+            )),
+            "removed workspace emits RemoveWebsiteDataStore"
+        );
+        assert!(
+            fx1.iter().any(|e| matches!(
+                e,
+                PlatformEffect::SwitchWindowWorkspace { window_id, workspace_id }
+                    if *window_id == win && *workspace_id == new_ws_id
+            )),
+            "rebound window emits SwitchWindowWorkspace"
+        );
+
+        let updated_ws = synced_workspace_fixture(
+            new_ws_id,
+            vec![(tab_a, "https://example.com/updated", "Updated")],
+            tab_a,
+        );
+        let fx2 = ctrl.apply_workspace_sync_outcome(crate::workspace_sync::SyncOutcome {
+            revision: 3,
+            updated_at: None,
+            workspaces: vec![updated_ws],
+            known_ids: vec![new_ws_id],
+            pushed: false,
+            conflict_resolved: false,
+            unsupported: false,
+        });
+        assert!(
+            fx2.iter().any(|e| matches!(
+                e,
+                PlatformEffect::WebViewNavigate { window_id, tab_id, url }
+                    if *window_id == win && *tab_id == tab_a && url == "https://example.com/updated"
+            )),
+            "live tab URL change emits WebViewNavigate"
         );
     }
 }

@@ -28,6 +28,7 @@ pub mod url_input;
 pub mod url_share;
 pub mod vaultwarden;
 pub mod workspace;
+pub mod workspace_sync;
 
 use crate::ui_state::{
     CliAction, cli_usage_text, default_state_path, macos_info_plist_xml, parse_cli_args,

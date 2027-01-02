@@ -2238,7 +2238,7 @@ static NSString *ssSetShareEndpoint(NSString *value) {
     SSPalette *p = self.palette;
     NSArray *rules = settings[@"clean_rules"];
     CGFloat inner = frame.size.width-40;
-    NSView *card = [self card:@"URL コピー時のクエリ駆除" frame:frame];
+    NSView *card = [self card:@"Starstream Sync と URL クエリ駆除" frame:frame];
     card.autoresizesSubviews = NO;
     self.cleanCard = card;
     NSString *base = settings[@"sync_url"];

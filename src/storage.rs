@@ -132,6 +132,12 @@ pub struct PersistedBrowserState {
     #[serde(default)]
     pub url_clean_sync_revision: u64,
     #[serde(default)]
+    pub workspace_sync_revision: u64,
+    #[serde(default)]
+    pub workspace_sync_known_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub workspace_sync_deleted_ids: Vec<Uuid>,
+    #[serde(default)]
     pub url_share_endpoint: Option<String>,
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
@@ -172,6 +178,9 @@ impl Default for PersistedBrowserState {
             url_clean_rules: crate::url_clean::default_url_clean_rules(),
             url_clean_sync_url: None,
             url_clean_sync_revision: 0,
+            workspace_sync_revision: 0,
+            workspace_sync_known_ids: Vec::new(),
+            workspace_sync_deleted_ids: Vec::new(),
             url_share_endpoint: None,
             schema_version: CURRENT_SCHEMA_VERSION,
             theme_mode: ThemeMode::default(),
@@ -207,6 +216,21 @@ impl PersistedBrowserState {
                 .unwrap_or(BITWARDEN_US_VAULT_URL)
         } else {
             self.bitwarden_region.vault_url()
+        }
+    }
+
+    pub fn reset_workspace_sync_state(&mut self) {
+        self.workspace_sync_revision = 0;
+        self.workspace_sync_known_ids.clear();
+        self.workspace_sync_deleted_ids.clear();
+    }
+
+    pub fn record_deleted_workspace_for_sync(&mut self, id: Uuid) {
+        if self.url_clean_sync_url.is_some()
+            && !id.is_nil()
+            && !self.workspace_sync_deleted_ids.contains(&id)
+        {
+            self.workspace_sync_deleted_ids.push(id);
         }
     }
 }
@@ -287,6 +311,12 @@ struct RawPersistedBrowserState {
     #[serde(default)]
     url_clean_sync_revision: u64,
     #[serde(default)]
+    workspace_sync_revision: u64,
+    #[serde(default)]
+    workspace_sync_known_ids: Vec<Uuid>,
+    #[serde(default)]
+    workspace_sync_deleted_ids: Vec<Uuid>,
+    #[serde(default)]
     url_share_endpoint: Option<String>,
     schema_version: u32,
     theme_mode: ThemeMode,
@@ -359,6 +389,17 @@ fn resolve_bitwarden_connection(
     Ok((region, use_custom, clean_custom))
 }
 
+fn normalize_sync_uuid_list(ids: Vec<Uuid>) -> Vec<Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for id in ids {
+        if !id.is_nil() && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -415,6 +456,9 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
             .url_clean_sync_url
             .and_then(|u| crate::url_clean_sync::normalize_url(&u).ok().flatten()),
         url_clean_sync_revision: raw.url_clean_sync_revision,
+        workspace_sync_revision: raw.workspace_sync_revision,
+        workspace_sync_known_ids: normalize_sync_uuid_list(raw.workspace_sync_known_ids),
+        workspace_sync_deleted_ids: normalize_sync_uuid_list(raw.workspace_sync_deleted_ids),
         url_share_endpoint: raw
             .url_share_endpoint
             .and_then(|u| crate::url_share::normalize_endpoint_url(&u).ok().flatten()),
@@ -469,6 +513,9 @@ mod tests {
             "url_clean_rules",
             "url_clean_sync_url",
             "url_clean_sync_revision",
+            "workspace_sync_revision",
+            "workspace_sync_known_ids",
+            "workspace_sync_deleted_ids",
         ] {
             v.as_object_mut().unwrap().remove(k);
         }
@@ -482,9 +529,38 @@ mod tests {
             (&state.url_clean_sync_url, state.url_clean_sync_revision),
             (&None, 0)
         );
+        assert_eq!(
+            (
+                state.workspace_sync_revision,
+                &state.workspace_sync_known_ids,
+                &state.workspace_sync_deleted_ids,
+            ),
+            (0, &vec![], &vec![]),
+            "missing workspace sync fields must default cleanly"
+        );
+        let known_a = Uuid::new_v4();
+        let deleted_b = Uuid::new_v4();
+        state.workspace_sync_revision = 7;
+        state.workspace_sync_known_ids = vec![known_a, Uuid::nil(), known_a];
+        state.workspace_sync_deleted_ids = vec![deleted_b, deleted_b];
         state.url_clean_rules.clear();
         save_state_atomic(&path, &state).unwrap();
-        assert_eq!(load_state(&path).unwrap().url_clean_rules, vec![]);
+        let reloaded = load_state(&path).unwrap();
+        assert_eq!(reloaded.url_clean_rules, vec![]);
+        assert_eq!(
+            reloaded.workspace_sync_revision, 7,
+            "workspace_sync_revision round-trips"
+        );
+        assert_eq!(
+            reloaded.workspace_sync_known_ids,
+            vec![known_a],
+            "workspace_sync_known_ids deduplicates and drops nil UUIDs"
+        );
+        assert_eq!(
+            reloaded.workspace_sync_deleted_ids,
+            vec![deleted_b],
+            "workspace_sync_deleted_ids deduplicates"
+        );
     }
 
     #[test]

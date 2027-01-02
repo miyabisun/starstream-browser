@@ -48,7 +48,9 @@ use crate::{
     },
     tabs::TabId,
     theme::SystemAppearance,
-    ui_state::{AdminCliCommand, VaultCliCommand, VaultCliTarget, WorkspaceCliCommand},
+    ui_state::{
+        AdminCliCommand, SyncCliCommand, VaultCliCommand, VaultCliTarget, WorkspaceCliCommand,
+    },
     vaultwarden::{
         McpLoginCandidateSummary, SecretString, VaultError, VaultRestoreOutcome, VaultwardenVault,
     },
@@ -251,6 +253,12 @@ enum AdminRequest {
         target: String,
         allow: bool,
     },
+    SyncStatus,
+    SyncSetUrl {
+        url: String,
+    },
+    SyncClearUrl,
+    SyncNow,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -474,6 +482,12 @@ enum MainTask {
         outcome: VaultCrudWorkOutcome,
         tx: SyncSender<AdminResponse>,
     },
+    SyncReady,
+    AdminSyncDone {
+        rules_result: Result<crate::url_clean_sync::Outcome, String>,
+        workspace_result: Result<crate::workspace_sync::SyncOutcome, String>,
+        tx: SyncSender<AdminResponse>,
+    },
 }
 
 struct PendingMcpNav {
@@ -506,6 +520,7 @@ struct LinuxRuntime {
 
 static MAIN_QUEUE: Mutex<VecDeque<MainTask>> = Mutex::new(VecDeque::new());
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static DAEMON_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static RUNTIME: RefCell<Option<LinuxRuntime>> = const { RefCell::new(None) };
@@ -522,6 +537,15 @@ fn push_main_task(task: MainTask) {
     // SAFETY: `g_idle_add` is thread-safe and wakes the default GLib main context.
     unsafe {
         ss_linux_schedule_idle_tick();
+    }
+}
+
+pub(crate) fn wake_sync() {
+    if RUNTIME.with(|cell| cell.borrow().is_some()) || MAIN_QUEUE.lock().is_ok() {
+        // Avoid invoking GLib idle callbacks when running pure unit tests without a daemon.
+        if DAEMON_ACTIVE.load(Ordering::Relaxed) {
+            push_main_task(MainTask::SyncReady);
+        }
     }
 }
 
@@ -625,6 +649,7 @@ pub fn run_headless_daemon(state_path: &Path, mcp_listen: Option<&str>) -> Resul
 
     let mut controller =
         AppController::load_from_disk(state_path.to_path_buf(), SystemAppearance::Dark);
+    controller.start_workspace_sync(false);
     controller.set_session_device_binding(linux_hardware_uuid());
     controller.set_session_store(Box::new(LinuxSealedFileSessionStore::for_state_path(
         state_path,
@@ -660,9 +685,12 @@ pub fn run_headless_daemon(state_path: &Path, mcp_listen: Option<&str>) -> Resul
             pending_autofill: HashMap::new(),
         });
     });
+    DAEMON_ACTIVE.store(true, Ordering::Relaxed);
 
     execute_effects(boot_effects);
     start_async_vault_restore();
+    // Drain any startup sync result that completed before entering the GLib loop.
+    push_main_task(MainTask::SyncReady);
 
     // SAFETY: Enters the GLib main loop on the main thread; exits on SIGINT/SIGTERM.
     unsafe {
@@ -674,6 +702,7 @@ pub fn run_headless_daemon(state_path: &Path, mcp_listen: Option<&str>) -> Resul
 }
 
 fn shutdown_runtime_now() {
+    DAEMON_ACTIVE.store(false, Ordering::Relaxed);
     if let Ok(mut q) = MAIN_QUEUE.lock() {
         q.clear();
     }
@@ -1071,6 +1100,29 @@ extern "C" fn ss_linux_rust_on_timer_tick(timer_id: u64) {
     }
 }
 
+fn finish_admin_sync_on_main(
+    rules_result: Result<crate::url_clean_sync::Outcome, String>,
+    workspace_result: Result<crate::workspace_sync::SyncOutcome, String>,
+    tx: &SyncSender<AdminResponse>,
+) {
+    let mut effects = Vec::new();
+    let resp = with_runtime_mut(|rt| {
+        let ctrl = &mut rt.controller;
+        match ctrl.apply_admin_sync_results(rules_result, workspace_result) {
+            Ok(fx) => {
+                effects = fx;
+                AdminResponse::ok(sync_status_json(ctrl.persisted(), true, true))
+            }
+            Err(err) => AdminResponse::err(err),
+        }
+    })
+    .unwrap_or_else(|| AdminResponse::err("Linux runtime unavailable"));
+    if !effects.is_empty() {
+        execute_effects(effects);
+    }
+    let _ = tx.send(resp);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn ss_linux_rust_on_idle_tick() {
     loop {
@@ -1140,6 +1192,22 @@ extern "C" fn ss_linux_rust_on_idle_tick() {
                 };
                 let _ = tx.send(resp);
             }
+            MainTask::SyncReady => {
+                let fx = with_runtime_mut(|rt| {
+                    let mut effects = rt.controller.finish_clean_sync();
+                    effects.extend(rt.controller.finish_workspace_sync());
+                    effects
+                })
+                .unwrap_or_default();
+                if !fx.is_empty() {
+                    execute_effects(fx);
+                }
+            }
+            MainTask::AdminSyncDone {
+                rules_result,
+                workspace_result,
+                tx,
+            } => finish_admin_sync_on_main(rules_result, workspace_result, &tx),
         }
     }
 }
@@ -2338,6 +2406,152 @@ fn handle_admin_workspace_mutation(request: AdminRequest, tx: &SyncSender<AdminR
     let _ = tx.send(resp);
 }
 
+fn sync_status_json(
+    state: &crate::storage::PersistedBrowserState,
+    running: bool,
+    synced: bool,
+) -> Value {
+    json!({
+        "running": running,
+        "synced": synced,
+        "sync_url": state.url_clean_sync_url,
+        "url_clean_revision": state.url_clean_sync_revision,
+        "url_clean_rule_count": state.url_clean_rules.len(),
+        "workspace_sync_revision": state.workspace_sync_revision,
+        "workspace_count": state.registry.workspaces().len(),
+        "workspace_sync_known_ids": state.workspace_sync_known_ids,
+        "workspace_sync_deleted_ids": state.workspace_sync_deleted_ids,
+    })
+}
+
+fn spawn_admin_sync_worker(
+    base_url: String,
+    rules: Vec<crate::url_clean::UrlCleanRule>,
+    registry: crate::workspace::WorkspaceRegistry,
+    ws_rev: u64,
+    known_ids: Vec<Uuid>,
+    deleted_ids: Vec<Uuid>,
+    tx: SyncSender<AdminResponse>,
+) {
+    thread::spawn(move || {
+        let rules_result = crate::url_clean_sync::sync(&base_url, None, &rules);
+        let workspace_result = crate::workspace_sync::sync(
+            &base_url,
+            &registry,
+            ws_rev,
+            &known_ids,
+            &deleted_ids,
+            false,
+        );
+        push_main_task(MainTask::AdminSyncDone {
+            rules_result,
+            workspace_result,
+            tx,
+        });
+    });
+}
+
+fn handle_admin_sync_request(request: AdminRequest, tx: SyncSender<AdminResponse>) {
+    match request {
+        AdminRequest::SyncStatus => {
+            let resp = with_runtime(|rt| {
+                AdminResponse::ok(sync_status_json(rt.controller.persisted(), true, false))
+            })
+            .unwrap_or_else(|| AdminResponse::err("Linux runtime unavailable"));
+            let _ = tx.send(resp);
+        }
+        AdminRequest::SyncClearUrl => {
+            let resp = with_runtime_mut(|rt| {
+                let ctrl = &mut rt.controller;
+                match ctrl.set_sync_url_for_admin(None) {
+                    Ok(()) => AdminResponse::ok(sync_status_json(ctrl.persisted(), true, false)),
+                    Err(err) => AdminResponse::err(err),
+                }
+            })
+            .unwrap_or_else(|| AdminResponse::err("Linux runtime unavailable"));
+            let _ = tx.send(resp);
+        }
+        AdminRequest::SyncSetUrl { url } => {
+            let normalized = match crate::url_clean_sync::normalize_url(&url) {
+                Ok(Some(u)) => u,
+                Ok(None) => {
+                    let _ = tx.send(AdminResponse::err("sync URL cannot be empty"));
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(AdminResponse::err(err));
+                    return;
+                }
+            };
+            let prep = with_runtime_mut(|rt| {
+                let ctrl = &mut rt.controller;
+                ctrl.set_sync_url_for_admin(Some(normalized.clone()))?;
+                let p = ctrl.persisted();
+                Ok::<_, String>((
+                    p.url_clean_rules.clone(),
+                    p.registry.clone(),
+                    p.workspace_sync_revision,
+                    p.workspace_sync_known_ids.clone(),
+                    p.workspace_sync_deleted_ids.clone(),
+                ))
+            })
+            .unwrap_or_else(|| Err("Linux runtime unavailable".to_owned()));
+            match prep {
+                Ok((rules, registry, ws_rev, known_ids, deleted_ids)) => {
+                    spawn_admin_sync_worker(
+                        normalized,
+                        rules,
+                        registry,
+                        ws_rev,
+                        known_ids,
+                        deleted_ids,
+                        tx,
+                    );
+                }
+                Err(err) => {
+                    let _ = tx.send(AdminResponse::err(err));
+                }
+            }
+        }
+        AdminRequest::SyncNow => {
+            let prep = with_runtime(|rt| {
+                let p = rt.controller.persisted();
+                let Some(base_url) = p.url_clean_sync_url.clone() else {
+                    return Err("sync server URL is not configured".to_owned());
+                };
+                Ok((
+                    base_url,
+                    p.url_clean_rules.clone(),
+                    p.registry.clone(),
+                    p.workspace_sync_revision,
+                    p.workspace_sync_known_ids.clone(),
+                    p.workspace_sync_deleted_ids.clone(),
+                ))
+            })
+            .unwrap_or_else(|| Err("Linux runtime unavailable".to_owned()));
+            match prep {
+                Ok((base_url, rules, registry, ws_rev, known_ids, deleted_ids)) => {
+                    spawn_admin_sync_worker(
+                        base_url,
+                        rules,
+                        registry,
+                        ws_rev,
+                        known_ids,
+                        deleted_ids,
+                        tx,
+                    );
+                }
+                Err(err) => {
+                    let _ = tx.send(AdminResponse::err(err));
+                }
+            }
+        }
+        _ => {
+            let _ = tx.send(AdminResponse::err("unexpected sync admin request"));
+        }
+    }
+}
+
 fn handle_admin_request_on_main(request: AdminRequest, tx: SyncSender<AdminResponse>) {
     match request {
         AdminRequest::Status => {
@@ -2412,6 +2626,10 @@ fn handle_admin_request_on_main(request: AdminRequest, tx: SyncSender<AdminRespo
         req @ (AdminRequest::WorkspaceCreate { .. }
         | AdminRequest::WorkspaceDelete { .. }
         | AdminRequest::WorkspaceSetMcpAccess { .. }) => handle_admin_workspace_mutation(req, &tx),
+        req @ (AdminRequest::SyncStatus
+        | AdminRequest::SyncSetUrl { .. }
+        | AdminRequest::SyncClearUrl
+        | AdminRequest::SyncNow) => handle_admin_sync_request(req, tx),
     }
 }
 
@@ -2607,6 +2825,12 @@ pub fn run_admin_cli(state_path: &Path, command: AdminCliCommand) -> Result<(), 
                 allow: *allow,
             }
         }
+        AdminCliCommand::Sync(SyncCliCommand::Status) => AdminRequest::SyncStatus,
+        AdminCliCommand::Sync(SyncCliCommand::SetUrl(url)) => {
+            AdminRequest::SyncSetUrl { url: url.clone() }
+        }
+        AdminCliCommand::Sync(SyncCliCommand::ClearUrl) => AdminRequest::SyncClearUrl,
+        AdminCliCommand::Sync(SyncCliCommand::Now) => AdminRequest::SyncNow,
     };
 
     if let Some(resp) = send_admin_socket_request(state_path, &request)? {
@@ -2660,6 +2884,7 @@ fn run_offline_workspace_command(
                 .registry
                 .delete_workspace(ws_id)
                 .map_err(|e| e.to_string())?;
+            state.record_deleted_workspace_for_sync(ws_id);
             save_state_atomic(state_path, state)
                 .map_err(|e| format!("failed to save state: {e}"))?;
             remove_workspace_storage_dir(&state_dir_for_path(state_path), ws_id);
@@ -2741,6 +2966,88 @@ fn run_offline_admin_command(state_path: &Path, command: AdminCliCommand) -> Res
         }
         AdminCliCommand::Workspace(ws_cmd) => {
             run_offline_workspace_command(state_path, &mut state, ws_cmd)
+        }
+        AdminCliCommand::Sync(sync_cmd) => {
+            run_offline_sync_command(state_path, &mut state, sync_cmd)
+        }
+    }
+}
+
+fn apply_offline_sync_once(
+    state_path: &Path,
+    state: &mut crate::storage::PersistedBrowserState,
+    base_url: &str,
+) -> Result<(), String> {
+    let rules_out = crate::url_clean_sync::sync(base_url, None, &state.url_clean_rules)?;
+    let ws_out = crate::workspace_sync::sync(
+        base_url,
+        &state.registry,
+        state.workspace_sync_revision,
+        &state.workspace_sync_known_ids,
+        &state.workspace_sync_deleted_ids,
+        false,
+    )?;
+    state.url_clean_rules = rules_out.state.rules;
+    state.url_clean_sync_revision = rules_out.state.revision;
+    if !ws_out.unsupported {
+        state.workspace_sync_revision = ws_out.revision;
+        state.workspace_sync_known_ids = ws_out.known_ids;
+        state.workspace_sync_deleted_ids.clear();
+        let (removed_ids, _, _) = state.registry.replace_workspaces(ws_out.workspaces);
+        let state_dir = state_dir_for_path(state_path);
+        for removed_id in removed_ids {
+            remove_workspace_storage_dir(&state_dir, removed_id);
+        }
+    }
+    save_state_atomic(state_path, state).map_err(|e| format!("failed to save state: {e}"))
+}
+
+fn run_offline_sync_command(
+    state_path: &Path,
+    state: &mut crate::storage::PersistedBrowserState,
+    cmd: SyncCliCommand,
+) -> Result<(), String> {
+    match cmd {
+        SyncCliCommand::Status => {
+            print_admin_response(AdminResponse::ok(sync_status_json(state, false, false)))
+        }
+        SyncCliCommand::ClearUrl => {
+            state.url_clean_sync_url = None;
+            state.url_clean_sync_revision = 0;
+            state.reset_workspace_sync_state();
+            save_state_atomic(state_path, state)
+                .map_err(|e| format!("failed to save state: {e}"))?;
+            print_admin_response(AdminResponse::ok(sync_status_json(state, false, false)))
+        }
+        SyncCliCommand::SetUrl(raw_url) => {
+            let normalized = crate::url_clean_sync::normalize_url(&raw_url)?
+                .ok_or_else(|| "sync URL cannot be empty".to_owned())?;
+            if state.url_clean_sync_url.as_deref() != Some(normalized.as_str()) {
+                state.url_clean_sync_revision = 0;
+                state.reset_workspace_sync_state();
+                state.url_clean_sync_url = Some(normalized.clone());
+            }
+            save_state_atomic(state_path, state)
+                .map_err(|e| format!("failed to save state: {e}"))?;
+            match apply_offline_sync_once(state_path, state, &normalized) {
+                Ok(()) => {
+                    print_admin_response(AdminResponse::ok(sync_status_json(state, false, true)))
+                }
+                Err(sync_err) => {
+                    let mut payload = sync_status_json(state, false, false);
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("sync_error".to_owned(), json!(sync_err));
+                    }
+                    print_admin_response(AdminResponse::ok(payload))
+                }
+            }
+        }
+        SyncCliCommand::Now => {
+            let Some(base_url) = state.url_clean_sync_url.clone() else {
+                return Err("sync server URL is not configured".into());
+            };
+            apply_offline_sync_once(state_path, state, &base_url)?;
+            print_admin_response(AdminResponse::ok(sync_status_json(state, false, true)))
         }
     }
 }
@@ -3762,5 +4069,238 @@ mod tests {
         verify_clean_url_and_stdio_bridge(&bin, &mcp_url);
 
         daemon2.terminate_gracefully();
+    }
+
+    struct MockDualSync {
+        rules_rev: u64,
+        rules: Vec<crate::url_clean::UrlCleanRule>,
+        ws_rev: u64,
+        workspaces: Vec<crate::workspace_sync::SyncedWorkspace>,
+    }
+
+    fn read_dual_sync_http(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_len = 0usize;
+        let mut header_end = None;
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        let end = header_end?;
+        let req_head = String::from_utf8_lossy(&buf[..end]);
+        let mut parts = req_head
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        let method = parts.next()?.to_owned();
+        let path = parts.next()?.to_owned();
+        let body = buf[end..buf.len().min(end + content_len)].to_vec();
+        Some((method, path, body))
+    }
+
+    fn spawn_mock_dual_sync_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let state = Arc::new(Mutex::new(MockDualSync {
+            rules_rev: 0,
+            rules: Vec::new(),
+            ws_rev: 0,
+            workspaces: Vec::new(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sync server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let Some((method, path, body_bytes)) = read_dual_sync_http(&mut stream) else {
+                    continue;
+                };
+                let mut guard = state.lock().expect("lock dual sync state");
+                let (status_line, resp_body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v1/url-clean-rules") => (
+                        "200 OK",
+                        json!({
+                            "revision": guard.rules_rev,
+                            "updated_at": "2027-01-01T00:00:00Z",
+                            "rules": guard.rules,
+                        })
+                        .to_string(),
+                    ),
+                    ("PUT", "/api/v1/url-clean-rules") => {
+                        let payload: Value =
+                            serde_json::from_slice(&body_bytes).expect("valid rules PUT JSON");
+                        guard.rules_rev += 1;
+                        guard.rules = serde_json::from_value(payload["rules"].clone())
+                            .expect("valid rules array");
+                        (
+                            "200 OK",
+                            json!({
+                                "revision": guard.rules_rev,
+                                "updated_at": "2027-01-01T00:00:00Z",
+                                "rules": guard.rules,
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("GET", "/api/v1/workspaces") => (
+                        "200 OK",
+                        json!({
+                            "revision": guard.ws_rev,
+                            "updated_at": "2027-01-01T00:00:00Z",
+                            "workspaces": guard.workspaces,
+                        })
+                        .to_string(),
+                    ),
+                    ("PUT", "/api/v1/workspaces") => {
+                        let payload: Value =
+                            serde_json::from_slice(&body_bytes).expect("valid workspaces PUT JSON");
+                        guard.ws_rev += 1;
+                        guard.workspaces = serde_json::from_value(payload["workspaces"].clone())
+                            .expect("valid workspaces array");
+                        (
+                            "200 OK",
+                            json!({
+                                "revision": guard.ws_rev,
+                                "updated_at": "2027-01-01T00:00:00Z",
+                                "workspaces": guard.workspaces,
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), stop, srv)
+    }
+
+    #[test]
+    fn offline_sync_cli_round_trips_rules_and_workspaces_with_loopback_server() {
+        let (base_url, stop, srv) = spawn_mock_dual_sync_server();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_a = temp.path().join("dev-a.json");
+        let state_b = temp.path().join("dev-b.json");
+
+        assert!(
+            super::run_admin_cli(
+                &state_a,
+                crate::ui_state::AdminCliCommand::Sync(crate::ui_state::SyncCliCommand::Now),
+            )
+            .is_err(),
+            "sync now without configured URL must return an error"
+        );
+
+        super::run_admin_cli(
+            &state_a,
+            crate::ui_state::AdminCliCommand::Workspace(
+                crate::ui_state::WorkspaceCliCommand::Create {
+                    name: "SyncedWork".into(),
+                    preferred_folder: Some("Corp".into()),
+                },
+            ),
+        )
+        .expect("create workspace on dev A");
+        super::run_admin_cli(
+            &state_a,
+            crate::ui_state::AdminCliCommand::Sync(crate::ui_state::SyncCliCommand::SetUrl(
+                base_url.clone(),
+            )),
+        )
+        .expect("set-url on dev A");
+        let loaded_a = crate::storage::load_state(&state_a).expect("load dev A state");
+        assert_eq!(
+            loaded_a.url_clean_sync_url.as_deref(),
+            Some(base_url.as_str()),
+            "dev A persists normalized sync URL"
+        );
+        assert_eq!(
+            loaded_a.workspace_sync_revision, 1,
+            "dev A pushes workspaces to revision 1"
+        );
+        assert_eq!(
+            loaded_a.url_clean_sync_revision, 1,
+            "dev A pushes url clean rules to revision 1"
+        );
+
+        super::run_admin_cli(
+            &state_b,
+            crate::ui_state::AdminCliCommand::Sync(crate::ui_state::SyncCliCommand::SetUrl(
+                base_url,
+            )),
+        )
+        .expect("set-url on dev B");
+        let loaded_b = crate::storage::load_state(&state_b).expect("load dev B state");
+        assert_eq!(
+            loaded_b.registry.workspaces().len(),
+            2,
+            "dev B pulls both Default and SyncedWork from server"
+        );
+        assert!(
+            loaded_b
+                .registry
+                .workspaces()
+                .iter()
+                .any(|w| w.name() == "SyncedWork" && w.preferred_vault_folder() == Some("Corp")),
+            "dev B receives SyncedWork with preferred_vault_folder"
+        );
+
+        super::run_admin_cli(
+            &state_b,
+            crate::ui_state::AdminCliCommand::Sync(crate::ui_state::SyncCliCommand::ClearUrl),
+        )
+        .expect("clear-url on dev B");
+        let cleared_b = crate::storage::load_state(&state_b).expect("load cleared dev B");
+        assert_eq!(
+            cleared_b.url_clean_sync_url, None,
+            "clear-url resets sync URL to None"
+        );
+        assert_eq!(
+            cleared_b.workspace_sync_revision, 0,
+            "clear-url resets workspace_sync_revision to 0"
+        );
+        assert!(
+            cleared_b.workspace_sync_known_ids.is_empty(),
+            "clear-url clears workspace_sync_known_ids"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }

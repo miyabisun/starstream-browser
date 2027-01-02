@@ -673,6 +673,7 @@ pub fn run_native_app(
     };
 
     let mut controller = AppController::load_from_disk(state_path, sys_app);
+    controller.start_workspace_sync(false);
     if !background
         || std::env::var_os("STARSTREAM_KEYCHAIN_SERVICE").is_some()
         || std::env::var_os("STARSTREAM_KEYCHAIN_FILE").is_some_and(|file| !file.is_empty())
@@ -2791,7 +2792,14 @@ pub(crate) fn wake_clean_sync() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ss_rust_clean_ready() {
-    execute_effects(with_controller_mut(AppController::finish_clean_sync).unwrap_or_default());
+    execute_effects(
+        with_controller_mut(|c| {
+            let mut effects = c.finish_clean_sync();
+            effects.extend(c.finish_workspace_sync());
+            effects
+        })
+        .unwrap_or_default(),
+    );
 }
 
 pub(crate) fn wake_url_share() {
@@ -2889,7 +2897,13 @@ pub extern "C" fn ss_rust_clean_action(action: *const c_char, value: *const c_ch
     let text = if action == "preview" {
         with_controller(|c| c.preview_url(value)).unwrap_or_default()
     } else {
-        match with_controller_mut(|c| c.clean_action(action, value)) {
+        match with_controller_mut(|c| {
+            let effects = c.clean_action(action, value)?;
+            if matches!(action, "connect" | "pull") {
+                c.start_workspace_sync(false);
+            }
+            Ok::<_, String>(effects)
+        }) {
             Some(Ok(effects)) => {
                 execute_effects(effects);
                 return std::ptr::null_mut();
