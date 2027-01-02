@@ -167,6 +167,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             "release-assets/$APP_ARCHIVE" \
             "release-assets/$APP_ARCHIVE.sha256" \
             "release-assets/$CORE_ASSET" \
