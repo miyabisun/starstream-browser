@@ -1770,7 +1770,7 @@ static BOOL ssWindowHasActiveModalSheet(NSWindow *win);
 }
 @end
 
-// --- Transient Floating Status Pill inside WebView top-right (0 extra chrome height) ---
+// --- Transient Floating Status Pill inside WebView bottom-right (0 extra chrome height) ---
 @interface SSToastBannerView : NSView
 @property (nonatomic, copy) NSString *message;
 @property (nonatomic, copy) NSString *tone;
@@ -3366,13 +3366,20 @@ static void ssPresentWindow(NSWindow *window) {
     CGFloat titleW = MAX(80.0, rightX - titleX);
     self.titleLabel.stringValue = [NSString stringWithFormat:@"遠隔ログイン代行 — %@", wsName];
     self.titleLabel.textColor = p.onSurface;
-    if (reason.length > 0 && titleW > 220.0) {
-        CGFloat wsW = MIN(220.0, titleW * 0.55);
+    self.titleLabel.toolTip = reason;
+    CGFloat naturalTitleW = ceil([self.titleLabel.attributedStringValue size].width) + 6.0;
+    CGFloat wsW = MIN(titleW, naturalTitleW);
+    CGFloat naturalReasonW = reason.length > 0
+        ? ceil([reason sizeWithAttributes:@{NSFontAttributeName: self.reasonLabel.font}].width) + 6.0
+        : 0.0;
+    BOOL reasonOnTopRow = (reason.length > 0 && (titleW - wsW - 10.0) >= naturalReasonW);
+    if (reasonOnTopRow) {
         self.titleLabel.frame = NSMakeRect(titleX, 10.0, wsW, 20.0);
         self.reasonLabel.hidden = NO;
         self.reasonLabel.stringValue = reason;
+        self.reasonLabel.toolTip = reason;
         self.reasonLabel.textColor = p.muted;
-        self.reasonLabel.frame = NSMakeRect(titleX + wsW + 8.0, 12.0, MAX(40.0, titleW - wsW - 8.0), 16.0);
+        self.reasonLabel.frame = NSMakeRect(titleX + wsW + 10.0, 12.0, titleW - wsW - 10.0, 16.0);
     } else {
         self.titleLabel.frame = NSMakeRect(titleX, 10.0, titleW, 20.0);
         self.reasonLabel.hidden = YES;
@@ -3391,7 +3398,7 @@ static void ssPresentWindow(NSWindow *window) {
     NSArray<NSDictionary *> *tabs = [pane[@"tabs"] isKindOfClass:NSArray.class] ? pane[@"tabs"] : @[];
     CGFloat urlRight = width - pad;
     if (tabs.count > 1) {
-        CGFloat popW = MIN(220.0, width * 0.30);
+        CGFloat popW = MIN(220.0, MAX(148.0, floor(width * 0.25)));
         self.tabPopup.hidden = NO;
         self.tabPopup.frame = NSMakeRect(urlRight - popW, 41.0, popW, 24.0);
         urlRight -= popW + 8.0;
@@ -3418,8 +3425,28 @@ static void ssPresentWindow(NSWindow *window) {
     self.urlPill.fillColor = p.surfaceSunken;
     self.urlPill.boxBorderColor = p.borderSubtle;
     self.urlLabel.frame = NSMakeRect(8.0, 4.0, MAX(40.0, NSWidth(self.urlPill.frame) - 16.0), 16.0);
-    self.urlLabel.stringValue = urlStr;
+    self.urlLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
     self.urlLabel.textColor = p.muted;
+    if (!reasonOnTopRow && reason.length > 0) {
+        NSString *combined = [NSString stringWithFormat:@"%@  ·  %@", urlStr, reason];
+        self.urlLabel.stringValue = combined;
+        NSMutableParagraphStyle *urlPara = [[NSMutableParagraphStyle alloc] init];
+        urlPara.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableAttributedString *urlAttr = [[NSMutableAttributedString alloc]
+            initWithString:combined
+                attributes:@{
+                    NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular],
+                    NSForegroundColorAttributeName: p.muted,
+                    NSParagraphStyleAttributeName: urlPara,
+                }];
+        [urlAttr addAttribute:NSFontAttributeName
+                        value:[NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular]
+                        range:NSMakeRange(0, urlStr.length)];
+        self.urlLabel.attributedStringValue = urlAttr;
+    } else {
+        self.urlLabel.stringValue = urlStr;
+    }
+    self.urlLabel.toolTip = self.urlLabel.stringValue;
 
     CGFloat curY = headerH;
 
@@ -7677,9 +7704,11 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     CGFloat toastW = MIN(MAX(180.0, textW + 48.0), MAX(180.0, webRect.size.width - 24.0));
     CGFloat toastH = 34.0;
     CGFloat toastX = MAX(webRect.origin.x + 12.0, NSMaxX(webRect) - toastW - 14.0);
-    CGFloat toastY = webRect.origin.y + 12.0;
+    CGFloat toastY = MAX(webRect.origin.y + 12.0, NSMaxY(webRect) - toastH - 14.0);
     if (self.remoteLoginPane && !self.remoteLoginPane.hidden) {
-        toastY = NSMinY(self.remoteLoginPane.frame) + NSMinY(self.remoteLoginPane.screenView.frame) + 12.0;
+        CGFloat screenBottom = NSMinY(self.remoteLoginPane.frame) + NSMaxY(self.remoteLoginPane.screenView.frame);
+        CGFloat screenTop = NSMinY(self.remoteLoginPane.frame) + NSMinY(self.remoteLoginPane.screenView.frame);
+        toastY = MAX(screenTop + 12.0, screenBottom - toastH - 12.0);
     }
     self.toastView.frame = NSMakeRect(
         toastX,
