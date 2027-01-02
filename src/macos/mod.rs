@@ -679,6 +679,7 @@ pub fn run_native_app(
 
     let mut controller = AppController::load_from_disk(state_path, sys_app);
     controller.start_workspace_sync(false);
+    let _ = controller.poll_remote_login_sessions();
     if !background
         || std::env::var_os("STARSTREAM_KEYCHAIN_SERVICE").is_some()
         || std::env::var_os("STARSTREAM_KEYCHAIN_FILE").is_some_and(|file| !file.is_empty())
@@ -1371,6 +1372,7 @@ pub extern "C" fn ss_rust_on_toolbar_action(win_id: u64, action_code: u32) {
         10 => ctrl.close_settings_pane(wid),
         13 => ctrl.lock_vault(Some(wid)),
         14 => ctrl.request_set_default_browser(wid),
+        17 => ctrl.trigger_remote_login_bell(wid),
         8 => ctrl.open_new_tab(wid, None),
         9 => ctrl.clear_window_notice(wid),
         _ => Vec::new(),
@@ -2801,10 +2803,294 @@ pub extern "C" fn ss_rust_clean_ready() {
         with_controller_mut(|c| {
             let mut effects = c.finish_clean_sync();
             effects.extend(c.finish_workspace_sync());
+            effects.extend(c.finish_remote_login_viewer_events());
             effects
         })
         .unwrap_or_default(),
     );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_poll_remote_login_sessions() {
+    let _ = with_controller_mut(AppController::poll_remote_login_sessions);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_open(win_id: u64, session_id: *const c_char) {
+    let Some(sid) = cstr_to_str(session_id) else {
+        return;
+    };
+    let effects = with_controller_mut(|c| c.open_remote_login_session(WindowId(win_id), sid))
+        .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_close(win_id: u64) {
+    let effects =
+        with_controller_mut(|c| c.close_remote_login_pane(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_complete(win_id: u64) {
+    let effects =
+        with_controller_mut(|c| c.complete_remote_login_pane(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_cancel(win_id: u64) {
+    let effects =
+        with_controller_mut(|c| c.cancel_remote_login_pane(WindowId(win_id))).unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_click(
+    win_id: u64,
+    local_x: f64,
+    local_y: f64,
+    container_w: f64,
+    container_h: f64,
+    button_code: u32,
+) {
+    let wid = WindowId(win_id);
+    let button = match button_code {
+        1 => crate::remote_login::MouseButton::Middle,
+        2 => crate::remote_login::MouseButton::Right,
+        _ => crate::remote_login::MouseButton::Left,
+    };
+    let effects = with_controller_mut(|c| {
+        let Some(vm) = c.build_window_view_model(wid, 1280.0, 800.0) else {
+            return Vec::new();
+        };
+        let Some(pane) = vm.remote_login_pane else {
+            return Vec::new();
+        };
+        let Some((x, y)) = crate::remote_login_viewer::map_view_point_to_remote(
+            local_x,
+            local_y,
+            container_w,
+            container_h,
+            pane.viewport_width,
+            pane.viewport_height,
+        ) else {
+            return Vec::new();
+        };
+        c.send_remote_login_input(
+            wid,
+            crate::remote_login::RemoteInputAction::Click { x, y, button },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_wheel(
+    win_id: u64,
+    local_x: f64,
+    local_y: f64,
+    container_w: f64,
+    container_h: f64,
+    delta_x: f64,
+    delta_y: f64,
+) {
+    let wid = WindowId(win_id);
+    let effects = with_controller_mut(|c| {
+        let Some(vm) = c.build_window_view_model(wid, 1280.0, 800.0) else {
+            return Vec::new();
+        };
+        let Some(pane) = vm.remote_login_pane else {
+            return Vec::new();
+        };
+        let Some((x, y)) = crate::remote_login_viewer::map_view_point_to_remote(
+            local_x,
+            local_y,
+            container_w,
+            container_h,
+            pane.viewport_width,
+            pane.viewport_height,
+        ) else {
+            return Vec::new();
+        };
+        c.send_remote_login_input(
+            wid,
+            crate::remote_login::RemoteInputAction::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_key(
+    win_id: u64,
+    key: *const c_char,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) {
+    let Some(key_str) = cstr_to_str(key) else {
+        return;
+    };
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::Key {
+                key: key_str.to_owned(),
+                shift,
+                ctrl,
+                alt,
+                meta,
+            },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_insert_text(win_id: u64, text: *const c_char, submit: bool) {
+    let Some(raw) = cstr_to_str(text) else {
+        return;
+    };
+    if raw.is_empty() {
+        return;
+    }
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::InsertText {
+                text: raw.to_owned(),
+                submit,
+            },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_navigate(win_id: u64, nav_code: u32) {
+    let action = match nav_code {
+        0 => crate::remote_login::NavigateAction::Back,
+        1 => crate::remote_login::NavigateAction::Forward,
+        _ => crate::remote_login::NavigateAction::Reload,
+    };
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::NavigateAction { action },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_switch_tab(win_id: u64, tab_id: *const c_char) {
+    let Some(tid) = cstr_to_str(tab_id) else {
+        return;
+    };
+    let effects = with_controller_mut(|c| {
+        c.send_remote_login_input(
+            WindowId(win_id),
+            crate::remote_login::RemoteInputAction::SwitchTab {
+                tab_id: tid.to_owned(),
+            },
+        )
+    })
+    .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_select_vault_candidate(
+    win_id: u64,
+    cipher_id: *const c_char,
+) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|c| c.select_remote_login_vault_candidate(WindowId(win_id), cid))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_rust_remote_login_send_vault_field(
+    win_id: u64,
+    cipher_id: *const c_char,
+    field_code: u32,
+) {
+    let Some(cid) = cstr_to_str(cipher_id) else {
+        return;
+    };
+    let Some(field) = VaultCopyField::from_code(field_code) else {
+        return;
+    };
+    let effects =
+        with_controller_mut(|c| c.send_remote_login_vault_field(WindowId(win_id), cid, field))
+            .unwrap_or_default();
+    execute_effects(effects);
+}
+
+/// Copies the latest remote login PNG frame for `win_id` into a heap buffer.
+///
+/// # Safety
+/// `out_len` must be a valid, writable pointer to a `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_copy_remote_login_frame_png(
+    win_id: u64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let copied = with_controller(|c| {
+        c.remote_login_frame_png(WindowId(win_id))
+            .map(<[u8]>::to_vec)
+    })
+    .flatten();
+    let Some(bytes) = copied else {
+        // SAFETY: `out_len` is non-null per check above and caller provides a valid pointer.
+        unsafe {
+            *out_len = 0;
+        }
+        return std::ptr::null_mut();
+    };
+    let boxed = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed).cast::<u8>();
+    // SAFETY: `out_len` is non-null per check above and caller provides a valid pointer.
+    unsafe {
+        *out_len = len;
+    }
+    ptr
+}
+
+/// Frees a buffer returned by `ss_rust_copy_remote_login_frame_png`.
+///
+/// # Safety
+/// `ptr` and `len` must originate from `ss_rust_copy_remote_login_frame_png` and be freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ss_rust_free_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `ptr` and `len` were returned by `ss_rust_copy_remote_login_frame_png` via `Box::into_raw`.
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+    }
 }
 
 pub(crate) fn wake_url_share() {
@@ -2997,6 +3283,37 @@ impl RemoteLoginHost for MacosRemoteLoginHost {
         })
         .map(|_| ())
     }
+
+    fn on_session_started(&self, session_id: &str, workspace_id: Uuid) {
+        if let Ok(mut queue) = MCP_REQUEST_QUEUE.lock() {
+            queue.push_back(McpRequest::RemoteLoginHostedStarted {
+                session_id: session_id.to_owned(),
+                workspace_id,
+            });
+        }
+        // SAFETY: `ss_macos_dispatch_mcp_tick` is thread-safe and posts to `dispatch_get_main_queue()`.
+        unsafe {
+            ss_macos_dispatch_mcp_tick();
+        }
+    }
+
+    fn on_session_finished(
+        &self,
+        session_id: &str,
+        _workspace_id: Uuid,
+        status: crate::remote_login::SessionStatus,
+    ) {
+        if let Ok(mut queue) = MCP_REQUEST_QUEUE.lock() {
+            queue.push_back(McpRequest::RemoteLoginHostedFinished {
+                session_id: session_id.to_owned(),
+                completed: status == crate::remote_login::SessionStatus::Completed,
+            });
+        }
+        // SAFETY: `ss_macos_dispatch_mcp_tick` is thread-safe and posts to `dispatch_get_main_queue()`.
+        unsafe {
+            ss_macos_dispatch_mcp_tick();
+        }
+    }
 }
 
 /// Thread-safe `McpBrowserBackend` dispatching requests onto the macOS `AppKit` main queue.
@@ -3022,6 +3339,14 @@ enum McpRequest {
         name: String,
         preferred_vault_folder: Option<String>,
         tx: SyncSender<Result<McpWorkspaceInfo, McpBackendError>>,
+    },
+    RemoteLoginHostedStarted {
+        session_id: String,
+        workspace_id: Uuid,
+    },
+    RemoteLoginHostedFinished {
+        session_id: String,
+        completed: bool,
     },
     TabList {
         workspace_id: Option<Uuid>,
@@ -4048,6 +4373,24 @@ fn handle_mcp_page_and_vault_request(req: McpRequest) {
         McpRequest::RemoteLoginPageSnapshot { workspace_id, tx } => {
             handle_mcp_remote_login_snapshot(workspace_id, &tx);
         }
+        McpRequest::RemoteLoginHostedStarted {
+            session_id,
+            workspace_id,
+        } => {
+            with_controller_mut(|ctrl| {
+                ctrl.register_hosted_remote_login_session(&session_id, workspace_id);
+            });
+        }
+        McpRequest::RemoteLoginHostedFinished {
+            session_id,
+            completed,
+        } => {
+            let fx = with_controller_mut(|ctrl| {
+                ctrl.unregister_hosted_remote_login_session(&session_id, completed)
+            })
+            .unwrap_or_default();
+            execute_effects(fx);
+        }
         _ => {}
     }
 }
@@ -4240,7 +4583,11 @@ pub extern "C" fn ss_rust_process_mcp_queue() {
             | McpRequest::ListLoginCandidates { .. }
             | McpRequest::AutofillLogin { .. }
             | McpRequest::SyncServerUrl(_)
-            | McpRequest::RemoteLoginPageSnapshot { .. } => handle_mcp_page_and_vault_request(req),
+            | McpRequest::RemoteLoginPageSnapshot { .. }
+            | McpRequest::RemoteLoginHostedStarted { .. }
+            | McpRequest::RemoteLoginHostedFinished { .. } => {
+                handle_mcp_page_and_vault_request(req);
+            }
         }
     }
 }

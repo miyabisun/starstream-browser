@@ -52,6 +52,7 @@ pub enum ActiveOverlay {
     VaultUnlockSheet,
     VaultManageSheet,
     VaultCandidatePopover,
+    RemoteLoginPopover,
 }
 
 /// Active view mode inside `VaultManageSheet` (single-slot switching).
@@ -118,6 +119,15 @@ pub struct VaultToolbarControl {
     pub accessibility_label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLoginToolbarControl {
+    pub tier: ButtonTier,
+    pub pending_count: usize,
+    pub badge: Option<String>,
+    pub tooltip: String,
+    pub accessibility_label: String,
+}
+
 /// Axis-aligned rectangle in top-left logical window coordinates (`isFlipped = true`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectF {
@@ -173,6 +183,7 @@ pub struct ChromeLayout {
     pub address_copy_button: RectF,
     pub address_share_button: Option<RectF>,
     pub vault_button: RectF,
+    pub remote_login_button: RectF,
     pub downloads_button: RectF,
     pub hamburger_button: RectF,
     pub workspace_select_button: RectF,
@@ -361,6 +372,42 @@ pub fn resolve_vault_toolbar_control(
     }
 }
 
+pub fn resolve_remote_login_toolbar_control(
+    sync_configured: bool,
+    pending_count: usize,
+) -> RemoteLoginToolbarControl {
+    let count = if sync_configured { pending_count } else { 0 };
+    let (tier, tooltip) = if !sync_configured {
+        (
+            ButtonTier::Quiet,
+            "遠隔ログイン依頼（同期サーバー未設定）".to_owned(),
+        )
+    } else if count == 0 {
+        (
+            ButtonTier::Quiet,
+            "遠隔ログイン依頼（待機 0 件）".to_owned(),
+        )
+    } else {
+        (
+            ButtonTier::Secondary,
+            format!("遠隔ログイン依頼（待機 {count} 件）"),
+        )
+    };
+    RemoteLoginToolbarControl {
+        tier,
+        pending_count: count,
+        badge: (count > 0).then(|| {
+            if count > 9 {
+                "9+".into()
+            } else {
+                count.to_string()
+            }
+        }),
+        accessibility_label: tooltip.clone(),
+        tooltip,
+    }
+}
+
 struct SidebarEntriesGeometry {
     content_height: f64,
     pinned_divider_rect: Option<RectF>,
@@ -382,6 +429,7 @@ impl ChromeLayout {
         Self::compute_with_options(window_width, window_height, entries, false)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn compute_with_options(
         window_width: f64,
         window_height: f64,
@@ -419,8 +467,14 @@ impl ChromeLayout {
             nav_size,
             nav_size,
         );
-        let vault_button = RectF::new(
+        let remote_login_button = RectF::new(
             downloads_button.x - nav_gap - nav_size,
+            ctrl_y,
+            nav_size,
+            nav_size,
+        );
+        let vault_button = RectF::new(
+            remote_login_button.x - nav_gap - nav_size,
             ctrl_y,
             nav_size,
             nav_size,
@@ -482,6 +536,7 @@ impl ChromeLayout {
             address_copy_button,
             address_share_button,
             vault_button,
+            remote_login_button,
             downloads_button,
             hamburger_button,
             workspace_select_button,
@@ -1690,6 +1745,7 @@ mod tests {
             layout.address_go_button,
             layout.address_copy_button,
             layout.vault_button,
+            layout.remote_login_button,
             layout.downloads_button,
             layout.hamburger_button,
         ] {
@@ -1711,12 +1767,13 @@ mod tests {
             ),
             "WebView occupies right pane x=sidebar_w..w, y=44..h"
         );
-        assert!(layout.vault_button.right() < layout.downloads_button.x);
+        assert!(layout.vault_button.right() < layout.remote_login_button.x);
+        assert!(layout.remote_login_button.right() < layout.downloads_button.x);
         assert!(layout.downloads_button.right() < layout.hamburger_button.x);
         for (offset, left, right) in [
             (8.0, layout.back_button, layout.hamburger_button),
             (42.0, layout.forward_button, layout.downloads_button),
-            (76.0, layout.reload_stop_button, layout.vault_button),
+            (76.0, layout.reload_stop_button, layout.remote_login_button),
         ] {
             assert_eq!(
                 left,
@@ -1724,6 +1781,10 @@ mod tests {
             );
             assert_eq!(right, RectF::new(w - offset - 30.0, 7.0, 30.0, 30.0));
         }
+        assert_eq!(
+            layout.vault_button,
+            RectF::new(w - 110.0 - 30.0, 7.0, 30.0, 30.0)
+        );
         assert_eq!(
             layout.address_bar.x,
             layout.reload_stop_button.right() + 8.0
@@ -1737,7 +1798,7 @@ mod tests {
             layout.address_copy_button.right() + 8.,
             layout.vault_button.x
         );
-        assert!(layout.address_bar.width >= 316.0);
+        assert!(layout.address_bar.width >= 282.0);
     }
 
     #[test]
@@ -1755,7 +1816,7 @@ mod tests {
                 "share button must be absent when disabled"
             );
             if (w - MIN_WINDOW_WIDTH).abs() < f64::EPSILON {
-                assert_eq!(layout.address_bar.width, 316.0);
+                assert_eq!(layout.address_bar.width, 282.0);
             }
             assert_toolbar_and_sidebar_invariants(&layout, w, h, expected_sidebar_w);
             assert!(
@@ -1784,8 +1845,8 @@ mod tests {
     fn toolbar_absorbs_optional_share_button_into_address_bar_width() {
         let entries = [SidebarEntrySpec::UnpinnedTab];
         for (w, h, expected_addr_w_without, expected_addr_w_with) in [
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 316.0, 282.0),
-            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 760.0, 726.0),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 282.0, 248.0),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 726.0, 692.0),
         ] {
             let without = ChromeLayout::compute_with_options(w, h, &entries, false);
             let with = ChromeLayout::compute_with_options(w, h, &entries, true);
@@ -1803,7 +1864,7 @@ mod tests {
                 .expect("share button present when endpoint configured");
             assert_eq!(
                 share,
-                RectF::new(w - 144.0, 7.0, 30.0, 30.0),
+                RectF::new(w - 178.0, 7.0, 30.0, 30.0),
                 "share button occupies 30x30 slot 8px left of vault at {w}x{h}"
             );
             assert_eq!(
@@ -2688,6 +2749,42 @@ mod tests {
         assert!(
             cli_usage_text().contains("sync <status|set-url|clear-url|now>"),
             "usage text documents sync subcommands"
+        );
+    }
+
+    #[test]
+    fn resolves_remote_login_bell_toolbar_control_tiers_and_badges() {
+        let unset = resolve_remote_login_toolbar_control(false, 3);
+        assert_eq!(
+            unset.tier,
+            ButtonTier::Quiet,
+            "unconfigured sync stays quiet"
+        );
+        assert_eq!(unset.badge, None, "unconfigured sync has no badge");
+        assert_eq!(unset.pending_count, 0, "unconfigured pending count is 0");
+
+        let zero = resolve_remote_login_toolbar_control(true, 0);
+        assert_eq!(zero.tier, ButtonTier::Quiet, "zero pending stays quiet");
+        assert_eq!(zero.badge, None, "zero pending has no badge");
+
+        let one = resolve_remote_login_toolbar_control(true, 1);
+        assert_eq!(one.tier, ButtonTier::Secondary, "pending >= 1 is secondary");
+        assert_eq!(one.badge.as_deref(), Some("1"), "badge shows exact count");
+
+        let many = resolve_remote_login_toolbar_control(true, 12);
+        assert_eq!(
+            many.tier,
+            ButtonTier::Secondary,
+            "pending >= 10 is secondary"
+        );
+        assert_eq!(
+            many.badge.as_deref(),
+            Some("9+"),
+            "badge caps at 9+ when >= 10"
+        );
+        assert!(
+            many.tooltip.contains("12"),
+            "tooltip keeps exact count for accessibility"
         );
     }
 }

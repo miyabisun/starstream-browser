@@ -1077,6 +1077,13 @@ fn handle_mock_web_connection(
         }
         return;
     }
+    if raw_target == "/api/v1/workspaces" || raw_target.starts_with("/api/v1/remote-login/") {
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     if req_line.starts_with("POST ")
         && (raw_target == "/api/inbox" || raw_target.starts_with("/api/inbox?"))
     {
@@ -3356,16 +3363,16 @@ fn verify_chrome(
     let (min_addr_w, expected_go, expected_copy, share_ok) =
         if let Some(share_rect) = vm.address_actions.address_share_rect {
             (
-                282.0,
+                248.0,
+                RectF::new(width - 246., 7., 30., 30.),
                 RectF::new(width - 212., 7., 30., 30.),
-                RectF::new(width - 178., 7., 30., 30.),
-                share_rect == RectF::new(width - 144., 7., 30., 30.).into(),
+                share_rect == RectF::new(width - 178., 7., 30., 30.).into(),
             )
         } else {
             (
-                316.0,
+                282.0,
+                RectF::new(width - 212., 7., 30., 30.),
                 RectF::new(width - 178., 7., 30., 30.),
-                RectF::new(width - 144., 7., 30., 30.),
                 true,
             )
         };
@@ -3381,7 +3388,8 @@ fn verify_chrome(
         || (vm.address_rect.x + vm.address_rect.width + 4. - vm.address_actions.address_go_rect.x)
             .abs()
             > f64::EPSILON
-        || vm.vault_rect.x + vm.vault_rect.width >= vm.downloads_rect.x
+        || vm.vault_rect.x + vm.vault_rect.width >= vm.remote_login_rect.x
+        || vm.remote_login_rect.x + vm.remote_login_rect.width >= vm.downloads_rect.x
         || vm.downloads_rect.x + vm.downloads_rect.width >= vm.hamburger_rect.x
         || vm.downloads_rect != RectF::new(width - 72.0, 7.0, 30.0, 30.0).into()
     {
@@ -9770,6 +9778,287 @@ fn verify_macos_remote_login_relay(
     run_res
 }
 
+fn build_smoke_remote_login_mock_png() -> Vec<u8> {
+    let width = 640u32;
+    let height = 400u32;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for py in 0..height {
+        for px in 0..width {
+            let idx = ((py * width + px) * 4) as usize;
+            let in_card = (160..480).contains(&px) && (70..330).contains(&py);
+            let in_btn = (200..440).contains(&px) && (250..290).contains(&py);
+            let in_input =
+                (200..440).contains(&px) && ((135..170).contains(&py) || (188..223).contains(&py));
+            let (red, green, blue) = if in_btn {
+                (122, 165, 216)
+            } else if in_input {
+                (14, 16, 18)
+            } else if in_card {
+                (34, 38, 42)
+            } else {
+                (22, 25, 29)
+            };
+            pixels[idx] = red;
+            pixels[idx + 1] = green;
+            pixels[idx + 2] = blue;
+            pixels[idx + 3] = 255;
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("smoke remote png header");
+        writer
+            .write_image_data(&pixels)
+            .expect("smoke remote png data");
+    }
+    out
+}
+
+fn capture_remote_login_matrix(w: WindowId, env: &mut SmokeEnv, tag: &str) -> Result<(), String> {
+    for (theme_code, name) in [(0, "sumi"), (1, "yuki")] {
+        super::ss_rust_on_menu_theme(theme_code);
+        for (width, height, suffix) in [
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, "1280x800"),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "800x560"),
+        ] {
+            // SAFETY: Main-thread resize of background smoke window.
+            unsafe {
+                ss_macos_window_set_content_size(w.0, width, height);
+            }
+            sync_window_ui_now(w);
+            pump_ms(80);
+            capture_png(w, env, &format!("{name}-{tag}-{suffix}.png"))?;
+        }
+    }
+    super::ss_rust_on_menu_theme(0);
+    // SAFETY: Restore default dimensions after matrix capture.
+    unsafe {
+        ss_macos_window_set_content_size(w.0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    sync_window_ui_now(w);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_macos_remote_login_bell_and_inapp_pane(
+    w: WindowId,
+    env: &mut SmokeEnv,
+) -> Result<(), String> {
+    let login_url = format!("{}/login", env.origin_a);
+    let mock_png = build_smoke_remote_login_mock_png();
+    let inputs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let status_cell: Arc<Mutex<String>> = Arc::new(Mutex::new("active".to_owned()));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to bind bell smoke sync server: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("bell smoke local addr: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let inputs_bg = Arc::clone(&inputs);
+    let status_bg = Arc::clone(&status_cell);
+    let url_bg = login_url.clone();
+    let png_bg = mock_png;
+
+    let server_handle = thread::spawn(move || {
+        let tab1 = Uuid::new_v4().to_string();
+        let tab2 = Uuid::new_v4().to_string();
+        let ws_id = Uuid::new_v4().to_string();
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let Some(parts) = read_smoke_http_parts(&mut stream) else {
+                continue;
+            };
+            let path = parts
+                .target
+                .split_once('?')
+                .map_or(parts.target.as_str(), |(p, _)| p);
+            let method = parts.method.as_str();
+            if method == "GET" && path == "/api/v1/remote-login/sessions/smoke-bell-1/frame" {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png_bg.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&png_bg);
+                continue;
+            }
+            let summary = || {
+                let st = status_bg.lock().expect("bell status lock").clone();
+                serde_json::json!({
+                    "session_id": "smoke-bell-1",
+                    "status": st,
+                    "workspace_id": ws_id,
+                    "workspace_name": "Linux Dev",
+                    "tab_id": tab1,
+                    "url": url_bg,
+                    "title": "Sign in",
+                    "reason": "Passkey / 2FA verification",
+                    "viewport_width": 640,
+                    "viewport_height": 400,
+                    "tabs": [
+                        { "id": tab1, "url": url_bg, "title": "Sign in", "is_active": true },
+                        { "id": tab2, "url": "https://oauth.example.test/authorize", "title": "OAuth Popup", "is_active": false }
+                    ],
+                    "frame_seq": 1,
+                    "has_frame": true,
+                    "viewer_connected": true,
+                    "created_at": "2027-01-01T00:00:00Z",
+                    "expires_at": "2027-01-01T00:15:00Z"
+                })
+            };
+            let (status_line, resp_body) = match (method, path) {
+                ("GET", "/api/v1/remote-login/sessions") => {
+                    let s = summary();
+                    let list = if s["status"] == "active" {
+                        vec![s]
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({ "sessions": list }).to_string(),
+                    )
+                }
+                ("GET", "/api/v1/remote-login/sessions/smoke-bell-1") => {
+                    ("200 OK", summary().to_string())
+                }
+                ("POST", "/api/v1/remote-login/sessions/smoke-bell-1/input") => {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&parts.body) {
+                        inputs_bg.lock().expect("bell inputs lock").push(val);
+                    }
+                    let seq = inputs_bg.lock().expect("bell inputs lock").len() as u64;
+                    (
+                        "200 OK",
+                        serde_json::json!({ "seq": seq, "status": "active" }).to_string(),
+                    )
+                }
+                ("POST", "/api/v1/remote-login/sessions/smoke-bell-1/complete") => {
+                    "completed".clone_into(&mut status_bg.lock().expect("bell status lock"));
+                    ("200 OK", summary().to_string())
+                }
+                _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let prev_sync_url = with_controller_mut(|c| {
+        let prev = c.persisted().url_clean_sync_url.clone();
+        c.set_sync_url_for_admin(Some(format!("http://{addr}")))
+            .map(|()| prev)
+    })
+    .ok_or("controller missing for bell smoke")??;
+
+    let verify_res = (|| -> Result<(), String> {
+        super::ss_rust_poll_remote_login_sessions();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_ms(40);
+            let pending = with_controller(|c| {
+                c.build_window_view_model(w, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                    .map(|vm| (vm.remote_login.pending_count, vm.remote_login.badge))
+            })
+            .flatten();
+            if matches!(pending, Some((1, Some(ref b))) if b == "1") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("bell badge did not appear in time: {pending:?}"));
+            }
+        }
+        capture_remote_login_matrix(w, env, "bell-badge")?;
+
+        // Click bell -> opens in-app remote login pane directly because pending == 1.
+        super::ss_rust_on_toolbar_action(w.0, 17);
+        let frame_deadline = Instant::now() + Duration::from_secs(5);
+        let selected_cipher = loop {
+            pump_ms(40);
+            let pane_info = with_controller(|c| {
+                c.build_window_view_model(w, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                    .and_then(|vm| vm.remote_login_pane)
+                    .map(|p| (p.has_frame, p.complete_primary, p.selected_cipher_id))
+            })
+            .flatten();
+            if let Some((true, true, Some(cid))) = pane_info {
+                break cid;
+            }
+            if Instant::now() >= frame_deadline {
+                return Err(format!(
+                    "in-app remote login pane frame/vault did not become ready: {pane_info:?}"
+                ));
+            }
+        };
+        capture_remote_login_matrix(w, env, "remote-login-pane")?;
+
+        // Send direct click, direct text, and Bitwarden one-click username InsertText.
+        super::ss_rust_remote_login_click(w.0, 320.0, 200.0, 640.0, 400.0, 0);
+        let direct_text = CString::new("hello-direct").expect("cstr");
+        super::ss_rust_remote_login_insert_text(w.0, direct_text.as_ptr(), false);
+        let cid_cstr = CString::new(selected_cipher).expect("cstr");
+        super::ss_rust_remote_login_send_vault_field(w.0, cid_cstr.as_ptr(), 0);
+
+        let input_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_ms(40);
+            if inputs.lock().expect("bell inputs lock").len() >= 3 {
+                break;
+            }
+            if Instant::now() >= input_deadline {
+                return Err(format!(
+                    "expected >= 3 remote inputs, got {}",
+                    inputs.lock().expect("bell inputs lock").len()
+                ));
+            }
+        }
+
+        // Complete -> pane closes automatically and returns to normal tab view.
+        super::ss_rust_remote_login_complete(w.0);
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pump_ms(40);
+            let state = with_controller(|c| {
+                c.build_window_view_model(w, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                    .map(|vm| {
+                        (
+                            vm.remote_login_pane.is_none(),
+                            vm.remote_login.pending_count,
+                        )
+                    })
+            })
+            .flatten();
+            if state == Some((true, 0)) {
+                break;
+            }
+            if Instant::now() >= close_deadline {
+                return Err(format!(
+                    "remote login pane did not auto-close after complete: {state:?}"
+                ));
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = with_controller_mut(|c| {
+        let _ = c.close_remote_login_pane(w);
+        let _ = c.set_sync_url_for_admin(prev_sync_url);
+    });
+    stop.store(true, Ordering::Release);
+    let _ = server_handle.join();
+    verify_res
+}
+
 fn capture_mcp_settings_matrix(w: WindowId, env: &mut SmokeEnv) -> Result<(), String> {
     for (theme_code, name) in [(0, "sumi"), (1, "yuki")] {
         super::ss_rust_on_menu_theme(theme_code);
@@ -9831,6 +10120,7 @@ fn verify_macos_mcp_live_session(w: WindowId, env: &mut SmokeEnv) -> Result<(), 
     env.created_workspaces.push(mcp_ws_id);
 
     verify_macos_remote_login_relay(&base_url, &session_id, mcp_ws_id)?;
+    verify_macos_remote_login_bell_and_inapp_pane(w, env)?;
 
     // Verify settings UI for Bitwarden MCP folders & Workspace MCP allow toggle, and capture 4 PNGs.
     settings_probe(w, 1)?;

@@ -1,6 +1,10 @@
 //! Platform-independent multi-window browser controller, view-model builder, and effect planner.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,6 +17,11 @@ use crate::{
         format_generated_password_fill_notice, prepare_autofill_for_webview,
     },
     password_gen::{PasswordGeneratorOptions, generate_password},
+    remote_login::{RemoteInputAction, RemoteTabSummary, SessionStatus},
+    remote_login_viewer::{
+        RemoteLoginSessionSummary, ViewerActionKind, ViewerClient, ViewerWorkerEvent,
+        filter_pending_remote_sessions,
+    },
     storage::{
         PersistedBrowserState, PersistedWindowState, load_state_or_recover, save_state_atomic,
     },
@@ -23,8 +32,8 @@ use crate::{
     theme::{Rgba, SystemAppearance, ThemeMode, ThemePalette, ThemeVariant},
     ui_state::{
         ActiveOverlay, ButtonTier, ChromeLayout, RectF, ReloadStopSlot, ShortcutCommand,
-        SidebarEntrySpec, VaultCopyField, VaultManageMode, resolve_tab_index_for_shortcut,
-        resolve_vault_toolbar_control,
+        SidebarEntrySpec, VaultCopyField, VaultManageMode, resolve_remote_login_toolbar_control,
+        resolve_tab_index_for_shortcut, resolve_vault_toolbar_control,
     },
     url_input::{
         SearchEnginePreset, normalize_user_input_with_search, sanitize_external_http_url,
@@ -311,12 +320,21 @@ impl Drop for VaultManageSession {
     }
 }
 
+struct RemoteLoginPaneSession {
+    summary: RemoteLoginSessionSummary,
+    latest_frame_png: Option<Vec<u8>>,
+    selected_cipher_id: Option<String>,
+    busy: bool,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct WindowSession {
     live: Option<WindowLiveState>,
     window_rect: WindowRect,
     placement: WindowDisplayMeta,
     settings_open: bool,
+    remote_login_pane: Option<RemoteLoginPaneSession>,
     search_edit: SearchEdit,
     overlay: ActiveOverlay,
     workspace_sheet_focus_create: bool,
@@ -721,6 +739,57 @@ pub struct SettingsPaneViewModel {
     pub error: String,
 }
 
+/// Remote login handoff session summary displayed in the toolbar bell popover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLoginSessionItemViewModel {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tab_id: String,
+    pub url: String,
+    pub title: String,
+    pub reason: String,
+    pub expires_at: String,
+}
+
+/// Toolbar bell button status and pending remote login request list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLoginStatusViewModel {
+    pub sync_configured: bool,
+    pub pending_count: usize,
+    pub tier: String,
+    pub badge: Option<String>,
+    pub tooltip: String,
+    pub accessibility_label: String,
+    pub checking: bool,
+    pub error: Option<String>,
+    pub sessions: Vec<RemoteLoginSessionItemViewModel>,
+}
+
+/// Active in-app remote login handoff pane state rendered in place of the `WebView`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLoginPaneViewModel {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tab_id: String,
+    pub url: String,
+    pub title: String,
+    pub reason: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub frame_seq: u64,
+    pub has_frame: bool,
+    pub tabs: Vec<RemoteTabSummary>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub vault_unlocked: bool,
+    pub vault_candidates: Vec<VaultCandidateViewModel>,
+    pub selected_cipher_id: Option<String>,
+    pub complete_primary: bool,
+}
+
 /// Complete per-window UI snapshot consumed by the native `AppKit` presenter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowViewModel {
@@ -742,6 +811,7 @@ pub struct WindowViewModel {
     #[serde(flatten)]
     pub address_actions: AddressActions,
     pub vault_rect: SerializedRect,
+    pub remote_login_rect: SerializedRect,
     pub settings_open: bool,
     pub hamburger_update_highlight: bool,
     pub settings: SettingsPaneViewModel,
@@ -759,6 +829,8 @@ pub struct WindowViewModel {
     pub address_text: String,
     pub vault: VaultStatusViewModel,
     pub vault_manage: VaultManageViewModel,
+    pub remote_login: RemoteLoginStatusViewModel,
+    pub remote_login_pane: Option<RemoteLoginPaneViewModel>,
     pub active_overlay: String,
     pub workspace_sheet_focus_create: bool,
     pub pending_delete_workspace_id: Option<String>,
@@ -805,6 +877,13 @@ pub struct AppController {
     clean_sync: crate::url_clean_sync::Session,
     workspace_sync: crate::workspace_sync::Session,
     url_share: crate::url_share::Dispatcher,
+    remote_login_viewer: ViewerClient,
+    hosted_remote_login_sessions: HashMap<String, Uuid>,
+    remote_login_pending_sessions: Vec<RemoteLoginSessionSummary>,
+    remote_login_known_session_ids: HashSet<String>,
+    remote_login_checking: bool,
+    remote_login_error: Option<String>,
+    remote_login_active_window: Option<WindowId>,
     update: SettingsPaneViewModel,
     state_path: PathBuf,
     persisted: PersistedBrowserState,
@@ -979,6 +1058,13 @@ impl AppController {
             clean_sync,
             workspace_sync: crate::workspace_sync::Session::default(),
             url_share: crate::url_share::Dispatcher::default(),
+            remote_login_viewer: ViewerClient::new(),
+            hosted_remote_login_sessions: HashMap::new(),
+            remote_login_pending_sessions: Vec::new(),
+            remote_login_known_session_ids: HashSet::new(),
+            remote_login_checking: false,
+            remote_login_error: None,
+            remote_login_active_window: None,
             state_path,
             persisted: recovered.state,
             update: SettingsPaneViewModel::default(),
@@ -1007,6 +1093,13 @@ impl AppController {
             clean_sync: crate::url_clean_sync::Session::default(),
             workspace_sync: crate::workspace_sync::Session::default(),
             url_share: crate::url_share::Dispatcher::default(),
+            remote_login_viewer: ViewerClient::new(),
+            hosted_remote_login_sessions: HashMap::new(),
+            remote_login_pending_sessions: Vec::new(),
+            remote_login_known_session_ids: HashSet::new(),
+            remote_login_checking: false,
+            remote_login_error: None,
+            remote_login_active_window: None,
             persisted: PersistedBrowserState::default(),
             update: SettingsPaneViewModel::default(),
             state_dirty: false,
@@ -1382,6 +1475,7 @@ impl AppController {
         if self.sessions.get(&w).is_some_and(|s| s.settings_open) {
             return self.close_settings_pane(w);
         }
+        self.clear_window_remote_login_pane(w);
         self.sessions
             .entry(w)
             .or_default()
@@ -1645,6 +1739,7 @@ impl AppController {
         {
             self.active_vault_unlock_job = None;
         }
+        self.clear_window_remote_login_pane(window_id);
         self.sessions.remove(&window_id);
         if let Some(closed) = self.persisted.registry.unbind_window(window_id)
             && self.focused_window == Some(window_id)
@@ -1796,6 +1891,7 @@ impl AppController {
                 session.status_notice = None;
             }
             session.settings_open = false;
+            session.remote_login_pane = None;
         }
         Self::emit_transition(&mut effects, window_id, workspace_id, transition, true);
         for peer in windows {
@@ -1818,6 +1914,10 @@ impl AppController {
             }
         }
         // Closing tabs can change the active selection in any sibling window.
+        if self.remote_login_active_window == Some(window_id) {
+            self.remote_login_viewer.stop_session_stream();
+            self.remote_login_active_window = None;
+        }
         self.persist();
         self.schedule_workspace_sync_push();
         effects.extend(self.sync_workspace(workspace_id));
@@ -2561,10 +2661,28 @@ impl AppController {
         self.persisted.workspace_sync_known_ids = outcome.known_ids;
         self.persisted.workspace_sync_deleted_ids.clear();
 
+        let protected_workspaces: HashSet<Uuid> = self
+            .hosted_remote_login_sessions
+            .values()
+            .copied()
+            .collect();
+        let mut merged_workspaces = outcome.workspaces;
+        if !protected_workspaces.is_empty() {
+            for &ws_id in &protected_workspaces {
+                if let Some(local_ws) = self.persisted.registry.workspace(ws_id).cloned() {
+                    if let Some(slot) = merged_workspaces.iter_mut().find(|w| w.id() == ws_id) {
+                        *slot = local_ws;
+                    } else {
+                        merged_workspaces.push(local_ws);
+                    }
+                }
+            }
+        }
+
         let (removed_ids, rebound_windows, fallback_ws_id) = self
             .persisted
             .registry
-            .replace_workspaces(outcome.workspaces);
+            .replace_workspaces(merged_workspaces);
         let mut effects = Vec::new();
         if self
             .last_workspace
@@ -2588,6 +2706,9 @@ impl AppController {
             let Some(ws_id) = self.persisted.registry.workspace_for_window(win_id) else {
                 continue;
             };
+            if protected_workspaces.contains(&ws_id) {
+                continue;
+            }
             let Some(ws) = self.persisted.registry.workspace_mut(ws_id) else {
                 continue;
             };
@@ -2703,6 +2824,494 @@ impl AppController {
         }
         effects.extend(self.sync_all_windows_effects());
         effects
+    }
+
+    pub fn register_hosted_remote_login_session(&mut self, session_id: &str, workspace_id: Uuid) {
+        self.hosted_remote_login_sessions
+            .insert(session_id.to_owned(), workspace_id);
+        self.remote_login_pending_sessions
+            .retain(|s| s.session_id != session_id);
+    }
+
+    pub fn unregister_hosted_remote_login_session(
+        &mut self,
+        session_id: &str,
+        completed: bool,
+    ) -> Vec<PlatformEffect> {
+        let removed = self.hosted_remote_login_sessions.remove(session_id);
+        if removed.is_some() && completed {
+            self.persist();
+            self.schedule_workspace_sync_push();
+        }
+        self.sync_all_windows_effects()
+    }
+
+    pub fn is_workspace_protected_by_remote_login(&self, workspace_id: Uuid) -> bool {
+        self.hosted_remote_login_sessions
+            .values()
+            .any(|&ws_id| ws_id == workspace_id)
+    }
+
+    pub fn hosted_remote_login_session_ids(&self) -> HashSet<String> {
+        self.hosted_remote_login_sessions.keys().cloned().collect()
+    }
+
+    fn clear_window_remote_login_pane(&mut self, window_id: WindowId) {
+        if let Some(session) = self.sessions.get_mut(&window_id) {
+            session.remote_login_pane = None;
+        }
+        if self.remote_login_active_window == Some(window_id) {
+            self.remote_login_viewer.stop_session_stream();
+            self.remote_login_active_window = None;
+        }
+    }
+
+    pub fn poll_remote_login_sessions(&mut self) -> bool {
+        let Some(base) = self.persisted.url_clean_sync_url.clone() else {
+            self.remote_login_checking = false;
+            self.remote_login_pending_sessions.clear();
+            self.remote_login_error = None;
+            return false;
+        };
+        let started = self.remote_login_viewer.start_list_poll(base);
+        if started {
+            self.remote_login_checking = true;
+        }
+        started
+    }
+
+    pub fn finish_remote_login_viewer_events(&mut self) -> Vec<PlatformEffect> {
+        let events = self.remote_login_viewer.drain_events();
+        if events.is_empty() {
+            return Vec::new();
+        }
+        for ev in events {
+            self.apply_remote_login_viewer_event(ev);
+        }
+        self.sync_all_windows_effects()
+    }
+
+    fn apply_remote_login_viewer_event(&mut self, event: ViewerWorkerEvent) {
+        match event {
+            ViewerWorkerEvent::SessionsListed { result } => {
+                self.handle_remote_sessions_listed(result);
+            }
+            ViewerWorkerEvent::SessionSnapshot {
+                session_id,
+                summary,
+                frame_png,
+            } => self.handle_remote_session_snapshot(&session_id, summary, frame_png),
+            ViewerWorkerEvent::SessionClosed {
+                session_id, status, ..
+            } => self.handle_remote_session_closed(&session_id, status),
+            ViewerWorkerEvent::SessionError { session_id, error } => {
+                if let Some(win_id) = self.remote_login_active_window
+                    && let Some(pane) = self
+                        .sessions
+                        .get_mut(&win_id)
+                        .and_then(|s| s.remote_login_pane.as_mut())
+                    && pane.summary.session_id == session_id
+                {
+                    pane.error = Some(error);
+                }
+            }
+            ViewerWorkerEvent::ActionCompleted {
+                session_id,
+                kind,
+                result,
+            } => self.handle_remote_action_completed(&session_id, kind, result),
+        }
+    }
+
+    fn handle_remote_sessions_listed(
+        &mut self,
+        result: Result<Vec<RemoteLoginSessionSummary>, String>,
+    ) {
+        self.remote_login_checking = false;
+        match result {
+            Ok(raw) => {
+                let hosted = self.hosted_remote_login_session_ids();
+                let filtered = filter_pending_remote_sessions(raw, &hosted);
+                let active_open_id = self
+                    .remote_login_active_window
+                    .and_then(|w| self.sessions.get(&w))
+                    .and_then(|s| s.remote_login_pane.as_ref())
+                    .map(|p| p.summary.session_id.clone());
+                let newly_arrived: Vec<&RemoteLoginSessionSummary> = filtered
+                    .iter()
+                    .filter(|s| {
+                        !self.remote_login_known_session_ids.contains(&s.session_id)
+                            && active_open_id.as_deref() != Some(s.session_id.as_str())
+                    })
+                    .collect();
+                if let Some(first_new) = newly_arrived.first() {
+                    let msg = if newly_arrived.len() == 1 {
+                        format!(
+                            "遠隔ログイン依頼が届きました（{}）",
+                            first_new.workspace_name
+                        )
+                    } else {
+                        format!("遠隔ログイン依頼が {} 件届きました", newly_arrived.len())
+                    };
+                    for win_id in self.open_window_ids() {
+                        self.set_window_notice(win_id, StatusTone::Info, msg.clone());
+                    }
+                }
+                self.remote_login_known_session_ids =
+                    filtered.iter().map(|s| s.session_id.clone()).collect();
+                self.remote_login_pending_sessions = filtered;
+                self.remote_login_error = None;
+            }
+            Err(err) => {
+                self.remote_login_error = Some(err);
+            }
+        }
+    }
+
+    fn handle_remote_session_snapshot(
+        &mut self,
+        session_id: &str,
+        summary: RemoteLoginSessionSummary,
+        frame_png: Option<Vec<u8>>,
+    ) {
+        let Some(win_id) = self.remote_login_active_window else {
+            return;
+        };
+        let candidate_ids: Vec<String> = self
+            .vault
+            .candidates_for_url(&summary.url, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.item.cipher_id.clone())
+            .collect();
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&win_id)
+            .and_then(|s| s.remote_login_pane.as_mut())
+            && pane.summary.session_id == session_id
+        {
+            pane.summary = summary;
+            if let Some(png) = frame_png {
+                pane.latest_frame_png = Some(png);
+            }
+            pane.error = None;
+            if pane
+                .selected_cipher_id
+                .as_ref()
+                .is_none_or(|id| !candidate_ids.contains(id))
+            {
+                pane.selected_cipher_id = candidate_ids.into_iter().next();
+            }
+        }
+    }
+
+    fn handle_remote_session_closed(&mut self, session_id: &str, status: SessionStatus) {
+        self.remote_login_pending_sessions
+            .retain(|s| s.session_id != session_id);
+        self.remote_login_known_session_ids.remove(session_id);
+        if let Some(win_id) = self.remote_login_active_window
+            && self
+                .sessions
+                .get(&win_id)
+                .and_then(|s| s.remote_login_pane.as_ref())
+                .is_some_and(|p| p.summary.session_id == session_id)
+        {
+            self.clear_window_remote_login_pane(win_id);
+            let (tone, msg) = match status {
+                SessionStatus::Completed => (StatusTone::Success, "遠隔ログインを完了しました。"),
+                SessionStatus::Cancelled => (StatusTone::Info, "遠隔ログインが中止されました。"),
+                SessionStatus::Expired | SessionStatus::Active => {
+                    (StatusTone::Warning, "遠隔ログインの有効期限が切れました。")
+                }
+            };
+            self.set_window_notice(win_id, tone, msg.into());
+        }
+    }
+
+    fn handle_remote_action_completed(
+        &mut self,
+        session_id: &str,
+        kind: ViewerActionKind,
+        result: Result<Option<RemoteLoginSessionSummary>, String>,
+    ) {
+        let Some(win_id) = self.remote_login_active_window else {
+            return;
+        };
+        let matches_active = self
+            .sessions
+            .get(&win_id)
+            .and_then(|s| s.remote_login_pane.as_ref())
+            .is_some_and(|p| p.summary.session_id == session_id);
+        if !matches_active {
+            return;
+        }
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&win_id)
+            .and_then(|s| s.remote_login_pane.as_mut())
+        {
+            pane.busy = false;
+        }
+        match (kind, result) {
+            (ViewerActionKind::Complete, Ok(_)) => {
+                self.remote_login_pending_sessions
+                    .retain(|s| s.session_id != session_id);
+                self.remote_login_known_session_ids.remove(session_id);
+                self.clear_window_remote_login_pane(win_id);
+                self.set_window_notice(
+                    win_id,
+                    StatusTone::Success,
+                    "遠隔ログインを完了しました。".into(),
+                );
+            }
+            (ViewerActionKind::Cancel, Ok(_)) => {
+                self.remote_login_pending_sessions
+                    .retain(|s| s.session_id != session_id);
+                self.remote_login_known_session_ids.remove(session_id);
+                self.clear_window_remote_login_pane(win_id);
+                self.set_window_notice(
+                    win_id,
+                    StatusTone::Info,
+                    "遠隔ログインを中止しました。".into(),
+                );
+            }
+            (ViewerActionKind::Input, Ok(_)) => {}
+            (_, Err(err)) => {
+                if let Some(pane) = self
+                    .sessions
+                    .get_mut(&win_id)
+                    .and_then(|s| s.remote_login_pane.as_mut())
+                {
+                    pane.error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn trigger_remote_login_bell(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let pane_open = self
+            .sessions
+            .get(&window_id)
+            .is_some_and(|s| s.remote_login_pane.is_some());
+        let overlay = self
+            .sessions
+            .get(&window_id)
+            .map_or(ActiveOverlay::None, |s| s.overlay);
+        if overlay == ActiveOverlay::RemoteLoginPopover {
+            return self.dismiss_overlay(window_id);
+        }
+        if pane_open && self.remote_login_pending_sessions.len() <= 1 {
+            return self.close_remote_login_pane(window_id);
+        }
+        if !pane_open
+            && self.persisted.url_clean_sync_url.is_some()
+            && self.remote_login_pending_sessions.len() == 1
+        {
+            let sid = self.remote_login_pending_sessions[0].session_id.clone();
+            return self.open_remote_login_session(window_id, &sid);
+        }
+        let _ = self.poll_remote_login_sessions();
+        self.open_overlay(window_id, ActiveOverlay::RemoteLoginPopover)
+    }
+
+    pub fn open_remote_login_session(
+        &mut self,
+        window_id: WindowId,
+        session_id: &str,
+    ) -> Vec<PlatformEffect> {
+        let Some(base_url) = self.persisted.url_clean_sync_url.clone() else {
+            return self.open_overlay(window_id, ActiveOverlay::RemoteLoginPopover);
+        };
+        let Some(summary) = self
+            .remote_login_pending_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            self.set_window_notice(
+                window_id,
+                StatusTone::Warning,
+                "指定された遠隔ログイン依頼は見つかりません。".into(),
+            );
+            return vec![PlatformEffect::SyncWindowUi { window_id }];
+        };
+        if let Some(prev_win) = self.remote_login_active_window
+            && prev_win != window_id
+        {
+            self.clear_window_remote_login_pane(prev_win);
+        }
+        let selected_cipher_id = self
+            .vault
+            .candidates_for_url(&summary.url, None)
+            .ok()
+            .and_then(|list| list.first().map(|m| m.item.cipher_id.clone()));
+        let session = self.sessions.entry(window_id).or_default();
+        session.clear_general_notice();
+        session.settings_open = false;
+        session.overlay = ActiveOverlay::None;
+        session.overlay_error = None;
+        session.remote_login_pane = Some(RemoteLoginPaneSession {
+            summary,
+            latest_frame_png: None,
+            selected_cipher_id,
+            busy: false,
+            error: None,
+        });
+        self.remote_login_active_window = Some(window_id);
+        self.remote_login_viewer
+            .start_session_stream(base_url, session_id.to_owned());
+        self.sync_all_windows_effects()
+    }
+
+    pub fn close_remote_login_pane(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        self.clear_window_remote_login_pane(window_id);
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn send_remote_login_input(
+        &mut self,
+        window_id: WindowId,
+        action: RemoteInputAction,
+    ) -> Vec<PlatformEffect> {
+        if self.remote_login_active_window != Some(window_id)
+            || self
+                .sessions
+                .get(&window_id)
+                .and_then(|s| s.remote_login_pane.as_ref())
+                .is_none()
+        {
+            return Vec::new();
+        }
+        let _ = self.remote_login_viewer.send_input(action);
+        Vec::new()
+    }
+
+    pub fn select_remote_login_vault_candidate(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+    ) -> Vec<PlatformEffect> {
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&window_id)
+            .and_then(|s| s.remote_login_pane.as_mut())
+        {
+            pane.selected_cipher_id = Some(cipher_id.to_owned());
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn build_remote_login_vault_insert_action(
+        &self,
+        window_id: WindowId,
+        cipher_id: &str,
+        field: VaultCopyField,
+    ) -> Result<RemoteInputAction, String> {
+        let pane = self
+            .sessions
+            .get(&window_id)
+            .and_then(|s| s.remote_login_pane.as_ref())
+            .ok_or_else(|| "遠隔ログイン代行ペインが開いていません。".to_owned())?;
+        let item = self
+            .vault
+            .verify_autofill_target(cipher_id, &pane.summary.url)
+            .map_err(|_| "現在の遠隔ページに一致する候補ではありません。".to_owned())?;
+        let text = match field {
+            VaultCopyField::Username => item
+                .username
+                .as_ref()
+                .map(|u| u.expose_secret().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "この項目にはユーザー名が登録されていません。".to_owned())?,
+            VaultCopyField::Password => item
+                .password
+                .as_ref()
+                .map(|p| p.expose_secret().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "この項目にはパスワードが登録されていません。".to_owned())?,
+            VaultCopyField::Totp => match item.generate_totp_now() {
+                Ok(Some(code)) => code.code.clone(),
+                Ok(None) => {
+                    return Err("この項目には TOTP が登録されていません。".to_owned());
+                }
+                Err(_) => return Err("TOTP の生成に失敗しました。".to_owned()),
+            },
+        };
+        Ok(RemoteInputAction::InsertText {
+            text,
+            submit: false,
+        })
+    }
+
+    pub fn send_remote_login_vault_field(
+        &mut self,
+        window_id: WindowId,
+        cipher_id: &str,
+        field: VaultCopyField,
+    ) -> Vec<PlatformEffect> {
+        let action = match self.build_remote_login_vault_insert_action(window_id, cipher_id, field)
+        {
+            Ok(act) => act,
+            Err(msg) => {
+                self.set_window_notice(window_id, StatusTone::Warning, msg);
+                return vec![PlatformEffect::SyncWindowUi { window_id }];
+            }
+        };
+        if self.remote_login_active_window == Some(window_id) {
+            let _ = self.remote_login_viewer.send_input(action);
+            let notice = match field {
+                VaultCopyField::Username => "ID を遠隔画面へ送信しました。",
+                VaultCopyField::Password => "パスワードを遠隔画面へ送信しました。",
+                VaultCopyField::Totp => "TOTP コードを遠隔画面へ送信しました。",
+            };
+            self.set_window_notice(window_id, StatusTone::Info, notice.into());
+        }
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn complete_remote_login_pane(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if self.remote_login_active_window != Some(window_id) {
+            return Vec::new();
+        }
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&window_id)
+            .and_then(|s| s.remote_login_pane.as_mut())
+        {
+            if pane.busy {
+                return Vec::new();
+            }
+            pane.busy = true;
+            pane.error = None;
+        }
+        let _ = self.remote_login_viewer.send_complete();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn cancel_remote_login_pane(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        if self.remote_login_active_window != Some(window_id) {
+            return Vec::new();
+        }
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&window_id)
+            .and_then(|s| s.remote_login_pane.as_mut())
+        {
+            if pane.busy {
+                return Vec::new();
+            }
+            pane.busy = true;
+            pane.error = None;
+        }
+        let _ = self.remote_login_viewer.send_cancel();
+        vec![PlatformEffect::SyncWindowUi { window_id }]
+    }
+
+    pub fn remote_login_frame_png(&self, window_id: WindowId) -> Option<&[u8]> {
+        self.sessions
+            .get(&window_id)
+            .and_then(|s| s.remote_login_pane.as_ref())
+            .and_then(|p| p.latest_frame_png.as_deref())
     }
 
     pub fn has_share_endpoint(&self) -> bool {
@@ -2860,6 +3469,7 @@ impl AppController {
                 session.overlay = ActiveOverlay::None;
             }
         }
+        self.clear_window_remote_login_pane(window_id);
         self.persist();
         self.schedule_workspace_sync_push();
         let mut effects = vec![PlatformEffect::WebViewNavigate {
@@ -3178,6 +3788,12 @@ impl AppController {
     }
 
     pub fn dismiss_overlay(&mut self, window_id: WindowId) -> Vec<PlatformEffect> {
+        let should_close_remote_pane = self.sessions.get(&window_id).is_some_and(|s| {
+            s.overlay == ActiveOverlay::None && !s.settings_open && s.remote_login_pane.is_some()
+        });
+        if should_close_remote_pane {
+            return self.close_remote_login_pane(window_id);
+        }
         if let Some(session) = self.sessions.get_mut(&window_id) {
             if session.overlay == ActiveOverlay::None && session.settings_open {
                 return self.close_settings_pane(window_id);
@@ -4949,12 +5565,14 @@ impl AppController {
                 workspace_mcp_allowed,
             },
             update_primary: session.settings_open
+                && session.remote_login_pane.is_none()
                 && self.available_tag().is_some()
                 && session.overlay == ActiveOverlay::None,
             ..self.update.clone()
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn build_window_view_model(
         &self,
         window_id: WindowId,
@@ -4985,6 +5603,8 @@ impl AppController {
             session.vault_connection_mode,
             session.vault_needs_two_factor,
         );
+        let remote_login = self.build_remote_login_status_vm();
+        let remote_login_pane = self.build_remote_login_pane_vm(session);
         let vault_manage =
             self.build_vault_manage_vm(session, &view.url, ws.preferred_vault_folder(), &matched);
         let candidates = Self::build_candidate_view_models(&matched);
@@ -5028,6 +5648,7 @@ impl AppController {
                     && crate::url_clean::can_copy(&view.url),
             },
             vault_rect: layout.vault_button.into(),
+            remote_login_rect: layout.remote_login_button.into(),
             settings_open: session.settings_open,
             settings,
             hamburger_update_highlight,
@@ -5050,6 +5671,8 @@ impl AppController {
             address_text,
             vault: vault_vm,
             vault_manage,
+            remote_login,
+            remote_login_pane,
             active_overlay: Self::overlay_name(session.overlay).into(),
             workspace_sheet_focus_create: session.workspace_sheet_focus_create,
             pending_delete_workspace_id: session
@@ -5081,7 +5704,85 @@ impl AppController {
             ActiveOverlay::VaultUnlockSheet => "vault_unlock_sheet",
             ActiveOverlay::VaultManageSheet => "vault_manage_sheet",
             ActiveOverlay::VaultCandidatePopover => "vault_candidate_popover",
+            ActiveOverlay::RemoteLoginPopover => "remote_login_popover",
         }
+    }
+
+    fn build_remote_login_status_vm(&self) -> RemoteLoginStatusViewModel {
+        let sync_configured = self.persisted.url_clean_sync_url.is_some();
+        let ctrl = resolve_remote_login_toolbar_control(
+            sync_configured,
+            self.remote_login_pending_sessions.len(),
+        );
+        let tier_str = match ctrl.tier {
+            ButtonTier::Primary => "primary",
+            ButtonTier::Secondary => "secondary",
+            ButtonTier::Quiet => "quiet",
+            ButtonTier::Destructive => "destructive",
+        };
+        let sessions = self
+            .remote_login_pending_sessions
+            .iter()
+            .map(|s| RemoteLoginSessionItemViewModel {
+                session_id: s.session_id.clone(),
+                workspace_id: s.workspace_id.clone(),
+                workspace_name: s.workspace_name.clone(),
+                tab_id: s.tab_id.clone(),
+                url: s.url.clone(),
+                title: s.title.clone(),
+                reason: s.reason.clone(),
+                expires_at: s.expires_at.clone(),
+            })
+            .collect();
+        RemoteLoginStatusViewModel {
+            sync_configured,
+            pending_count: ctrl.pending_count,
+            tier: tier_str.into(),
+            badge: ctrl.badge,
+            tooltip: ctrl.tooltip,
+            accessibility_label: ctrl.accessibility_label,
+            checking: self.remote_login_checking,
+            error: self.remote_login_error.clone(),
+            sessions,
+        }
+    }
+
+    fn build_remote_login_pane_vm(
+        &self,
+        session: &WindowSession,
+    ) -> Option<RemoteLoginPaneViewModel> {
+        let pane = session.remote_login_pane.as_ref()?;
+        let matched = self
+            .vault
+            .candidates_for_url(&pane.summary.url, None)
+            .unwrap_or_default();
+        let vault_candidates = Self::build_candidate_view_models(&matched);
+        let selected_cipher_id = pane
+            .selected_cipher_id
+            .as_ref()
+            .filter(|id| vault_candidates.iter().any(|c| c.cipher_id == **id))
+            .cloned()
+            .or_else(|| vault_candidates.first().map(|c| c.cipher_id.clone()));
+        Some(RemoteLoginPaneViewModel {
+            session_id: pane.summary.session_id.clone(),
+            workspace_id: pane.summary.workspace_id.clone(),
+            workspace_name: pane.summary.workspace_name.clone(),
+            tab_id: pane.summary.tab_id.clone(),
+            url: pane.summary.url.clone(),
+            title: pane.summary.title.clone(),
+            reason: pane.summary.reason.clone(),
+            viewport_width: pane.summary.viewport_width,
+            viewport_height: pane.summary.viewport_height,
+            frame_seq: pane.summary.frame_seq,
+            has_frame: pane.latest_frame_png.is_some(),
+            tabs: pane.summary.tabs.clone(),
+            busy: pane.busy,
+            error: pane.error.clone(),
+            vault_unlocked: self.vault.is_unlocked(),
+            vault_candidates,
+            selected_cipher_id,
+            complete_primary: session.overlay == ActiveOverlay::None,
+        })
     }
 
     fn build_vault_status_vm(
@@ -9154,6 +9855,244 @@ mod tests {
                     if *window_id == win && *tab_id == tab_a && url == "https://example.com/updated"
             )),
             "live tab URL change emits WebViewNavigate"
+        );
+    }
+
+    fn remote_login_summary_fixture(id: &str, url: &str) -> RemoteLoginSessionSummary {
+        RemoteLoginSessionSummary {
+            session_id: id.to_owned(),
+            status: SessionStatus::Active,
+            workspace_id: Uuid::new_v4().to_string(),
+            workspace_name: "Dev Remote".to_owned(),
+            tab_id: TabId::new().to_string(),
+            url: url.to_owned(),
+            title: "Sign in".to_owned(),
+            reason: "Passkey / 2FA needed".to_owned(),
+            viewport_width: 1280,
+            viewport_height: 800,
+            tabs: vec![RemoteTabSummary {
+                id: TabId::new().to_string(),
+                url: url.to_owned(),
+                title: "Sign in".to_owned(),
+                is_active: true,
+            }],
+            frame_seq: 1,
+            has_frame: false,
+            viewer_connected: false,
+            created_at: "2027-01-01T00:00:00Z".to_owned(),
+            expires_at: "2027-01-01T00:15:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn remote_login_bell_excludes_self_hosted_and_opens_single_pending_directly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        let ws_id = ctrl
+            .persisted()
+            .registry
+            .workspace_for_window(win)
+            .expect("workspace");
+        ctrl.set_sync_url_for_admin(Some("http://127.0.0.1:9999".to_owned()))
+            .expect("set sync url");
+        ctrl.register_hosted_remote_login_session("self-hosted", ws_id);
+
+        ctrl.apply_remote_login_viewer_event(ViewerWorkerEvent::SessionsListed {
+            result: Ok(vec![
+                remote_login_summary_fixture("self-hosted", "https://example.com/a"),
+                remote_login_summary_fixture("other-1", "https://example.com/login"),
+            ]),
+        });
+        let vm = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("view model");
+        assert_eq!(
+            vm.remote_login.pending_count, 1,
+            "self-hosted session must be excluded from pending count"
+        );
+        assert_eq!(
+            vm.remote_login.badge.as_deref(),
+            Some("1"),
+            "bell badge should show 1"
+        );
+        assert_eq!(
+            vm.remote_login.tier, "secondary",
+            "bell button should elevate to secondary when pending >= 1"
+        );
+
+        let _ = ctrl.trigger_remote_login_bell(win);
+        let vm_open = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("view model");
+        let pane = vm_open
+            .remote_login_pane
+            .expect("clicking bell with 1 pending opens in-app pane directly");
+        assert_eq!(
+            pane.session_id, "other-1",
+            "opened pane targets the pending session"
+        );
+        assert!(
+            pane.complete_primary,
+            "complete button is primary when no modal overlay is active"
+        );
+
+        // Escape / dismiss_overlay closes the remote login pane without adding tabs.
+        let _ = ctrl.dismiss_overlay(win);
+        let vm_closed = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("view model");
+        assert!(
+            vm_closed.remote_login_pane.is_none(),
+            "dismiss_overlay should close the remote login pane"
+        );
+    }
+
+    #[test]
+    fn remote_login_vault_insert_action_allows_non_ai_folders_and_checks_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        ctrl.set_sync_url_for_admin(Some("http://127.0.0.1:9999".to_owned()))
+            .expect("set sync url");
+        ctrl.vault = build_shared_two_folder_test_vault(
+            "owner@example.com",
+            "master-pass",
+            [
+                "https://work.example.com/login",
+                "https://example.com/login",
+            ],
+        );
+
+        ctrl.apply_remote_login_viewer_event(ViewerWorkerEvent::SessionsListed {
+            result: Ok(vec![remote_login_summary_fixture(
+                "rl-vault",
+                "https://example.com/login",
+            )]),
+        });
+        let _ = ctrl.open_remote_login_session(win, "rl-vault");
+
+        let vm = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("view model");
+        let pane = vm.remote_login_pane.expect("pane open");
+        assert_eq!(
+            pane.vault_candidates.len(),
+            1,
+            "human operator pane includes matching candidates outside AI folder"
+        );
+
+        let user_act = ctrl
+            .build_remote_login_vault_insert_action(win, "c-personal", VaultCopyField::Username)
+            .expect("username insert action");
+        assert_eq!(
+            user_act,
+            RemoteInputAction::InsertText {
+                text: "personal@example.com".to_owned(),
+                submit: false,
+            },
+            "username action uses InsertText"
+        );
+        let pass_act = ctrl
+            .build_remote_login_vault_insert_action(win, "c-personal", VaultCopyField::Password)
+            .expect("password insert action");
+        assert_eq!(
+            pass_act,
+            RemoteInputAction::InsertText {
+                text: "pw-shared".to_owned(),
+                submit: false,
+            },
+            "password action uses InsertText"
+        );
+        assert!(
+            ctrl.build_remote_login_vault_insert_action(win, "c-work", VaultCopyField::Username)
+                .is_err(),
+            "mismatched origin cipher must be rejected"
+        );
+        let _ = ctrl.close_remote_login_pane(win);
+    }
+
+    #[test]
+    fn active_hosted_remote_login_protects_workspace_tabs_from_sync_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctrl =
+            AppController::new_in_memory(dir.path().join("state.json"), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        let ws_id = ctrl
+            .persisted()
+            .registry
+            .workspace_for_window(win)
+            .expect("workspace");
+        let tab_id = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .expect("ws")
+            .tabs()
+            .active_tab_id();
+        let _ = ctrl.submit_address_bar(win, "https://example.com/live-login-step2");
+        ctrl.register_hosted_remote_login_session("host-sess-1", ws_id);
+
+        let stale_ws = synced_workspace_fixture(
+            ws_id,
+            vec![(tab_id, "https://example.com/stale-old-page", "Stale")],
+            tab_id,
+        );
+        let fx_protected = ctrl.apply_workspace_sync_outcome(crate::workspace_sync::SyncOutcome {
+            revision: 10,
+            updated_at: None,
+            workspaces: vec![stale_ws.clone()],
+            known_ids: vec![ws_id],
+            pushed: false,
+            conflict_resolved: false,
+            unsupported: false,
+        });
+        assert!(
+            !fx_protected
+                .iter()
+                .any(|e| matches!(e, PlatformEffect::WebViewNavigate { .. })),
+            "protected workspace must not emit WebViewNavigate from stale sync"
+        );
+        let current_url = ctrl
+            .persisted()
+            .registry
+            .workspace(ws_id)
+            .expect("ws")
+            .tabs()
+            .tab(tab_id)
+            .expect("tab")
+            .url
+            .clone();
+        assert_eq!(
+            current_url, "https://example.com/live-login-step2",
+            "protected workspace tab URL must remain untouched during active relay"
+        );
+
+        let _ = ctrl.unregister_hosted_remote_login_session("host-sess-1", false);
+        assert!(
+            !ctrl.is_workspace_protected_by_remote_login(ws_id),
+            "workspace protection is lifted after relay finishes"
+        );
+        let fx_after = ctrl.apply_workspace_sync_outcome(crate::workspace_sync::SyncOutcome {
+            revision: 11,
+            updated_at: None,
+            workspaces: vec![stale_ws],
+            known_ids: vec![ws_id],
+            pushed: false,
+            conflict_resolved: false,
+            unsupported: false,
+        });
+        assert!(
+            fx_after.iter().any(|e| matches!(
+                e,
+                PlatformEffect::WebViewNavigate { url, .. } if url == "https://example.com/stale-old-page"
+            )),
+            "once unprotected, normal workspace sync applies again"
         );
     }
 }

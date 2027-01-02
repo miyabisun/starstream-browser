@@ -158,6 +158,47 @@ typedef struct {
     const char *totp_or_null;
 } SSMacosMcpAutofillRequest;
 extern void ss_rust_clean_ready(void);
+extern void ss_rust_poll_remote_login_sessions(void);
+extern void ss_rust_remote_login_open(uint64_t win_id, const char *session_id);
+extern void ss_rust_remote_login_close(uint64_t win_id);
+extern void ss_rust_remote_login_complete(uint64_t win_id);
+extern void ss_rust_remote_login_cancel(uint64_t win_id);
+extern void ss_rust_remote_login_click(
+    uint64_t win_id,
+    double local_x,
+    double local_y,
+    double container_w,
+    double container_h,
+    uint32_t button_code
+);
+extern void ss_rust_remote_login_wheel(
+    uint64_t win_id,
+    double local_x,
+    double local_y,
+    double container_w,
+    double container_h,
+    double delta_x,
+    double delta_y
+);
+extern void ss_rust_remote_login_key(
+    uint64_t win_id,
+    const char *key,
+    bool shift,
+    bool ctrl,
+    bool alt,
+    bool meta
+);
+extern void ss_rust_remote_login_insert_text(uint64_t win_id, const char *text, bool submit);
+extern void ss_rust_remote_login_navigate(uint64_t win_id, uint32_t nav_code);
+extern void ss_rust_remote_login_switch_tab(uint64_t win_id, const char *tab_id);
+extern void ss_rust_remote_login_select_vault_candidate(uint64_t win_id, const char *cipher_id);
+extern void ss_rust_remote_login_send_vault_field(
+    uint64_t win_id,
+    const char *cipher_id,
+    uint32_t field_code
+);
+extern uint8_t *ss_rust_copy_remote_login_frame_png(uint64_t win_id, size_t *out_len);
+extern void ss_rust_free_bytes(uint8_t *ptr, size_t len);
 extern void ss_rust_copy_address(uint64_t);
 extern char *ss_rust_clean_action(const char *, const char *);
 extern void ss_rust_share_ready(void);
@@ -339,6 +380,7 @@ enum {
     SSToolbarActionSetDefaultBrowser = 14,
     SSToolbarActionVaultCreate = 15,
     SSToolbarActionVaultGenerator = 16,
+    SSToolbarActionRemoteLoginBell = 17,
 };
 
 // Unified 24x24 vector icon dictionary (`2px` stroke, round cap/join, `currentColor`).
@@ -358,6 +400,7 @@ typedef NS_ENUM(NSInteger, SSIconKind) {
     SSIconVaultLocked,
     SSIconKey,
     SSIconShield,
+    SSIconBell,
     SSIconDownloads,
     SSIconHamburger,
     SSIconCheck,
@@ -688,6 +731,26 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
             [path stroke];
             break;
         }
+        case SSIconBell: {
+            [path moveToPoint:ssIconPt(rect, 18.0, 14.5)];
+            [path lineToPoint:ssIconPt(rect, 18.0, 10.0)];
+            [path curveToPoint:ssIconPt(rect, 12.0, 4.0)
+                 controlPoint1:ssIconPt(rect, 18.0, 6.7)
+                 controlPoint2:ssIconPt(rect, 15.3, 4.0)];
+            [path curveToPoint:ssIconPt(rect, 6.0, 10.0)
+                 controlPoint1:ssIconPt(rect, 8.7, 4.0)
+                 controlPoint2:ssIconPt(rect, 6.0, 6.7)];
+            [path lineToPoint:ssIconPt(rect, 6.0, 14.5)];
+            [path lineToPoint:ssIconPt(rect, 4.2, 17.0)];
+            [path lineToPoint:ssIconPt(rect, 19.8, 17.0)];
+            [path closePath];
+            [path moveToPoint:ssIconPt(rect, 9.8, 19.5)];
+            [path curveToPoint:ssIconPt(rect, 14.2, 19.5)
+                 controlPoint1:ssIconPt(rect, 10.6, 21.1)
+                 controlPoint2:ssIconPt(rect, 13.4, 21.1)];
+            [path stroke];
+            break;
+        }
         case SSIconDownloads:
             [path moveToPoint:ssIconPt(rect, 12, 3)];
             [path lineToPoint:ssIconPt(rect, 12, 15)];
@@ -999,7 +1062,7 @@ static void ssDrawVectorIcon(SSIconKind kind, NSRect rect, NSColor *color) {
 
     BOOL hasTitle = (self.title.length > 0);
     if (!hasTitle && self.leadingIcon != SSIconNone) {
-        BOOL vault = self.leadingIcon == SSIconShield || self.leadingIcon == SSIconKey;
+        BOOL vault = self.leadingIcon == SSIconShield || self.leadingIcon == SSIconKey || self.leadingIcon == SSIconBell;
         CGFloat iconSize = (vault || self.leadingIcon == SSIconGo || self.leadingIcon == SSIconCopy || self.leadingIcon == SSIconShare) ? 24.0 : MIN(17.0, MIN(self.bounds.size.width, self.bounds.size.height) - 10.0);
         NSRect iconRect = NSMakeRect(
             (self.bounds.size.width - iconSize) * 0.5,
@@ -2911,6 +2974,582 @@ static void ssPresentWindow(NSWindow *window) {
     }
 }
 
+// --- Native In-App Remote Login Handoff Pane (`AppKit`) ---
+@interface SSRemoteScreenView : NSView
+@property (nonatomic) uint64_t windowId;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, strong) NSImage *frameImage;
+@property (nonatomic) uint32_t viewportWidth;
+@property (nonatomic) uint32_t viewportHeight;
+@end
+
+@implementation SSRemoteScreenView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)becomeFirstResponder {
+    [self setNeedsDisplay:YES];
+    return YES;
+}
+- (BOOL)resignFirstResponder {
+    [self setNeedsDisplay:YES];
+    return YES;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    SSPalette *p = self.palette;
+    if (!p) return;
+    [p.surfaceSunken setFill];
+    NSRectFill(self.bounds);
+
+    if (self.frameImage && self.viewportWidth > 0 && self.viewportHeight > 0) {
+        CGFloat cw = NSWidth(self.bounds);
+        CGFloat ch = NSHeight(self.bounds);
+        CGFloat vw = (CGFloat)self.viewportWidth;
+        CGFloat vh = (CGFloat)self.viewportHeight;
+        CGFloat scale = MIN(cw / vw, ch / vh);
+        if (scale > 0.0) {
+            CGFloat dw = vw * scale;
+            CGFloat dh = vh * scale;
+            NSRect fitRect = NSMakeRect((cw - dw) * 0.5, (ch - dh) * 0.5, dw, dh);
+            [self.frameImage drawInRect:fitRect
+                               fromRect:NSZeroRect
+                              operation:NSCompositingOperationSourceOver
+                               fraction:1.0
+                         respectFlipped:YES
+                                  hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+        }
+    } else {
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: p.muted,
+        };
+        NSString *msg = @"遠隔画面を読み込み中…";
+        NSSize sz = [msg sizeWithAttributes:attrs];
+        [msg drawAtPoint:NSMakePoint((NSWidth(self.bounds) - sz.width) * 0.5,
+                                     (NSHeight(self.bounds) - sz.height) * 0.5)
+          withAttributes:attrs];
+    }
+
+    BOOL focused = (self.window.firstResponder == self);
+    NSRect borderRect = NSInsetRect(self.bounds, focused ? 1.0 : 0.5, focused ? 1.0 : 0.5);
+    NSBezierPath *border = [NSBezierPath bezierPathWithRect:borderRect];
+    border.lineWidth = focused ? 2.0 : 1.0;
+    [(focused ? p.primary : p.borderSubtle) setStroke];
+    [border stroke];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    ss_rust_remote_login_click(
+        self.windowId, pt.x, pt.y, NSWidth(self.bounds), NSHeight(self.bounds), 0);
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    ss_rust_remote_login_click(
+        self.windowId, pt.x, pt.y, NSWidth(self.bounds), NSHeight(self.bounds), 2);
+}
+- (void)scrollWheel:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    ss_rust_remote_login_wheel(
+        self.windowId,
+        pt.x,
+        pt.y,
+        NSWidth(self.bounds),
+        NSHeight(self.bounds),
+        -event.scrollingDeltaX,
+        -event.scrollingDeltaY);
+}
+- (void)keyDown:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags;
+    BOOL shift = (flags & NSEventModifierFlagShift) != 0;
+    BOOL ctrl = (flags & NSEventModifierFlagControl) != 0;
+    BOOL alt = (flags & NSEventModifierFlagOption) != 0;
+    BOOL cmd = (flags & NSEventModifierFlagCommand) != 0;
+    NSString *ign = event.charactersIgnoringModifiers ?: @"";
+
+    if (cmd && !ctrl && !alt && [[ign lowercaseString] isEqualToString:@"v"]) {
+        NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        if (clip.length > 0) {
+            ss_rust_remote_login_insert_text(self.windowId, clip.UTF8String, false);
+        }
+        return;
+    }
+    if (event.keyCode == 53) {
+        ss_rust_remote_login_close(self.windowId);
+        return;
+    }
+
+    NSString *specialKey = nil;
+    switch (event.keyCode) {
+        case 36:
+        case 76: specialKey = @"Enter"; break;
+        case 48: specialKey = @"Tab"; break;
+        case 51: specialKey = @"Backspace"; break;
+        case 117: specialKey = @"Delete"; break;
+        case 123: specialKey = @"ArrowLeft"; break;
+        case 124: specialKey = @"ArrowRight"; break;
+        case 125: specialKey = @"ArrowDown"; break;
+        case 126: specialKey = @"ArrowUp"; break;
+        case 115: specialKey = @"Home"; break;
+        case 119: specialKey = @"End"; break;
+        case 116: specialKey = @"PageUp"; break;
+        case 121: specialKey = @"PageDown"; break;
+        default: break;
+    }
+    if (specialKey) {
+        ss_rust_remote_login_key(self.windowId, specialKey.UTF8String, shift, ctrl, alt, cmd);
+        return;
+    }
+    if (!cmd && !ctrl && event.characters.length > 0) {
+        ss_rust_remote_login_insert_text(self.windowId, event.characters.UTF8String, false);
+    }
+}
+@end
+
+@interface SSRemoteLoginPaneView : SSFlippedView
+@property (nonatomic) uint64_t windowId;
+@property (nonatomic, strong) SSPalette *palette;
+@property (nonatomic, strong) SSSurfaceBandView *headerBar;
+@property (nonatomic, strong) NSTextField *titleLabel;
+@property (nonatomic, strong) NSTextField *reasonLabel;
+@property (nonatomic, strong) SSButton *backBtn;
+@property (nonatomic, strong) SSButton *reloadBtn;
+@property (nonatomic, strong) SSButton *completeBtn;
+@property (nonatomic, strong) SSButton *cancelBtn;
+@property (nonatomic, strong) SSButton *closeBtn;
+@property (nonatomic, strong) SSSurfaceBandView *urlPill;
+@property (nonatomic, strong) NSTextField *urlLabel;
+@property (nonatomic, strong) NSPopUpButton *tabPopup;
+@property (nonatomic, copy) NSArray<NSString *> *tabIds;
+@property (nonatomic, strong) SSSurfaceBandView *vaultBar;
+@property (nonatomic, strong) NSTextField *vaultLabel;
+@property (nonatomic, strong) NSPopUpButton *vaultPopup;
+@property (nonatomic, copy) NSArray<NSString *> *vaultCipherIds;
+@property (nonatomic, copy) NSString *selectedCipherId;
+@property (nonatomic, strong) SSButton *sendUserBtn;
+@property (nonatomic, strong) SSButton *sendPassBtn;
+@property (nonatomic, strong) SSButton *sendTotpBtn;
+@property (nonatomic, strong) SSSurfaceBandView *errorBar;
+@property (nonatomic, strong) NSTextField *errorLabel;
+@property (nonatomic, strong) SSRemoteScreenView *screenView;
+@property (nonatomic, strong) SSSurfaceBandView *auxBar;
+@property (nonatomic, strong) NSTextField *auxLabel;
+@property (nonatomic, strong) SSInputBoxView *auxInput;
+@property (nonatomic, strong) SSButton *auxSendBtn;
+@property (nonatomic, copy) NSString *lastSessionId;
+@property (nonatomic) uint64_t lastFrameSeq;
+@property (nonatomic) BOOL hasRenderedFrame;
+- (instancetype)initWithWindowId:(uint64_t)winId;
+- (void)renderPane:(NSDictionary *)pane width:(CGFloat)width height:(CGFloat)height palette:(SSPalette *)p;
+@end
+
+@implementation SSRemoteLoginPaneView
+- (instancetype)initWithWindowId:(uint64_t)winId {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    _windowId = winId;
+    __weak SSRemoteLoginPaneView *weakSelf = self;
+
+    _headerBar = [[SSSurfaceBandView alloc] initWithFrame:NSZeroRect];
+    [self addSubview:_headerBar];
+
+    _titleLabel = ssMakeLabel(NSZeroRect, @"", 14.0, NSFontWeightSemibold, [NSColor whiteColor]);
+    _reasonLabel = ssMakeLabel(NSZeroRect, @"", 12.0, NSFontWeightRegular, [NSColor grayColor]);
+    [_headerBar addSubview:_titleLabel];
+    [_headerBar addSubview:_reasonLabel];
+
+    _backBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _backBtn.tier = SSButtonTierQuiet;
+    _backBtn.leadingIcon = SSIconBack;
+    _backBtn.toolTip = @"遠隔ページで戻る";
+    _backBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s) ss_rust_remote_login_navigate(s.windowId, 0);
+    };
+    [_headerBar addSubview:_backBtn];
+
+    _reloadBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _reloadBtn.tier = SSButtonTierQuiet;
+    _reloadBtn.leadingIcon = SSIconReload;
+    _reloadBtn.toolTip = @"遠隔ページを再読み込み";
+    _reloadBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s) ss_rust_remote_login_navigate(s.windowId, 2);
+    };
+    [_headerBar addSubview:_reloadBtn];
+
+    _completeBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _completeBtn.tier = SSButtonTierPrimary;
+    _completeBtn.title = @"ログイン完了";
+    _completeBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s && s.completeBtn.enabled) ss_rust_remote_login_complete(s.windowId);
+    };
+    [_headerBar addSubview:_completeBtn];
+
+    _cancelBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _cancelBtn.tier = SSButtonTierDestructive;
+    _cancelBtn.title = @"中止";
+    _cancelBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s && s.cancelBtn.enabled) ss_rust_remote_login_cancel(s.windowId);
+    };
+    [_headerBar addSubview:_cancelBtn];
+
+    _closeBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _closeBtn.tier = SSButtonTierQuiet;
+    _closeBtn.title = @"閉じる";
+    _closeBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s) ss_rust_remote_login_close(s.windowId);
+    };
+    [_headerBar addSubview:_closeBtn];
+
+    _urlPill = [[SSSurfaceBandView alloc] initWithFrame:NSZeroRect];
+    _urlPill.cornerRadius = 6.0;
+    [_headerBar addSubview:_urlPill];
+
+    _urlLabel = ssMakeLabel(NSZeroRect, @"", 12.0, NSFontWeightRegular, [NSColor grayColor]);
+    _urlLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    [_urlPill addSubview:_urlLabel];
+
+    _tabPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _tabPopup.target = self;
+    _tabPopup.action = @selector(onTabPopupChanged:);
+    _tabPopup.hidden = YES;
+    [_headerBar addSubview:_tabPopup];
+
+    _vaultBar = [[SSSurfaceBandView alloc] initWithFrame:NSZeroRect];
+    _vaultBar.hidden = YES;
+    [self addSubview:_vaultBar];
+
+    _vaultLabel = ssMakeLabel(NSZeroRect, @"Bitwarden", 12.0, NSFontWeightMedium, [NSColor grayColor]);
+    [_vaultBar addSubview:_vaultLabel];
+
+    _vaultPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _vaultPopup.target = self;
+    _vaultPopup.action = @selector(onVaultPopupChanged:);
+    [_vaultBar addSubview:_vaultPopup];
+
+    _sendUserBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _sendUserBtn.tier = SSButtonTierSecondary;
+    _sendUserBtn.title = @"IDを入力";
+    _sendUserBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s && s.selectedCipherId.length > 0) {
+            ss_rust_remote_login_send_vault_field(s.windowId, s.selectedCipherId.UTF8String, 0);
+        }
+    };
+    [_vaultBar addSubview:_sendUserBtn];
+
+    _sendPassBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _sendPassBtn.tier = SSButtonTierSecondary;
+    _sendPassBtn.title = @"パスワードを入力";
+    _sendPassBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s && s.selectedCipherId.length > 0) {
+            ss_rust_remote_login_send_vault_field(s.windowId, s.selectedCipherId.UTF8String, 1);
+        }
+    };
+    [_vaultBar addSubview:_sendPassBtn];
+
+    _sendTotpBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _sendTotpBtn.tier = SSButtonTierSecondary;
+    _sendTotpBtn.title = @"TOTPを入力";
+    _sendTotpBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (s && s.selectedCipherId.length > 0) {
+            ss_rust_remote_login_send_vault_field(s.windowId, s.selectedCipherId.UTF8String, 2);
+        }
+    };
+    [_vaultBar addSubview:_sendTotpBtn];
+
+    _errorBar = [[SSSurfaceBandView alloc] initWithFrame:NSZeroRect];
+    _errorBar.hidden = YES;
+    [self addSubview:_errorBar];
+    _errorLabel = ssMakeLabel(NSZeroRect, @"", 12.0, NSFontWeightMedium, [NSColor redColor]);
+    [_errorBar addSubview:_errorLabel];
+
+    _screenView = [[SSRemoteScreenView alloc] initWithFrame:NSZeroRect];
+    _screenView.windowId = winId;
+    [self addSubview:_screenView];
+
+    _auxBar = [[SSSurfaceBandView alloc] initWithFrame:NSZeroRect];
+    [self addSubview:_auxBar];
+
+    _auxLabel = ssMakeLabel(NSZeroRect, @"補助入力", 12.0, NSFontWeightMedium, [NSColor grayColor]);
+    [_auxBar addSubview:_auxLabel];
+
+    _auxInput = [[SSInputBoxView alloc] initWithFrame:NSZeroRect secure:YES];
+    _auxInput.placeholderText = @"フォーカス欄へテキスト送信（マスク入力）";
+    _auxInput.onSubmit = ^(NSString *value) {
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (!s || value.length == 0) return;
+        ss_rust_remote_login_insert_text(s.windowId, value.UTF8String, false);
+        [s.auxInput setCommittedTextValue:@""];
+    };
+    [_auxBar addSubview:_auxInput];
+
+    _auxSendBtn = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _auxSendBtn.tier = SSButtonTierSecondary;
+    _auxSendBtn.title = @"送信";
+    _auxSendBtn.onClick = ^{
+        SSRemoteLoginPaneView *s = weakSelf;
+        if (!s) return;
+        NSString *val = s.auxInput.textField.stringValue ?: @"";
+        if (val.length > 0) {
+            ss_rust_remote_login_insert_text(s.windowId, val.UTF8String, false);
+            [s.auxInput setCommittedTextValue:@""];
+        }
+    };
+    [_auxBar addSubview:_auxSendBtn];
+
+    return self;
+}
+
+- (void)onTabPopupChanged:(id)sender {
+    (void)sender;
+    NSInteger idx = self.tabPopup.indexOfSelectedItem;
+    if (idx >= 0 && (NSUInteger)idx < self.tabIds.count) {
+        NSString *tid = self.tabIds[(NSUInteger)idx];
+        ss_rust_remote_login_switch_tab(self.windowId, tid.UTF8String);
+    }
+}
+
+- (void)onVaultPopupChanged:(id)sender {
+    (void)sender;
+    NSInteger idx = self.vaultPopup.indexOfSelectedItem;
+    if (idx >= 0 && (NSUInteger)idx < self.vaultCipherIds.count) {
+        NSString *cid = self.vaultCipherIds[(NSUInteger)idx];
+        self.selectedCipherId = cid;
+        ss_rust_remote_login_select_vault_candidate(self.windowId, cid.UTF8String);
+    }
+}
+
+- (void)renderPane:(NSDictionary *)pane width:(CGFloat)width height:(CGFloat)height palette:(SSPalette *)p {
+    self.palette = p;
+    self.frame = NSMakeRect(0.0, 0.0, width, height);
+    BOOL busy = [pane[@"busy"] boolValue];
+    BOOL completePrimary = [pane[@"complete_primary"] boolValue];
+    NSString *sid = [pane[@"session_id"] isKindOfClass:NSString.class] ? pane[@"session_id"] : @"";
+    NSString *wsName = [pane[@"workspace_name"] isKindOfClass:NSString.class] ? pane[@"workspace_name"] : @"Workspace";
+    NSString *reason = [pane[@"reason"] isKindOfClass:NSString.class] ? pane[@"reason"] : @"";
+    NSString *urlStr = [pane[@"url"] isKindOfClass:NSString.class] ? pane[@"url"] : @"";
+    NSString *errStr = [pane[@"error"] isKindOfClass:NSString.class] ? pane[@"error"] : @"";
+    uint32_t vw = (uint32_t)[pane[@"viewport_width"] unsignedIntValue];
+    uint32_t vh = (uint32_t)[pane[@"viewport_height"] unsignedIntValue];
+    uint64_t frameSeq = [pane[@"frame_seq"] unsignedLongLongValue];
+    BOOL hasFrame = [pane[@"has_frame"] boolValue];
+
+    // Header bar (2 compact rows: 40 + 34 = 74px)
+    CGFloat headerH = 74.0;
+    self.headerBar.frame = NSMakeRect(0.0, 0.0, width, headerH);
+    self.headerBar.fillColor = p.surfaceSubtle;
+    self.headerBar.bottomBorderColor = p.borderSubtle;
+
+    CGFloat pad = 12.0;
+    CGFloat closeW = 62.0;
+    CGFloat cancelW = 58.0;
+    CGFloat completeW = 104.0;
+    CGFloat rightX = width - pad;
+    self.closeBtn.frame = NSMakeRect(rightX - closeW, 6.0, closeW, 28.0);
+    rightX -= closeW + 6.0;
+    self.cancelBtn.frame = NSMakeRect(rightX - cancelW, 6.0, cancelW, 28.0);
+    rightX -= cancelW + 6.0;
+    self.completeBtn.frame = NSMakeRect(rightX - completeW, 6.0, completeW, 28.0);
+    rightX -= completeW + 8.0;
+
+    self.backBtn.frame = NSMakeRect(pad, 6.0, 28.0, 28.0);
+    self.reloadBtn.frame = NSMakeRect(pad + 32.0, 6.0, 28.0, 28.0);
+    CGFloat titleX = pad + 68.0;
+    CGFloat titleW = MAX(80.0, rightX - titleX);
+    self.titleLabel.stringValue = [NSString stringWithFormat:@"遠隔ログイン代行 — %@", wsName];
+    self.titleLabel.textColor = p.onSurface;
+    if (reason.length > 0 && titleW > 220.0) {
+        CGFloat wsW = MIN(220.0, titleW * 0.55);
+        self.titleLabel.frame = NSMakeRect(titleX, 10.0, wsW, 20.0);
+        self.reasonLabel.hidden = NO;
+        self.reasonLabel.stringValue = reason;
+        self.reasonLabel.textColor = p.muted;
+        self.reasonLabel.frame = NSMakeRect(titleX + wsW + 8.0, 12.0, MAX(40.0, titleW - wsW - 8.0), 16.0);
+    } else {
+        self.titleLabel.frame = NSMakeRect(titleX, 10.0, titleW, 20.0);
+        self.reasonLabel.hidden = YES;
+    }
+
+    self.completeBtn.tier = completePrimary ? SSButtonTierPrimary : SSButtonTierSecondary;
+    self.completeBtn.enabled = !busy;
+    self.cancelBtn.enabled = !busy;
+    self.closeBtn.enabled = YES;
+    for (SSButton *b in @[self.backBtn, self.reloadBtn, self.completeBtn, self.cancelBtn, self.closeBtn]) {
+        b.palette = p;
+        [b setNeedsDisplay:YES];
+    }
+
+    // Row 2 of header: URL pill + optional multi-tab switcher
+    NSArray<NSDictionary *> *tabs = [pane[@"tabs"] isKindOfClass:NSArray.class] ? pane[@"tabs"] : @[];
+    CGFloat urlRight = width - pad;
+    if (tabs.count > 1) {
+        CGFloat popW = MIN(220.0, width * 0.30);
+        self.tabPopup.hidden = NO;
+        self.tabPopup.frame = NSMakeRect(urlRight - popW, 41.0, popW, 24.0);
+        urlRight -= popW + 8.0;
+        NSMutableArray<NSString *> *ids = [NSMutableArray arrayWithCapacity:tabs.count];
+        [self.tabPopup removeAllItems];
+        NSInteger activeIdx = 0;
+        for (NSUInteger i = 0; i < tabs.count; i++) {
+            NSDictionary *t = tabs[i];
+            NSString *tid = [t[@"id"] isKindOfClass:NSString.class] ? t[@"id"] : @"";
+            NSString *ttitle = [t[@"title"] isKindOfClass:NSString.class] && [t[@"title"] length] > 0
+                ? t[@"title"]
+                : ([t[@"url"] isKindOfClass:NSString.class] ? t[@"url"] : @"Tab");
+            [ids addObject:tid];
+            [self.tabPopup addItemWithTitle:[NSString stringWithFormat:@"タブ %lu: %@", (unsigned long)(i + 1), ttitle]];
+            if ([t[@"is_active"] boolValue]) activeIdx = (NSInteger)i;
+        }
+        self.tabIds = ids;
+        [self.tabPopup selectItemAtIndex:activeIdx];
+    } else {
+        self.tabPopup.hidden = YES;
+        self.tabIds = @[];
+    }
+    self.urlPill.frame = NSMakeRect(pad, 41.0, MAX(120.0, urlRight - pad), 24.0);
+    self.urlPill.fillColor = p.surfaceSunken;
+    self.urlPill.boxBorderColor = p.borderSubtle;
+    self.urlLabel.frame = NSMakeRect(8.0, 4.0, MAX(40.0, NSWidth(self.urlPill.frame) - 16.0), 16.0);
+    self.urlLabel.stringValue = urlStr;
+    self.urlLabel.textColor = p.muted;
+
+    CGFloat curY = headerH;
+
+    // Optional Bitwarden quick-send strip
+    BOOL vaultUnlocked = [pane[@"vault_unlocked"] boolValue];
+    NSArray<NSDictionary *> *cands = [pane[@"vault_candidates"] isKindOfClass:NSArray.class] ? pane[@"vault_candidates"] : @[];
+    if (vaultUnlocked && cands.count > 0) {
+        CGFloat vBarH = 40.0;
+        self.vaultBar.hidden = NO;
+        self.vaultBar.frame = NSMakeRect(0.0, curY, width, vBarH);
+        self.vaultBar.fillColor = p.surfaceSubtle;
+        self.vaultBar.bottomBorderColor = p.borderSubtle;
+
+        CGFloat btnTotpW = 92.0;
+        CGFloat btnPassW = 122.0;
+        CGFloat btnUserW = 80.0;
+        CGFloat vx = width - pad;
+        self.sendTotpBtn.frame = NSMakeRect(vx - btnTotpW, 6.0, btnTotpW, 28.0);
+        vx -= btnTotpW + 6.0;
+        self.sendPassBtn.frame = NSMakeRect(vx - btnPassW, 6.0, btnPassW, 28.0);
+        vx -= btnPassW + 6.0;
+        self.sendUserBtn.frame = NSMakeRect(vx - btnUserW, 6.0, btnUserW, 28.0);
+        vx -= btnUserW + 10.0;
+
+        self.vaultLabel.frame = NSMakeRect(pad, 12.0, 68.0, 16.0);
+        self.vaultLabel.textColor = p.muted;
+        CGFloat popX = pad + 72.0;
+        self.vaultPopup.frame = NSMakeRect(popX, 8.0, MAX(100.0, vx - popX), 24.0);
+
+        NSString *selCid = [pane[@"selected_cipher_id"] isKindOfClass:NSString.class] ? pane[@"selected_cipher_id"] : @"";
+        NSMutableArray<NSString *> *cids = [NSMutableArray arrayWithCapacity:cands.count];
+        [self.vaultPopup removeAllItems];
+        NSInteger selIdx = 0;
+        NSDictionary *selCand = cands.firstObject;
+        for (NSUInteger i = 0; i < cands.count; i++) {
+            NSDictionary *c = cands[i];
+            NSString *cid = [c[@"cipher_id"] isKindOfClass:NSString.class] ? c[@"cipher_id"] : @"";
+            NSString *cname = [c[@"name"] isKindOfClass:NSString.class] ? c[@"name"] : @"Login";
+            NSString *uhint = [c[@"username_hint"] isKindOfClass:NSString.class] ? c[@"username_hint"] : @"";
+            NSString *label = uhint.length > 0 ? [NSString stringWithFormat:@"%@ (%@)", cname, uhint] : cname;
+            [cids addObject:cid];
+            [self.vaultPopup addItemWithTitle:label];
+            if ([cid isEqualToString:selCid]) {
+                selIdx = (NSInteger)i;
+                selCand = c;
+            }
+        }
+        self.vaultCipherIds = cids;
+        if (cids.count > 0) {
+            [self.vaultPopup selectItemAtIndex:selIdx];
+            self.selectedCipherId = cids[(NSUInteger)selIdx];
+        }
+        self.sendUserBtn.enabled = !busy && self.selectedCipherId.length > 0;
+        self.sendPassBtn.enabled = !busy && [selCand[@"has_password"] boolValue];
+        self.sendTotpBtn.enabled = !busy && [selCand[@"has_totp"] boolValue];
+        for (SSButton *b in @[self.sendUserBtn, self.sendPassBtn, self.sendTotpBtn]) {
+            b.palette = p;
+            [b setNeedsDisplay:YES];
+        }
+        curY += vBarH;
+    } else {
+        self.vaultBar.hidden = YES;
+        self.vaultCipherIds = @[];
+        self.selectedCipherId = nil;
+    }
+
+    // Optional error bar
+    if (errStr.length > 0) {
+        CGFloat errH = 28.0;
+        self.errorBar.hidden = NO;
+        self.errorBar.frame = NSMakeRect(0.0, curY, width, errH);
+        self.errorBar.fillColor = p.dangerSubtle;
+        self.errorLabel.frame = NSMakeRect(pad, 6.0, MAX(80.0, width - pad * 2.0), 16.0);
+        self.errorLabel.stringValue = errStr;
+        self.errorLabel.textColor = p.danger;
+        curY += errH;
+    } else {
+        self.errorBar.hidden = YES;
+    }
+
+    // Footer auxiliary masked text input bar
+    CGFloat auxH = 44.0;
+    CGFloat screenH = MAX(120.0, height - curY - auxH);
+    self.screenView.frame = NSMakeRect(0.0, curY, width, screenH);
+    self.screenView.palette = p;
+    self.screenView.viewportWidth = vw;
+    self.screenView.viewportHeight = vh;
+
+    BOOL sessionChanged = ![sid isEqualToString:(self.lastSessionId ?: @"")];
+    if (sessionChanged) {
+        self.lastSessionId = sid;
+        self.lastFrameSeq = 0;
+        self.hasRenderedFrame = NO;
+        self.screenView.frameImage = nil;
+    }
+    if (hasFrame && (!self.hasRenderedFrame || frameSeq != self.lastFrameSeq)) {
+        size_t pngLen = 0;
+        uint8_t *pngPtr = ss_rust_copy_remote_login_frame_png(self.windowId, &pngLen);
+        if (pngPtr && pngLen > 0) {
+            NSData *data = [NSData dataWithBytes:pngPtr length:pngLen];
+            ss_rust_free_bytes(pngPtr, pngLen);
+            NSImage *img = [[NSImage alloc] initWithData:data];
+            if (img) {
+                self.screenView.frameImage = img;
+                self.lastFrameSeq = frameSeq;
+                self.hasRenderedFrame = YES;
+            }
+        } else if (pngPtr) {
+            ss_rust_free_bytes(pngPtr, pngLen);
+        }
+    }
+    [self.screenView setNeedsDisplay:YES];
+
+    self.auxBar.frame = NSMakeRect(0.0, curY + screenH, width, auxH);
+    self.auxBar.fillColor = p.surfaceSubtle;
+    self.auxBar.topBorderColor = p.borderSubtle;
+    self.auxLabel.frame = NSMakeRect(pad, 14.0, 56.0, 16.0);
+    self.auxLabel.textColor = p.muted;
+    CGFloat sendW = 64.0;
+    CGFloat inputX = pad + 62.0;
+    CGFloat inputW = MAX(120.0, width - inputX - sendW - pad - 8.0);
+    self.auxInput.frame = NSMakeRect(inputX, 7.0, inputW, 30.0);
+    [self.auxInput applyPalette:p];
+    self.auxSendBtn.frame = NSMakeRect(inputX + inputW + 8.0, 7.0, sendW, 30.0);
+    self.auxSendBtn.palette = p;
+    self.auxSendBtn.enabled = !busy;
+    [self.auxSendBtn setNeedsDisplay:YES];
+}
+@end
+
 // --- Per-Workspace Browser Window Controller ---
 @class SSSidebarDragGhostView, SSSidebarDropIndicatorView;
 @interface SSBrowserWindowController : NSObject <NSWindowDelegate>
@@ -2940,6 +3579,7 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSFlippedView *tabDocumentView;
 @property (nonatomic, strong) NSScrollView *settingsScroll;
 @property (nonatomic, strong) SSSettingsPaneView *settingsPane;
+@property (nonatomic, strong) SSRemoteLoginPaneView *remoteLoginPane;
 @property (nonatomic, strong) NSView *webViewContainer;
 @property (nonatomic, strong) SSToastBannerView *toastView;
 @property (nonatomic, strong) SSOverlayBackdropView *overlayBackdrop;
@@ -2952,6 +3592,7 @@ static void ssPresentWindow(NSWindow *window) {
 @property (nonatomic, strong) SSButton *addressCopyButton;
 @property (nonatomic, strong) SSButton *addressShareButton;
 @property (nonatomic, strong) SSButton *vaultButton;
+@property (nonatomic, strong) SSButton *remoteLoginButton;
 @property (nonatomic, strong) SSButton *downloadsButton;
 @property (nonatomic, strong) SSButton *hamburgerButton;
 @property (nonatomic, strong) SSButton *workspaceSelectButton;
@@ -5952,6 +6593,15 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionVaultPrimary);
     };
 
+    _remoteLoginButton = [[SSButton alloc] initWithFrame:NSZeroRect];
+    _remoteLoginButton.leadingIcon = SSIconBell;
+    [_remoteLoginButton setAccessibilityElement:YES];
+    _remoteLoginButton.accessibilityRole = NSAccessibilityButtonRole;
+    _remoteLoginButton.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionRemoteLoginBell);
+    };
+
     _downloadsButton = [[SSButton alloc] initWithFrame:NSZeroRect];
     _downloadsButton.clipsToBounds = NO;
     _downloadsButton.tier = SSButtonTierQuiet;
@@ -5977,6 +6627,7 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     [_toolbarView addSubview:_reloadStopButton];
     [_toolbarView addSubview:_addressBox];
     [_toolbarView addSubview:_vaultButton];
+    [_toolbarView addSubview:_remoteLoginButton];
     [_toolbarView addSubview:_downloadsButton];
     [_toolbarView addSubview:_hamburgerButton];
 
@@ -6088,9 +6739,13 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [ring addObject:self.addressShareButton];
     }
     [ring addObjectsFromArray:@[
-        self.vaultButton, self.downloadsButton, self.hamburgerButton
+        self.vaultButton, self.remoteLoginButton, self.downloadsButton, self.hamburgerButton
     ]];
-    if (!self.settingsScroll.hidden && self.settingsPane) {
+    if (self.remoteLoginPane && !self.remoteLoginPane.hidden) {
+        [ring addObject:self.remoteLoginPane.screenView];
+        [ring addObject:self.remoteLoginPane.auxInput.textField];
+        [ring addObject:self.remoteLoginPane.auxSendBtn];
+    } else if (!self.settingsScroll.hidden && self.settingsPane) {
         ssCollectFocusableSubviews(self.settingsPane, ring);
     } else if (!self.webViewContainer.hidden && self.activeTabId) {
         WKWebView *web = self.liveWebViews[self.activeTabId].webView;
@@ -6797,6 +7452,16 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.vaultButton.menu = vaultMenu;
     [self.vaultButton setNeedsDisplay:YES];
 
+    NSDictionary *rlDict = [vm[@"remote_login"] isKindOfClass:NSDictionary.class] ? vm[@"remote_login"] : @{};
+    self.remoteLoginButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"remote_login_rect"]) fromView:self.rootView];
+    self.remoteLoginButton.palette = p;
+    self.remoteLoginButton.leadingIcon = SSIconBell;
+    self.remoteLoginButton.tier = [rlDict[@"tier"] isEqual:@"secondary"] ? SSButtonTierSecondary : SSButtonTierQuiet;
+    self.remoteLoginButton.badge = [rlDict[@"badge"] isKindOfClass:NSString.class] ? rlDict[@"badge"] : nil;
+    self.remoteLoginButton.toolTip = [rlDict[@"tooltip"] isKindOfClass:NSString.class] ? rlDict[@"tooltip"] : @"遠隔ログイン依頼";
+    self.remoteLoginButton.accessibilityLabel = [rlDict[@"accessibility_label"] isKindOfClass:NSString.class] ? rlDict[@"accessibility_label"] : @"遠隔ログイン依頼";
+    [self.remoteLoginButton setNeedsDisplay:YES];
+
     self.downloadsButton.frame = [self.toolbarView convertRect:ssRectFromDict(vm[@"downloads_rect"]) fromView:self.rootView];
     self.downloadsButton.palette = p;
     [self.downloadsButton setNeedsDisplay:YES];
@@ -6805,10 +7470,24 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     self.hamburgerButton.palette = p;
     self.hamburgerButton.updateHighlight = [vm[@"hamburger_update_highlight"] boolValue];
     self.hamburgerButton.accessibilityLabel = self.hamburgerButton.updateHighlight ? @"設定（更新あり）" : @"設定";
-    BOOL openSettings = [vm[@"settings_open"] boolValue];
-    self.window.settingsOpen = openSettings;
-    self.webViewContainer.hidden = openSettings;
+    NSDictionary *rlPaneDict = [vm[@"remote_login_pane"] isKindOfClass:NSDictionary.class] ? vm[@"remote_login_pane"] : nil;
+    BOOL openRemotePane = (rlPaneDict != nil);
+    BOOL openSettings = !openRemotePane && [vm[@"settings_open"] boolValue];
+    self.window.settingsOpen = openSettings || openRemotePane;
+    self.webViewContainer.hidden = openSettings || openRemotePane;
     self.settingsScroll.hidden = !openSettings;
+    if (openRemotePane) {
+        if (!self.remoteLoginPane) {
+            self.remoteLoginPane = [[SSRemoteLoginPaneView alloc] initWithWindowId:self.windowId];
+            [self.rootView addSubview:self.remoteLoginPane positioned:NSWindowBelow relativeTo:self.toastView];
+        }
+        self.remoteLoginPane.hidden = NO;
+        [self.remoteLoginPane renderPane:rlPaneDict width:webRect.size.width height:webRect.size.height palette:p];
+        self.remoteLoginPane.frame = webRect;
+    } else if (self.remoteLoginPane) {
+        [self.remoteLoginPane removeFromSuperview];
+        self.remoteLoginPane = nil;
+    }
     if (openSettings) {
         self.settingsScroll.frame = webRect;
         self.settingsScroll.backgroundColor = p.surface;
@@ -6998,9 +7677,13 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     CGFloat toastW = MIN(MAX(180.0, textW + 48.0), MAX(180.0, webRect.size.width - 24.0));
     CGFloat toastH = 34.0;
     CGFloat toastX = MAX(webRect.origin.x + 12.0, NSMaxX(webRect) - toastW - 14.0);
+    CGFloat toastY = webRect.origin.y + 12.0;
+    if (self.remoteLoginPane && !self.remoteLoginPane.hidden) {
+        toastY = NSMinY(self.remoteLoginPane.frame) + NSMinY(self.remoteLoginPane.screenView.frame) + 12.0;
+    }
     self.toastView.frame = NSMakeRect(
         toastX,
-        webRect.origin.y + 12.0,
+        toastY,
         toastW,
         toastH
     );
@@ -7059,6 +7742,9 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     } else if ([overlay isEqualToString:@"vault_candidate_popover"]) {
         sigObj[@"vault_rect"] = vm[@"vault_rect"] ?: @{};
         sigObj[@"candidates"] = vm[@"candidates"] ?: @[];
+    } else if ([overlay isEqualToString:@"remote_login_popover"]) {
+        sigObj[@"remote_login_rect"] = vm[@"remote_login_rect"] ?: @{};
+        sigObj[@"remote_login"] = vm[@"remote_login"] ?: @{};
     }
 
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:sigObj options:0 error:nil];
@@ -7219,7 +7905,8 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [sub removeFromSuperview];
     }
 
-    BOOL isPopover = [overlay isEqualToString:@"vault_candidate_popover"];
+    BOOL isPopover = [overlay isEqualToString:@"vault_candidate_popover"] ||
+                     [overlay isEqualToString:@"remote_login_popover"];
     self.overlayBackdrop.scrimColor = isPopover ? [NSColor clearColor] : self.palette.scrim;
 
     self.renderedOverlayKind = overlay;
@@ -7246,8 +7933,10 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
         [self buildVaultManageSheetInBackdropWithVm:vm
                                    savedEditorDraft:savedEditorDraft
                                       priorFocusKey:priorFocusKey];
-    } else if (isPopover) {
+    } else if ([overlay isEqualToString:@"vault_candidate_popover"]) {
         [self buildCandidatePopoverInBackdropWithVm:vm];
+    } else if ([overlay isEqualToString:@"remote_login_popover"]) {
+        [self buildRemoteLoginPopoverInBackdropWithVm:vm];
     }
     [self.overlayBackdrop setNeedsDisplay:YES];
 }
@@ -8816,6 +9505,158 @@ static NSArray<NSDictionary *> *ssSidebarLayoutSignature(NSDictionary *vm) {
     }
 }
 
+- (void)buildRemoteLoginPopoverInBackdropWithVm:(NSDictionary *)vm {
+    SSPalette *p = self.palette;
+    NSDictionary *rl = [vm[@"remote_login"] isKindOfClass:NSDictionary.class] ? vm[@"remote_login"] : @{};
+    BOOL syncConfigured = [rl[@"sync_configured"] boolValue];
+    BOOL checking = [rl[@"checking"] boolValue];
+    NSString *errStr = [rl[@"error"] isKindOfClass:NSString.class] ? rl[@"error"] : nil;
+    NSArray<NSDictionary *> *sessions = [rl[@"sessions"] isKindOfClass:NSArray.class] ? rl[@"sessions"] : @[];
+
+    NSRect bellRect = [self.remoteLoginButton convertRect:self.remoteLoginButton.bounds toView:self.overlayBackdrop];
+    NSSize rootSz = self.rootView.bounds.size;
+
+    CGFloat cardW = 408.0;
+    CGFloat headerH = 44.0;
+    CGFloat footerH = 48.0;
+    CGFloat rowH = 84.0;
+    CGFloat rowGap = 8.0;
+    CGFloat contentH = sessions.count > 0
+        ? (CGFloat)sessions.count * rowH + (CGFloat)(sessions.count - 1) * rowGap
+        : 76.0;
+    CGFloat maxCardH = MAX(190.0, rootSz.height - 60.0);
+    CGFloat maxScrollH = MIN(310.0, MAX(76.0, maxCardH - headerH - footerH - 12.0));
+    CGFloat scrollH = MIN(contentH, maxScrollH);
+    CGFloat cardH = headerH + scrollH + 8.0 + footerH;
+
+    CGFloat cardX = MAX(12.0, MIN(rootSz.width - cardW - 12.0, NSMaxX(bellRect) - cardW));
+    NSRect cardRect = NSMakeRect(cardX, NSMaxY(bellRect) + 7.0, cardW, cardH);
+
+    SSSurfaceBandView *card = [[SSSurfaceBandView alloc] initWithFrame:cardRect];
+    card.fillColor = p.surfaceRaised;
+    card.boxBorderColor = p.borderSubtle;
+    card.cornerRadius = 12.0;
+    card.castsFloatingShadow = YES;
+    self.overlayBackdrop.cardView = card;
+    [self.overlayBackdrop addSubview:card];
+
+    [card addSubview:ssMakeLabel(NSMakeRect(16.0, 12.0, cardW - 56.0, 20.0),
+                                 @"遠隔ログイン依頼", 14.0, NSFontWeightSemibold, p.onSurface)];
+
+    __weak SSBrowserWindowController *weakSelf = self;
+    SSButton *closeBtn = [[SSButton alloc] initWithFrame:NSMakeRect(cardW - 38.0, 9.0, 26.0, 26.0)];
+    closeBtn.tier = SSButtonTierQuiet;
+    closeBtn.leadingIcon = SSIconClose;
+    closeBtn.palette = p;
+    closeBtn.onClick = ^{
+        SSBrowserWindowController *s = weakSelf;
+        if (s) ss_rust_on_overlay_dismiss(s.windowId);
+    };
+    [card addSubview:closeBtn];
+
+    NSMutableArray<NSView *> *loopViews = [NSMutableArray array];
+
+    if (!syncConfigured || sessions.count == 0) {
+        NSString *msg = !syncConfigured
+            ? @"同期サーバーが未設定です。設定から同期サーバー URL を設定すると遠隔ログイン依頼を自動受信します。"
+            : (errStr.length > 0 ? errStr : @"待機中の遠隔ログイン依頼はありません。");
+        NSColor *msgColor = (syncConfigured && errStr.length > 0) ? p.danger : p.muted;
+        NSTextField *emptyLbl = ssMakeLabel(NSMakeRect(16.0, headerH + 8.0, cardW - 32.0, 56.0),
+                                            msg, 12.5, NSFontWeightRegular, msgColor);
+        emptyLbl.lineBreakMode = NSLineBreakByWordWrapping;
+        emptyLbl.maximumNumberOfLines = 3;
+        [card addSubview:emptyLbl];
+    } else {
+        BOOL needsScroll = (contentH > scrollH + 0.5);
+        NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(12.0, headerH, cardW - 24.0, scrollH)];
+        scrollView.drawsBackground = NO;
+        scrollView.borderType = NSNoBorder;
+        scrollView.hasVerticalScroller = needsScroll;
+        scrollView.hasHorizontalScroller = NO;
+        scrollView.autohidesScrollers = YES;
+        scrollView.scrollerStyle = NSScrollerStyleOverlay;
+
+        CGFloat rowW = scrollView.bounds.size.width - (needsScroll ? 10.0 : 0.0);
+        SSFlippedView *docView = [[SSFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, scrollView.bounds.size.width, contentH)];
+        scrollView.documentView = docView;
+        [card addSubview:scrollView];
+
+        CGFloat y = 0.0;
+        for (NSUInteger i = 0; i < sessions.count; i++) {
+            NSDictionary *sess = sessions[i];
+            NSString *sid = [sess[@"session_id"] isKindOfClass:NSString.class] ? sess[@"session_id"] : @"";
+            NSString *wsName = [sess[@"workspace_name"] isKindOfClass:NSString.class] ? sess[@"workspace_name"] : @"Workspace";
+            NSString *reason = [sess[@"reason"] isKindOfClass:NSString.class] ? sess[@"reason"] : @"";
+            NSString *urlStr = [sess[@"url"] isKindOfClass:NSString.class] ? sess[@"url"] : @"";
+
+            SSSurfaceBandView *rowCard = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, y, rowW, rowH)];
+            rowCard.fillColor = p.surface;
+            rowCard.boxBorderColor = p.borderSubtle;
+            rowCard.cornerRadius = 8.0;
+            [docView addSubview:rowCard];
+
+            CGFloat openW = 86.0;
+            CGFloat textW = MAX(120.0, rowW - openW - 30.0);
+            [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 10.0, textW, 18.0),
+                                            wsName, 14.0, NSFontWeightMedium, p.onSurface)];
+            NSString *subText = reason.length > 0 ? reason : urlStr;
+            [rowCard addSubview:ssMakeLabel(NSMakeRect(12.0, 32.0, textW, 16.0),
+                                            subText, 12.0, NSFontWeightRegular, p.muted)];
+            NSTextField *urlLbl = ssMakeLabel(NSMakeRect(12.0, 52.0, textW, 16.0),
+                                              urlStr, 11.5, NSFontWeightRegular, p.muted);
+            urlLbl.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+            [rowCard addSubview:urlLbl];
+
+            SSButton *openBtn = [[SSButton alloc] initWithFrame:NSMakeRect(rowW - openW - 10.0, 28.0, openW, 28.0)];
+            openBtn.tier = SSButtonTierSecondary;
+            openBtn.title = @"代行を開く";
+            openBtn.palette = p;
+            NSString *sidCopy = [sid copy];
+            openBtn.onClick = ^{
+                SSBrowserWindowController *s = weakSelf;
+                if (s && sidCopy.length > 0) ss_rust_remote_login_open(s.windowId, sidCopy.UTF8String);
+            };
+            [rowCard addSubview:openBtn];
+            [loopViews addObject:openBtn];
+
+            y += rowH + rowGap;
+        }
+    }
+
+    CGFloat footTop = headerH + scrollH + 8.0;
+    SSSurfaceBandView *footDivider = [[SSSurfaceBandView alloc] initWithFrame:NSMakeRect(0.0, footTop, cardW, 1.0)];
+    footDivider.fillColor = p.borderSubtle;
+    [card addSubview:footDivider];
+
+    if (syncConfigured) {
+        SSButton *refreshBtn = [[SSButton alloc] initWithFrame:NSMakeRect(12.0, footTop + 10.0, 108.0, 28.0)];
+        refreshBtn.tier = SSButtonTierSecondary;
+        refreshBtn.title = checking ? @"確認中…" : @"今すぐ確認";
+        refreshBtn.enabled = !checking;
+        refreshBtn.palette = p;
+        refreshBtn.onClick = ^{ ss_rust_poll_remote_login_sessions(); };
+        [card addSubview:refreshBtn];
+        [loopViews addObject:refreshBtn];
+    } else {
+        SSButton *settingsBtn = [[SSButton alloc] initWithFrame:NSMakeRect(12.0, footTop + 10.0, 112.0, 28.0)];
+        settingsBtn.tier = SSButtonTierSecondary;
+        settingsBtn.title = @"設定を開く";
+        settingsBtn.palette = p;
+        settingsBtn.onClick = ^{
+            SSBrowserWindowController *s = weakSelf;
+            if (s) ss_rust_on_toolbar_action(s.windowId, SSToolbarActionSettings);
+        };
+        [card addSubview:settingsBtn];
+        [loopViews addObject:settingsBtn];
+    }
+
+    [loopViews addObject:closeBtn];
+    ssWireClosedKeyViewLoop(loopViews);
+    if (loopViews.firstObject) {
+        [self.window makeFirstResponder:loopViews.firstObject];
+    }
+}
+
 @end
 
 // --- Global macOS Application Delegate, Timers & Lifecycle ---
@@ -8825,6 +9666,7 @@ static BOOL gAppFinishedLaunching = NO;
 static uint32_t gFinishLaunchingCount = 0;
 static NSTimer *gStateFlushTimer = nil;
 static NSTimer *gSmokeCaptureTimer = nil;
+static NSTimer *gRemoteLoginPollTimer = nil;
 
 static bool ssHasQuartzGuiSession(void) {
     CFDictionaryRef session = CGSessionCopyCurrentDictionary();
@@ -8882,6 +9724,13 @@ static void ssCancelSmokeCaptureTimer(void) {
     if (gSmokeCaptureTimer) {
         [gSmokeCaptureTimer invalidate];
         gSmokeCaptureTimer = nil;
+    }
+}
+
+static void ssCancelRemoteLoginPollTimer(void) {
+    if (gRemoteLoginPollTimer) {
+        [gRemoteLoginPollTimer invalidate];
+        gRemoteLoginPollTimer = nil;
     }
 }
 
@@ -9465,7 +10314,15 @@ uint32_t ss_macos_nsapp_browser_window_count(void) {
 void ss_macos_app_run(void) {
     @autoreleasepool {
         gAppLoopRunning = YES;
+        ssCancelRemoteLoginPollTimer();
+        gRemoteLoginPollTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                                repeats:YES
+                                                                  block:^(NSTimer *timer) {
+            (void)timer;
+            ss_rust_poll_remote_login_sessions();
+        }];
         [NSApp run];
+        ssCancelRemoteLoginPollTimer();
         gAppLoopRunning = NO;
     }
 }
@@ -9473,6 +10330,7 @@ void ss_macos_app_run(void) {
 void ss_macos_app_teardown(void) {
     @autoreleasepool {
         gAppLoopRunning = NO;
+        ssCancelRemoteLoginPollTimer();
         ssTeardownAllWindowsAndObservers();
         [NSFileManager.defaultManager removeItemAtPath:ssPromisedDropsRootDir() error:nil];
     }
@@ -11029,8 +11887,10 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
         } else if (ctrl.addressCopyButton.nextKeyView != ctrl.vaultButton) {
             return false;
         }
-        if (ctrl.vaultButton.nextKeyView != ctrl.downloadsButton ||
+        if (ctrl.vaultButton.nextKeyView != ctrl.remoteLoginButton ||
+            ctrl.remoteLoginButton.nextKeyView != ctrl.downloadsButton ||
             ctrl.downloadsButton.nextKeyView != ctrl.hamburgerButton ||
+            !ctrl.remoteLoginButton.canBecomeKeyView ||
             !ctrl.downloadsButton.canBecomeKeyView) return false;
 
         if ([vm[@"active_overlay"] isEqual:@"vault_candidate_popover"]) {
@@ -11044,7 +11904,8 @@ bool ss_macos_window_check_chrome(uint64_t win_id, const char *view_model_json) 
             @"back_rect": ctrl.backButton, @"forward_rect": ctrl.forwardButton,
             @"reload_stop_rect": ctrl.reloadStopButton, @"address_rect": ctrl.addressBox,
             @"address_go_rect": ctrl.addressGoButton, @"address_copy_rect": ctrl.addressCopyButton,
-            @"vault_rect": ctrl.vaultButton, @"downloads_rect": ctrl.downloadsButton,
+            @"vault_rect": ctrl.vaultButton, @"remote_login_rect": ctrl.remoteLoginButton,
+            @"downloads_rect": ctrl.downloadsButton,
             @"hamburger_rect": ctrl.hamburgerButton,
             @"workspace_select_rect": ctrl.workspaceSelectButton,
             @"workspace_add_rect": ctrl.workspaceAddButton, @"new_tab_rect": ctrl.addTabButton

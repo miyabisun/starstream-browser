@@ -171,7 +171,7 @@ fn controller_endpoint_configuration_and_toolbar_layout_sync() {
     ctrl.open_new_window(Some(win1));
     let win2 = WindowId(2);
 
-    // Unset by default: share button hidden, address bar 316px at 800x560.
+    // Unset by default: share button hidden, address bar 282px at 800x560.
     for win in [win1, win2] {
         let vm = ctrl.build_window_view_model(win, 800., 560.).unwrap();
         assert_eq!(
@@ -183,8 +183,8 @@ fn controller_endpoint_configuration_and_toolbar_layout_sync() {
             "can_share_url must be false when endpoint unset"
         );
         assert_eq!(
-            vm.address_rect.width, 316.0,
-            "minimum-window address bar stays 316px when endpoint unset"
+            vm.address_rect.width, 282.0,
+            "minimum-window address bar stays 282px when endpoint unset"
         );
         assert!(
             vm.settings.share_endpoint.is_empty(),
@@ -230,8 +230,8 @@ fn controller_endpoint_configuration_and_toolbar_layout_sync() {
             "share button disabled on about:blank"
         );
         assert_eq!(
-            vm.address_rect.width, 282.0,
-            "minimum-window address bar shrinks to 282px when share visible"
+            vm.address_rect.width, 248.0,
+            "minimum-window address bar shrinks to 248px when share visible"
         );
         assert_eq!(
             vm.settings.share_endpoint, endpoint,
@@ -239,7 +239,7 @@ fn controller_endpoint_configuration_and_toolbar_layout_sync() {
         );
     }
 
-    // Clear endpoint -> button hidden again and address bar restored to 316px.
+    // Clear endpoint -> button hidden again and address bar restored to 282px.
     ctrl.set_share_endpoint("").unwrap();
     let vm_cleared = ctrl.build_window_view_model(win1, 800., 560.).unwrap();
     assert_eq!(
@@ -247,8 +247,8 @@ fn controller_endpoint_configuration_and_toolbar_layout_sync() {
         "clearing endpoint hides share button"
     );
     assert_eq!(
-        vm_cleared.address_rect.width, 316.0,
-        "clearing endpoint restores 316px address bar width"
+        vm_cleared.address_rect.width, 282.0,
+        "clearing endpoint restores 282px address bar width"
     );
     assert_eq!(
         normalize_endpoint_url(&vm_cleared.settings.share_endpoint).unwrap(),

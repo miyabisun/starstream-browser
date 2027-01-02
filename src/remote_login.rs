@@ -5,7 +5,7 @@
 //! preserving the authenticated browser session inside the target isolated Workspace.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -277,6 +277,10 @@ pub trait RemoteLoginHost: Send + Sync + 'static {
     fn reload(&self, workspace_id: Uuid) -> Result<(), McpBackendError>;
 
     fn switch_tab(&self, workspace_id: Uuid, tab_id: TabId) -> Result<(), McpBackendError>;
+
+    fn on_session_started(&self, _session_id: &str, _workspace_id: Uuid) {}
+
+    fn on_session_finished(&self, _session_id: &str, _workspace_id: Uuid, _status: SessionStatus) {}
 }
 
 struct SessionEntry {
@@ -313,6 +317,32 @@ impl RemoteLoginManager {
             host,
             sync: Arc::new((Mutex::new(ManagerState::default()), Condvar::new())),
         }
+    }
+
+    pub fn active_hosted_session_ids(&self) -> HashSet<String> {
+        let (lock, _) = &*self.sync;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .sessions
+            .values()
+            .filter(|e| e.status == SessionStatus::Active)
+            .map(|e| e.session_id.clone())
+            .collect()
+    }
+
+    pub fn active_hosted_workspace_ids(&self) -> HashSet<Uuid> {
+        let (lock, _) = &*self.sync;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .sessions
+            .values()
+            .filter(|e| e.status == SessionStatus::Active)
+            .map(|e| e.workspace_id)
+            .collect()
     }
 
     pub fn request_remote_login(
@@ -423,6 +453,10 @@ impl RemoteLoginManager {
         );
         cvar.notify_all();
         drop(guard);
+
+        if initial_upload.status == SessionStatus::Active {
+            self.host.on_session_started(&result.session_id, ws_id);
+        }
 
         Ok(result)
     }
@@ -635,6 +669,8 @@ impl RemoteLoginManager {
         if let Some(handle) = worker {
             let _ = handle.join();
         }
+        self.host
+            .on_session_finished(sid, ws_id, SessionStatus::Cancelled);
 
         Ok(McpRemoteLoginCancelResult {
             session_id: sid.to_owned(),
@@ -678,6 +714,8 @@ impl RemoteLoginManager {
             if let Some(handle) = worker {
                 let _ = handle.join();
             }
+            self.host
+                .on_session_finished(&sid, workspace_id, SessionStatus::Cancelled);
         }
     }
 }
@@ -740,6 +778,7 @@ enum PollResult {
     TransientError,
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_relay_worker(ctx: &RelayWorkerContext) {
     let agent = build_http_agent();
     let mut last_seq = 0u64;
@@ -758,11 +797,15 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
                     viewer_connected = vc;
                     update_session_live_state(&ctx.sync, &ctx.session_id, status, vc);
                     if status != SessionStatus::Active {
+                        ctx.host
+                            .on_session_finished(&ctx.session_id, ctx.workspace_id, status);
                         return;
                     }
                 }
                 FramePushOutcome::Closed(status) => {
                     finish_session_status(&ctx.sync, &ctx.session_id, status);
+                    ctx.host
+                        .on_session_finished(&ctx.session_id, ctx.workspace_id, status);
                     return;
                 }
                 FramePushOutcome::Unchanged | FramePushOutcome::TransientError => {
@@ -794,6 +837,8 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
                     resp.viewer_connected,
                 );
                 if resp.status != SessionStatus::Active {
+                    ctx.host
+                        .on_session_finished(&ctx.session_id, ctx.workspace_id, resp.status);
                     return;
                 }
                 if !resp.events.is_empty()
@@ -807,11 +852,29 @@ fn run_relay_worker(ctx: &RelayWorkerContext) {
                         &mut last_frame_sent,
                     )
                 {
+                    let final_status = {
+                        let (lock, _) = &*ctx.sync;
+                        let g = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.sessions
+                            .get(&ctx.session_id)
+                            .map_or(SessionStatus::Cancelled, |e| e.status)
+                    };
+                    if final_status != SessionStatus::Active {
+                        ctx.host.on_session_finished(
+                            &ctx.session_id,
+                            ctx.workspace_id,
+                            final_status,
+                        );
+                    }
                     return;
                 }
             }
             PollResult::Closed(status) => {
                 finish_session_status(&ctx.sync, &ctx.session_id, status);
+                ctx.host
+                    .on_session_finished(&ctx.session_id, ctx.workspace_id, status);
                 return;
             }
             PollResult::TransientError => {

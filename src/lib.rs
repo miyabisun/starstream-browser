@@ -16,6 +16,7 @@ pub mod macos;
 pub mod mcp;
 pub mod password_gen;
 pub mod remote_login;
+pub mod remote_login_viewer;
 pub mod runtime_loader;
 pub mod storage;
 pub mod tabs;

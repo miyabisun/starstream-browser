@@ -493,6 +493,14 @@ enum MainTask {
         tx: SyncSender<AdminResponse>,
     },
     SyncReady,
+    RemoteLoginHostedStarted {
+        session_id: String,
+        workspace_id: Uuid,
+    },
+    RemoteLoginHostedFinished {
+        session_id: String,
+        completed: bool,
+    },
     AdminSyncDone {
         rules_result: Result<crate::url_clean_sync::Outcome, String>,
         workspace_result: Result<crate::workspace_sync::SyncOutcome, String>,
@@ -1134,6 +1142,7 @@ fn finish_admin_sync_on_main(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_lines)]
 extern "C" fn ss_linux_rust_on_idle_tick() {
     loop {
         let next = MAIN_QUEUE.lock().ok().and_then(|mut q| q.pop_front());
@@ -1206,7 +1215,30 @@ extern "C" fn ss_linux_rust_on_idle_tick() {
                 let fx = with_runtime_mut(|rt| {
                     let mut effects = rt.controller.finish_clean_sync();
                     effects.extend(rt.controller.finish_workspace_sync());
+                    effects.extend(rt.controller.finish_remote_login_viewer_events());
                     effects
+                })
+                .unwrap_or_default();
+                if !fx.is_empty() {
+                    execute_effects(fx);
+                }
+            }
+            MainTask::RemoteLoginHostedStarted {
+                session_id,
+                workspace_id,
+            } => {
+                with_runtime_mut(|rt| {
+                    rt.controller
+                        .register_hosted_remote_login_session(&session_id, workspace_id);
+                });
+            }
+            MainTask::RemoteLoginHostedFinished {
+                session_id,
+                completed,
+            } => {
+                let fx = with_runtime_mut(|rt| {
+                    rt.controller
+                        .unregister_hosted_remote_login_session(&session_id, completed)
                 })
                 .unwrap_or_default();
                 if !fx.is_empty() {
@@ -1298,6 +1330,29 @@ impl RemoteLoginHost for LinuxRemoteLoginHost {
             tx,
         })
         .map(|_| ())
+    }
+
+    fn on_session_started(&self, session_id: &str, workspace_id: Uuid) {
+        if DAEMON_ACTIVE.load(Ordering::Relaxed) {
+            push_main_task(MainTask::RemoteLoginHostedStarted {
+                session_id: session_id.to_owned(),
+                workspace_id,
+            });
+        }
+    }
+
+    fn on_session_finished(
+        &self,
+        session_id: &str,
+        _workspace_id: Uuid,
+        status: crate::remote_login::SessionStatus,
+    ) {
+        if DAEMON_ACTIVE.load(Ordering::Relaxed) {
+            push_main_task(MainTask::RemoteLoginHostedFinished {
+                session_id: session_id.to_owned(),
+                completed: status == crate::remote_login::SessionStatus::Completed,
+            });
+        }
     }
 }
 
