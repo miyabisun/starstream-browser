@@ -29,6 +29,8 @@ pub mod url_clean_sync;
 pub mod url_input;
 pub mod url_share;
 pub mod vaultwarden;
+#[cfg(any(target_os = "windows", test))]
+pub mod windows;
 pub mod workspace;
 pub mod workspace_sync;
 
@@ -129,10 +131,19 @@ fn run_smoke_verify_action(out_dir: &std::path::Path, state_path: Option<PathBuf
         println!("smoke-verify succeeded: {}", out_dir.display());
         0
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = windows::smoke::run_smoke_verify(out_dir, state_path) {
+            eprintln!("smoke-verify failed: {err}");
+            return 1;
+        }
+        println!("smoke-verify succeeded: {}", out_dir.display());
+        0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (out_dir, state_path);
-        eprintln!("smoke-verify requires macOS AppKit and WKWebView");
+        eprintln!("smoke-verify requires macOS AppKit/WKWebView or Windows Win32/WebView2");
         1
     }
 }
@@ -156,6 +167,19 @@ fn run_app_action(
         }
         0
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = windows::run_native_app(
+            state_path.to_path_buf(),
+            smoke_capture_png,
+            background || std::env::var("STARSTREAM_SMOKE_BACKGROUND").as_deref() == Ok("1"),
+            mcp_listen,
+        ) {
+            eprintln!("starstream-browser error: {err}");
+            return 1;
+        }
+        0
+    }
     #[cfg(target_os = "linux")]
     {
         let _ = (smoke_capture_png, background);
@@ -165,11 +189,11 @@ fn run_app_action(
         }
         0
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (state_path, smoke_capture_png, background, mcp_listen);
         println!(
-            "starstream-browser {} (native shell requires macOS 14+ or Linux WebKit2GTK)",
+            "starstream-browser {} (native shell requires macOS 14+, Windows 10/11 WebView2, or Linux WebKit2GTK)",
             version()
         );
         0

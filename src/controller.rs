@@ -2786,6 +2786,7 @@ impl AppController {
         effects
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn set_sync_url_for_admin(&mut self, url: Option<String>) -> Result<(), String> {
         let old_url = self.persisted.url_clean_sync_url.clone();
         let old_rev = self.persisted.url_clean_sync_revision;
@@ -9291,9 +9292,9 @@ mod tests {
         );
         let args = relative_ctrl.restart_cli_args().expect("restart args");
         assert_eq!(args[0], "--state", "forwards --state flag");
+        let resolved_arg = std::path::Path::new(&args[1]);
         assert!(
-            std::path::Path::new(&args[1]).is_absolute()
-                && args[1].ends_with("profiles/custom-state.json"),
+            resolved_arg.is_absolute() && resolved_arg.ends_with("profiles/custom-state.json"),
             "absolutizes relative custom state path for self-update relaunch"
         );
     }

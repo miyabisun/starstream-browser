@@ -5,7 +5,7 @@ use std::{
     fmt, fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    path::{Component, Path, PathBuf},
+    path::{Component, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -727,7 +727,18 @@ pub fn is_allowed_host_header(host: &str) -> bool {
     port.is_none_or(|p| p.parse::<u16>().is_ok())
 }
 
-/// Validates that `raw` is a safe `.png` file path directly under `/tmp/` without traversal or symlinks.
+fn screenshot_temp_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// Validates that `raw` is a safe `.png` file path directly under `/tmp/` (or `%TEMP%` on Windows) without traversal or symlinks.
 pub fn validate_screenshot_output_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -736,9 +747,10 @@ pub fn validate_screenshot_output_path(raw: &str) -> Result<PathBuf, String> {
     if trimmed.ends_with('/') || trimmed.ends_with('\\') {
         return Err("screenshot output_path must be a .png file, not a directory".into());
     }
+    let tmp_root = screenshot_temp_root();
     let path = PathBuf::from(trimmed);
-    if !path.starts_with("/tmp") {
-        return Err("screenshot output_path must be under /tmp/".into());
+    if !path.starts_with(&tmp_root) {
+        return Err("screenshot output_path must be under the system temp directory".into());
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("screenshot output_path must not contain '..'".into());
@@ -751,16 +763,16 @@ pub fn validate_screenshot_output_path(raw: &str) -> Result<PathBuf, String> {
         return Err("screenshot output_path must end with .png".into());
     }
 
-    let canonical_tmp = fs::canonicalize(Path::new("/tmp"))
-        .map_err(|err| format!("failed to resolve /tmp: {err}"))?;
+    let canonical_tmp =
+        fs::canonicalize(&tmp_root).map_err(|err| format!("failed to resolve temp root: {err}"))?;
     let parent = path
         .parent()
         .ok_or_else(|| "screenshot output_path has no parent directory".to_owned())?;
-    if parent != Path::new("/tmp") {
-        let mut cursor = PathBuf::from("/tmp");
-        let rel = parent
-            .strip_prefix("/tmp")
-            .map_err(|_| "screenshot output_path must be under /tmp/".to_owned())?;
+    if parent != tmp_root {
+        let mut cursor = tmp_root.clone();
+        let rel = parent.strip_prefix(&tmp_root).map_err(|_| {
+            "screenshot output_path must be under the system temp directory".to_owned()
+        })?;
         for comp in rel.components() {
             cursor.push(comp);
             let meta = fs::symlink_metadata(&cursor)
@@ -773,7 +785,7 @@ pub fn validate_screenshot_output_path(raw: &str) -> Result<PathBuf, String> {
     let canonical_parent = fs::canonicalize(parent)
         .map_err(|err| format!("screenshot parent directory does not exist: {err}"))?;
     if !canonical_parent.starts_with(&canonical_tmp) {
-        return Err("screenshot output_path escapes /tmp".into());
+        return Err("screenshot output_path escapes temp directory".into());
     }
     if let Ok(meta) = fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.is_file())
@@ -2830,26 +2842,31 @@ mod tests {
 
     #[test]
     fn screenshot_output_path_rejects_outside_tmp_traversal_and_symlinks() {
+        let tmp_root = screenshot_temp_root();
         let dir = tempfile::Builder::new()
             .prefix("ss-mcp-shot-")
-            .tempdir_in("/tmp")
-            .expect("tempdir in /tmp");
+            .tempdir_in(&tmp_root)
+            .expect("tempdir in temp root");
         let ok_path = dir.path().join("capture.png");
         assert!(
             validate_screenshot_output_path(ok_path.to_str().expect("utf8")).is_ok(),
-            "regular .png under /tmp must pass validation"
+            "regular .png under temp root must pass validation"
         );
 
+        let traversal = tmp_root.join("..").join("outside.png");
+        let dot_only = tmp_root.join(".png");
+        let jpg_path = tmp_root.join("capture.jpg");
+        let trailing_slash = format!("{}/", tmp_root.join("dir.png").display());
         for bad in [
-            "/etc/passwd.png",
-            "/tmp/../outside.png",
-            "/tmp/.png",
-            "/tmp/capture.jpg",
-            "/tmp/dir.png/",
-            "",
+            "/etc/passwd.png".to_owned(),
+            traversal.to_string_lossy().into_owned(),
+            dot_only.to_string_lossy().into_owned(),
+            jpg_path.to_string_lossy().into_owned(),
+            trailing_slash,
+            String::new(),
         ] {
             assert!(
-                validate_screenshot_output_path(bad).is_err(),
+                validate_screenshot_output_path(&bad).is_err(),
                 "unsafe screenshot path must be rejected: {bad}"
             );
         }
@@ -3172,7 +3189,7 @@ mod tests {
         );
         let shot_dir = tempfile::Builder::new()
             .prefix("ss-mcp-out-")
-            .tempdir_in("/tmp")
+            .tempdir_in(screenshot_temp_root())
             .expect("tmp dir");
         let shot_file = shot_dir.path().join("page.png");
         let shot = call(

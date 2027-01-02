@@ -451,13 +451,15 @@ fn install_versioned_core(runtime_dir: &Path, clean_ver: &str, download: &Path) 
     }
 
     let tmp_ver_dir = versions_dir.join(format!(".tmp-{clean_ver}-{}", Uuid::new_v4()));
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
+        builder.create(&tmp_ver_dir)?;
     }
-    builder.create(&tmp_ver_dir)?;
+    #[cfg(not(unix))]
+    fs::DirBuilder::new().create(&tmp_ver_dir)?;
     let staged_dylib = tmp_ver_dir.join(CORE_DYLIB_NAME);
     let place_result = (|| -> Result<PathBuf> {
         fs::rename(download, &staged_dylib)?;
@@ -609,13 +611,17 @@ impl Drop for Scratch {
 }
 fn stage_dir(parent: &Path) -> Result<Scratch> {
     let path = parent.join(format!(".update-{}", Uuid::new_v4()));
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
+        builder
+            .create(&path)
+            .map_err(|_| UpdaterError::Permission)?;
     }
-    builder
+    #[cfg(not(unix))]
+    fs::DirBuilder::new()
         .create(&path)
         .map_err(|_| UpdaterError::Permission)?;
     Ok(Scratch(path))

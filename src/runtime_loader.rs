@@ -198,13 +198,15 @@ pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
             if let Some(parent) = dir.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
                 builder.mode(0o700);
+                builder.create(dir)?;
             }
-            builder.create(dir)?;
+            #[cfg(not(unix))]
+            fs::DirBuilder::new().create(dir)?;
         }
         Err(err) => return Err(err),
     }
@@ -311,17 +313,15 @@ fn verify_entry_security(path: &Path, expect_dir: bool) -> bool {
     } else {
         kind.is_file()
     };
-    if !kind_matches {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != current_euid() || (meta.mode() & 0o022) != 0 {
-            return false;
-        }
+        kind_matches && meta.uid() == current_euid() && (meta.mode() & 0o022) == 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        kind_matches
+    }
 }
 
 fn read_verified_file_to_string(path: &Path) -> Option<String> {
@@ -521,6 +521,11 @@ mod tests {
             custom_runtime_dir_override(),
             expected_env_override,
             "env helper mirrors STARSTREAM_RUNTIME_DIR"
+        );
+        assert_eq!(CORE_ABI_VERSION, 1, "stable core ABI version");
+        assert!(
+            !resolve_runtime_dir().as_os_str().is_empty(),
+            "resolved runtime directory is non-empty"
         );
     }
 

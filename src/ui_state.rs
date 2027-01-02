@@ -846,8 +846,8 @@ pub fn cli_usage_text() -> &'static str {
        --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
        --mcp-listen <HOST:PORT|off>        Override local MCP HTTP listen address (default: 127.0.0.1:45921)\n  \
        --smoke-background                  Keep smoke windows transparent and inactive\n  \
-       --smoke-verify <DIR>                Run automated macOS UI & isolation verification into <DIR>\n  \
-       --smoke-capture-window-png <PATH>   Capture initial macOS window screenshot to <PATH> (.png)\n  \
+       --smoke-verify <DIR>                Run automated macOS/Windows UI & isolation verification into <DIR>\n  \
+       --smoke-capture-window-png <PATH>   Capture initial macOS/Windows window screenshot to <PATH> (.png)\n  \
        --print-info-plist                  Print macOS Starstream.app Info.plist XML to stdout\n  \
        -V, --version                       Print version and exit\n  \
        -h, --help                          Print this help message and exit"

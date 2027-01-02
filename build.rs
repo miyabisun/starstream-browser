@@ -9,6 +9,11 @@ fn main() {
         println!("cargo:rustc-link-lib=dl");
         return;
     }
+    if target_os == "windows" {
+        // Windows uses pure-Rust Win32 + Direct2D + WebView2 bindings; no C/ObjC bridge needed.
+        let _ = cc::Build::new();
+        return;
+    }
     if target_os != "macos" {
         // Reference `cc::Build` on non-macOS/Linux hosts so Cargo's unused-dependency lint stays clean.
         let _ = cc::Build::new();
