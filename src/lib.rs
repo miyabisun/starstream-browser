@@ -11,6 +11,7 @@ pub mod download;
 pub mod favicon;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod mcp;
 pub mod password_gen;
 pub mod runtime_loader;
 pub mod storage;
@@ -70,6 +71,7 @@ where
             print!("{}", macos_info_plist_xml(version()));
             0
         }
+        CliAction::McpStdio { url } => mcp::run_stdio_bridge(&url),
         CliAction::SmokeVerify {
             out_dir,
             state_path,
@@ -94,7 +96,9 @@ where
             state_path,
             background,
             smoke_capture_png,
+            mcp_listen,
         } => {
+            let _ = mcp_listen;
             #[cfg(target_os = "macos")]
             {
                 if let Err(err) = macos::run_native_app(

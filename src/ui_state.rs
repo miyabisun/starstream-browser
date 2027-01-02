@@ -248,6 +248,9 @@ pub enum CliAction {
     Version,
     Help,
     PrintInfoPlist,
+    McpStdio {
+        url: String,
+    },
     SmokeVerify {
         out_dir: PathBuf,
         state_path: Option<PathBuf>,
@@ -256,6 +259,7 @@ pub enum CliAction {
         state_path: PathBuf,
         background: bool,
         smoke_capture_png: Option<PathBuf>,
+        mcp_listen: Option<String>,
     },
 }
 
@@ -696,15 +700,51 @@ pub fn default_state_path() -> PathBuf {
 }
 
 pub fn cli_usage_text() -> &'static str {
-    "Usage: starstream-browser [OPTIONS]\n\n\
+    "Usage: starstream-browser [OPTIONS]\n       \
+     starstream-browser mcp [--url <HTTP_MCP_URL>]\n\n\
+     Commands:\n  \
+       mcp [--url <HTTP_MCP_URL>]          Run MCP stdio bridge to a local Starstream HTTP MCP server\n\n\
      Options:\n  \
        --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
+       --mcp-listen <HOST:PORT|off>        Override local MCP HTTP listen address (default: 127.0.0.1:45921)\n  \
        --smoke-background                  Keep smoke windows transparent and inactive\n  \
        --smoke-verify <DIR>                Run automated macOS UI & isolation verification into <DIR>\n  \
        --smoke-capture-window-png <PATH>   Capture initial macOS window screenshot to <PATH> (.png)\n  \
        --print-info-plist                  Print macOS Starstream.app Info.plist XML to stdout\n  \
        -V, --version                       Print version and exit\n  \
        -h, --help                          Print this help message and exit"
+}
+
+fn validate_mcp_listen_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Ok("off".to_owned());
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| addr.to_string())
+        .map_err(|_| {
+            format!("--mcp-listen must be a valid <HOST:PORT> socket address or 'off': {raw}")
+        })
+}
+
+fn validate_mcp_url_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| format!("invalid MCP server URL: {raw}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(format!(
+            "MCP server URL must use http:// or https:// with a host: {raw}"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn default_mcp_stdio_url() -> String {
+    std::env::var("STARSTREAM_MCP_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("http://{}/mcp", crate::storage::DEFAULT_MCP_LISTEN_ADDR))
 }
 
 fn validate_smoke_capture_png_path(raw: &str) -> Result<PathBuf, String> {
@@ -734,13 +774,37 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().peekable();
     let _program = iter.next();
+
+    if iter.peek().is_some_and(|arg| arg.as_ref() == "mcp") {
+        let _ = iter.next();
+        let mut explicit_url: Option<String> = None;
+        while let Some(raw_arg) = iter.next() {
+            match raw_arg.as_ref() {
+                "-h" | "--help" => return Ok(CliAction::Help),
+                "-V" | "--version" => return Ok(CliAction::Version),
+                "--url" => {
+                    let Some(val) = iter.next() else {
+                        return Err("--url requires an HTTP(S) MCP endpoint URL".into());
+                    };
+                    explicit_url = Some(validate_mcp_url_arg(val.as_ref())?);
+                }
+                other => return Err(format!("unrecognized mcp option: {other}")),
+            }
+        }
+        let url = match explicit_url {
+            Some(u) => u,
+            None => validate_mcp_url_arg(&default_mcp_stdio_url())?,
+        };
+        return Ok(CliAction::McpStdio { url });
+    }
 
     let mut explicit_state: Option<PathBuf> = None;
     let mut background = false;
     let mut smoke_out_dir: Option<PathBuf> = None;
     let mut smoke_capture_png: Option<PathBuf> = None;
+    let mut mcp_listen: Option<String> = None;
 
     while let Some(raw_arg) = iter.next() {
         let arg = raw_arg.as_ref();
@@ -757,6 +821,12 @@ where
                     return Err("--state path cannot be empty".into());
                 }
                 explicit_state = Some(PathBuf::from(trimmed));
+            }
+            "--mcp-listen" => {
+                let Some(val) = iter.next() else {
+                    return Err("--mcp-listen requires a <HOST:PORT> or 'off' argument".into());
+                };
+                mcp_listen = Some(validate_mcp_listen_arg(val.as_ref())?);
             }
             "--smoke-background" => background = true,
             "--smoke-verify" => {
@@ -802,6 +872,7 @@ where
         state_path,
         background: background || smoke_capture_png.is_some(),
         smoke_capture_png,
+        mcp_listen,
     })
 }
 
@@ -1467,6 +1538,7 @@ mod tests {
                 state_path: mac_path.clone(),
                 background: false,
                 smoke_capture_png: None,
+                mcp_listen: None,
             },
             "macOS LaunchServices -psn_ argument ignored cleanly"
         );
@@ -1510,6 +1582,7 @@ mod tests {
                 state_path: PathBuf::from("/tmp/app-state.json"),
                 background: true,
                 smoke_capture_png: Some(PathBuf::from("/tmp/launch-window.png")),
+                mcp_listen: None,
             },
             "--smoke-capture-window-png with valid .png path parsed into RunApp"
         );
@@ -1666,5 +1739,106 @@ mod tests {
                 assert_eq!(resolve_shortcut_for_platform("n", mods, mac), None);
             }
         }
+    }
+
+    #[test]
+    fn parses_mcp_listen_flag_and_mcp_stdio_subcommand() {
+        let default_path = PathBuf::from("/tmp/state.json");
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "--mcp-listen", "127.0.0.1:0"],
+                None,
+                default_path.clone(),
+            )
+            .expect("valid ephemeral mcp listen addr"),
+            CliAction::RunApp {
+                state_path: default_path.clone(),
+                background: false,
+                smoke_capture_png: None,
+                mcp_listen: Some("127.0.0.1:0".to_owned()),
+            },
+            "--mcp-listen 127.0.0.1:0 parses cleanly"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "--mcp-listen", "OFF"],
+                None,
+                default_path.clone(),
+            )
+            .expect("valid mcp listen off"),
+            CliAction::RunApp {
+                state_path: default_path.clone(),
+                background: false,
+                smoke_capture_png: None,
+                mcp_listen: Some("off".to_owned()),
+            },
+            "--mcp-listen off disables MCP server explicitly"
+        );
+        for bad in ["", "localhost:45921", "not-an-addr", "127.0.0.1"] {
+            assert!(
+                parse_cli_args(
+                    ["starstream-browser", "--mcp-listen", bad],
+                    None,
+                    default_path.clone(),
+                )
+                .is_err(),
+                "invalid --mcp-listen value must return Err: {bad}"
+            );
+        }
+        assert!(
+            parse_cli_args(
+                ["starstream-browser", "--mcp-listen"],
+                None,
+                default_path.clone()
+            )
+            .is_err(),
+            "missing --mcp-listen value must return Err"
+        );
+
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "mcp",
+                    "--url",
+                    "http://127.0.0.1:45921/mcp"
+                ],
+                None,
+                default_path.clone(),
+            )
+            .expect("mcp stdio with explicit url"),
+            CliAction::McpStdio {
+                url: "http://127.0.0.1:45921/mcp".to_owned(),
+            },
+            "mcp --url parses into CliAction::McpStdio"
+        );
+        assert!(
+            matches!(
+                parse_cli_args(["starstream-browser", "mcp"], None, default_path.clone())
+                    .expect("mcp stdio default url"),
+                CliAction::McpStdio { ref url } if url.starts_with("http://") || url.starts_with("https://")
+            ),
+            "mcp without --url resolves to default HTTP MCP URL"
+        );
+        for bad_url in ["file:///tmp/mcp", "not-a-url", "ftp://127.0.0.1/mcp"] {
+            assert!(
+                parse_cli_args(
+                    ["starstream-browser", "mcp", "--url", bad_url],
+                    None,
+                    default_path.clone(),
+                )
+                .is_err(),
+                "invalid mcp --url must return Err: {bad_url}"
+            );
+        }
+        assert!(
+            parse_cli_args(
+                ["starstream-browser", "mcp", "--unknown"],
+                None,
+                default_path,
+            )
+            .is_err(),
+            "unknown option under mcp subcommand must return Err"
+        );
     }
 }

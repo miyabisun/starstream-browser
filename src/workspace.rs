@@ -347,12 +347,18 @@ fn normalize_folder(folder: Option<String>) -> Option<String> {
         .filter(|f| !f.is_empty())
 }
 
+const fn default_mcp_allowed() -> bool {
+    true
+}
+
 /// Single isolated Workspace owning an immutable `Uuid` (`WKWebsiteDataStore` identifier) and virtual tabs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     id: Uuid,
     name: String,
     preferred_vault_folder: Option<String>,
+    #[serde(default = "default_mcp_allowed")]
+    mcp_allowed: bool,
     window_rect: WindowRect,
     #[serde(flatten)]
     display_meta: WindowDisplayMeta,
@@ -369,6 +375,7 @@ impl Workspace {
             id: Uuid::new_v4(),
             name: clean_name,
             preferred_vault_folder: normalize_folder(preferred_vault_folder),
+            mcp_allowed: default_mcp_allowed(),
             window_rect: WindowRect::default(),
             display_meta: WindowDisplayMeta::default(),
             tabs: TabManager::new(),
@@ -380,6 +387,7 @@ impl Workspace {
             id: Uuid::new_v4(),
             name: DEFAULT_WORKSPACE_NAME.to_owned(),
             preferred_vault_folder: None,
+            mcp_allowed: default_mcp_allowed(),
             window_rect: WindowRect::default(),
             display_meta: WindowDisplayMeta::default(),
             tabs: TabManager::new(),
@@ -397,6 +405,10 @@ impl Workspace {
 
     pub fn preferred_vault_folder(&self) -> Option<&str> {
         self.preferred_vault_folder.as_deref()
+    }
+
+    pub const fn is_mcp_allowed(&self) -> bool {
+        self.mcp_allowed
     }
 
     pub const fn window_rect(&self) -> WindowRect {
@@ -588,6 +600,16 @@ impl WorkspaceRegistry {
     ) -> Result<(), WorkspaceError> {
         let ws = self.workspace_mut(id).ok_or(WorkspaceError::NotFound(id))?;
         ws.preferred_vault_folder = normalize_folder(folder);
+        Ok(())
+    }
+
+    pub fn set_workspace_mcp_allowed(
+        &mut self,
+        id: Uuid,
+        allowed: bool,
+    ) -> Result<(), WorkspaceError> {
+        let ws = self.workspace_mut(id).ok_or(WorkspaceError::NotFound(id))?;
+        ws.mcp_allowed = allowed;
         Ok(())
     }
 
@@ -1106,6 +1128,54 @@ mod tests {
         assert!(
             right_next.x >= right_screen.x && right_next.x < right_screen.x + right_screen.width,
             "wrapped cascade must stay on right display: {right_next:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_allowed_defaults_to_true_and_supports_toggling_and_legacy_deserialization() {
+        let mut reg = WorkspaceRegistry::new();
+        let default_id = reg.workspaces()[0].id();
+        assert!(
+            reg.workspace(default_id)
+                .expect("default workspace exists")
+                .is_mcp_allowed(),
+            "default workspace must allow MCP by default"
+        );
+
+        let created_id = reg
+            .create_workspace("Agent", Some("AI".into()))
+            .expect("create workspace");
+        assert!(
+            reg.workspace(created_id)
+                .expect("created workspace exists")
+                .is_mcp_allowed(),
+            "newly created workspace must allow MCP by default"
+        );
+
+        reg.set_workspace_mcp_allowed(created_id, false)
+            .expect("disable mcp on workspace");
+        assert!(
+            !reg.workspace(created_id)
+                .expect("created workspace exists")
+                .is_mcp_allowed(),
+            "workspace mcp_allowed updates to false"
+        );
+        assert_eq!(
+            reg.set_workspace_mcp_allowed(Uuid::nil(), false),
+            Err(WorkspaceError::NotFound(Uuid::nil())),
+            "updating unknown workspace returns NotFound"
+        );
+
+        let mut raw = serde_json::to_value(reg.workspace(default_id).expect("default workspace"))
+            .expect("serialize workspace");
+        raw.as_object_mut()
+            .expect("workspace json object")
+            .remove("mcp_allowed");
+        let restored: Workspace =
+            serde_json::from_value(raw).expect("deserialize legacy workspace without mcp_allowed");
+        assert!(
+            restored.is_mcp_allowed(),
+            "legacy workspace JSON without mcp_allowed must default to true"
         );
     }
 }

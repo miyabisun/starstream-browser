@@ -20,6 +20,41 @@ use crate::{
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const DEFAULT_MCP_LISTEN_ADDR: &str = "127.0.0.1:45921";
+
+fn default_mcp_listen_addr() -> String {
+    DEFAULT_MCP_LISTEN_ADDR.to_owned()
+}
+
+pub fn default_mcp_allowed_vault_folders() -> Vec<String> {
+    vec!["AI".to_owned()]
+}
+
+pub fn normalize_mcp_listen_addr(raw: &str) -> String {
+    raw.trim()
+        .parse::<std::net::SocketAddr>()
+        .map_or_else(|_| default_mcp_listen_addr(), |addr| addr.to_string())
+}
+
+pub fn normalize_mcp_allowed_vault_folders<I, S>(folders: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in folders {
+        let trimmed = entry.as_ref().trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+pub fn parse_comma_separated_folders(raw: &str) -> Vec<String> {
+    normalize_mcp_allowed_vault_folders(raw.split([',', '\n']))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedWindowState {
@@ -120,6 +155,10 @@ pub struct PersistedBrowserState {
     pub open_windows: Vec<PersistedWindowState>,
     #[serde(default)]
     pub last_workspace_id: Option<Uuid>,
+    #[serde(default = "default_mcp_listen_addr")]
+    pub mcp_listen_addr: String,
+    #[serde(default = "default_mcp_allowed_vault_folders")]
+    pub mcp_allowed_vault_folders: Vec<String>,
     pub registry: WorkspaceRegistry,
 }
 
@@ -146,6 +185,8 @@ impl Default for PersistedBrowserState {
             persist_vault_session: default_persist_vault_session(),
             open_windows: Vec::new(),
             last_workspace_id: None,
+            mcp_listen_addr: default_mcp_listen_addr(),
+            mcp_allowed_vault_folders: default_mcp_allowed_vault_folders(),
             registry: WorkspaceRegistry::new(),
         }
     }
@@ -273,7 +314,49 @@ struct RawPersistedBrowserState {
     open_windows: serde_json::Value,
     #[serde(default)]
     last_workspace_id: serde_json::Value,
+    #[serde(default = "default_mcp_listen_addr")]
+    mcp_listen_addr: String,
+    #[serde(default = "default_mcp_allowed_vault_folders")]
+    mcp_allowed_vault_folders: Vec<String>,
     registry: WorkspaceRegistry,
+}
+
+fn resolve_bitwarden_connection(
+    raw: &RawPersistedBrowserState,
+    has_email: bool,
+) -> Result<(BitwardenRegion, bool, Option<String>), StorageError> {
+    let is_legacy_v1 = raw.schema_version == 1
+        && raw.bitwarden_region.is_none()
+        && raw.use_custom_server.is_none();
+    if is_legacy_v1 {
+        if !has_email {
+            return Ok((BitwardenRegion::Us, false, None));
+        }
+        let legacy_raw = raw
+            .vaultwarden_server_url
+            .as_deref()
+            .unwrap_or(BITWARDEN_US_VAULT_URL);
+        let clean_srv = VaultwardenClient::validate_server_url(legacy_raw).map_err(|e| {
+            StorageError::Corrupted(format!("invalid legacy vaultwarden_server_url: {e}"))
+        })?;
+        return Ok(if clean_srv == BITWARDEN_US_VAULT_URL {
+            (BitwardenRegion::Us, false, None)
+        } else if clean_srv == BITWARDEN_EU_VAULT_URL {
+            (BitwardenRegion::Eu, false, None)
+        } else {
+            (BitwardenRegion::Us, true, Some(clean_srv))
+        });
+    }
+    let region = raw.bitwarden_region.unwrap_or_default();
+    let clean_custom = match raw.custom_server_url.as_deref().map(str::trim) {
+        Some(u) if !u.is_empty() => Some(
+            VaultwardenClient::validate_server_url(u)
+                .map_err(|e| StorageError::Corrupted(format!("invalid custom_server_url: {e}")))?,
+        ),
+        _ => None,
+    };
+    let use_custom = raw.use_custom_server.unwrap_or(false) && clean_custom.is_some();
+    Ok((region, use_custom, clean_custom))
 }
 
 pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
@@ -297,7 +380,8 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
 
     let clean_email = raw
         .bitwarden_email
-        .or(raw.vaultwarden_email)
+        .clone()
+        .or_else(|| raw.vaultwarden_email.clone())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
@@ -306,42 +390,8 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         .filter(|id| !id.is_nil())
         .unwrap_or_else(Uuid::new_v4);
 
-    let is_legacy_v1 = raw.schema_version == 1
-        && raw.bitwarden_region.is_none()
-        && raw.use_custom_server.is_none();
-
-    let (bitwarden_region, use_custom_server, custom_server_url) = if is_legacy_v1 {
-        if clean_email.is_none() {
-            (BitwardenRegion::Us, false, None)
-        } else {
-            let legacy_raw = raw
-                .vaultwarden_server_url
-                .as_deref()
-                .unwrap_or(BITWARDEN_US_VAULT_URL);
-            let clean_srv = VaultwardenClient::validate_server_url(legacy_raw).map_err(|e| {
-                StorageError::Corrupted(format!("invalid legacy vaultwarden_server_url: {e}"))
-            })?;
-            if clean_srv == BITWARDEN_US_VAULT_URL {
-                (BitwardenRegion::Us, false, None)
-            } else if clean_srv == BITWARDEN_EU_VAULT_URL {
-                (BitwardenRegion::Eu, false, None)
-            } else {
-                (BitwardenRegion::Us, true, Some(clean_srv))
-            }
-        }
-    } else {
-        let region = raw.bitwarden_region.unwrap_or_default();
-        let clean_custom = match raw.custom_server_url.as_deref().map(str::trim) {
-            Some(u) if !u.is_empty() => {
-                Some(VaultwardenClient::validate_server_url(u).map_err(|e| {
-                    StorageError::Corrupted(format!("invalid custom_server_url: {e}"))
-                })?)
-            }
-            _ => None,
-        };
-        let use_custom = raw.use_custom_server.unwrap_or(false) && clean_custom.is_some();
-        (region, use_custom, clean_custom)
-    };
+    let (bitwarden_region, use_custom_server, custom_server_url) =
+        resolve_bitwarden_connection(&raw, clean_email.is_some())?;
 
     let mut registry = raw.registry;
     registry
@@ -381,6 +431,10 @@ pub fn load_state(path: &Path) -> Result<PersistedBrowserState, StorageError> {
         open_windows: normalize_windows(&raw.open_windows, &registry),
         last_workspace_id: parse_uuid(&raw.last_workspace_id)
             .filter(|id| registry.workspace(*id).is_some()),
+        mcp_listen_addr: normalize_mcp_listen_addr(&raw.mcp_listen_addr),
+        mcp_allowed_vault_folders: normalize_mcp_allowed_vault_folders(
+            raw.mcp_allowed_vault_folders,
+        ),
         registry,
     })
 }
@@ -1118,6 +1172,68 @@ mod tests {
         assert!(
             lws.tabs().stacks().is_empty(),
             "missing stacks defaults to empty"
+        );
+    }
+
+    #[test]
+    fn mcp_settings_migrate_normalize_and_preserve_explicit_empty_folder_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+
+        let mut raw = serde_json::to_value(PersistedBrowserState::default())
+            .expect("serialize default state");
+        raw.as_object_mut()
+            .expect("state object")
+            .remove("mcp_listen_addr");
+        raw.as_object_mut()
+            .expect("state object")
+            .remove("mcp_allowed_vault_folders");
+        fs::write(&path, raw.to_string()).expect("write legacy json");
+
+        let loaded = load_state(&path).expect("load legacy state");
+        assert_eq!(
+            loaded.mcp_listen_addr, DEFAULT_MCP_LISTEN_ADDR,
+            "missing mcp_listen_addr defaults to 127.0.0.1:45921"
+        );
+        assert_eq!(
+            loaded.mcp_allowed_vault_folders,
+            vec!["AI".to_owned()],
+            "missing mcp_allowed_vault_folders defaults to [\"AI\"]"
+        );
+
+        let mut explicit_empty = loaded;
+        explicit_empty.mcp_allowed_vault_folders.clear();
+        explicit_empty.mcp_listen_addr = "127.0.0.1:46000".to_owned();
+        save_state_atomic(&path, &explicit_empty).expect("save explicit empty folders");
+        let reloaded = load_state(&path).expect("reload explicit empty folders");
+        assert!(
+            reloaded.mcp_allowed_vault_folders.is_empty(),
+            "explicit empty mcp_allowed_vault_folders must remain empty on reload"
+        );
+        assert_eq!(
+            reloaded.mcp_listen_addr, "127.0.0.1:46000",
+            "valid mcp_listen_addr round-trips intact"
+        );
+
+        let mut dirty = serde_json::to_value(&reloaded).expect("serialize state");
+        dirty["mcp_listen_addr"] = serde_json::json!("not-a-socket-addr");
+        dirty["mcp_allowed_vault_folders"] =
+            serde_json::json!([" AI ", "", "Work", "AI", "  ", "Work"]);
+        fs::write(&path, dirty.to_string()).expect("write dirty json");
+        let sanitized = load_state(&path).expect("load dirty state");
+        assert_eq!(
+            sanitized.mcp_listen_addr, DEFAULT_MCP_LISTEN_ADDR,
+            "invalid mcp_listen_addr falls back to default"
+        );
+        assert_eq!(
+            sanitized.mcp_allowed_vault_folders,
+            vec!["AI".to_owned(), "Work".to_owned()],
+            "folder list trims, strips blanks, and deduplicates preserving order"
+        );
+        assert_eq!(
+            parse_comma_separated_folders(" AI, Ops \n AI , , Staging "),
+            vec!["AI".to_owned(), "Ops".to_owned(), "Staging".to_owned()],
+            "comma/newline parser trims and deduplicates folder names"
         );
     }
 }

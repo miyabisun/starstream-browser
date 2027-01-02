@@ -475,6 +475,7 @@ pub enum VaultError {
     Crypto(String),
     OriginMismatch,
     ItemNotFound(String),
+    McpFolderNotAllowed,
 }
 
 impl VaultError {
@@ -513,6 +514,9 @@ impl VaultError {
             Self::SessionExpired=>"Bitwarden のセッションが失効しました".into(),Self::Locked => "Bitwarden が施錠されています".into(),
             Self::OriginMismatch => "現在のページ URL が登録項目と一致しません".into(),
             Self::ItemNotFound(_) => "対象のログイン項目が見つかりません".into(),
+            Self::McpFolderNotAllowed => {
+                "このフォルダのログイン項目は MCP からの自動入力が許可されていません".into()
+            }
         }
     }
 }
@@ -536,6 +540,9 @@ impl fmt::Display for VaultError {
             Self::Crypto(msg) => write!(f, "vault decryption failed: {msg}"),
             Self::OriginMismatch => f.write_str("current page origin does not match vault item"),
             Self::ItemNotFound(id) => write!(f, "vault item not found: {id}"),
+            Self::McpFolderNotAllowed => {
+                f.write_str("vault item folder is not allowed for MCP autofill")
+            }
         }
     }
 }
@@ -1549,6 +1556,46 @@ pub enum OriginMatchKind {
     ExactOrigin,
     SameHost,
     RegistrableDomain,
+}
+
+impl OriginMatchKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactOrigin => "exact_origin",
+            Self::SameHost => "same_host",
+            Self::RegistrableDomain => "registrable_domain",
+        }
+    }
+}
+
+/// Non-secret login candidate metadata returned to MCP clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginCandidateSummary {
+    pub cipher_id: String,
+    pub name: String,
+    pub username: Option<String>,
+    pub folder_name: String,
+    pub has_password: bool,
+    pub has_totp: bool,
+    pub match_kind: String,
+    pub preferred_folder_matched: bool,
+}
+
+/// Returns true only when `item` belongs to a non-empty folder listed in `allowed_folders`.
+pub fn is_item_allowed_for_mcp(item: &VaultLoginItem, allowed_folders: &[String]) -> bool {
+    let Some(folder) = item
+        .folder_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    allowed_folders
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .any(|allowed| allowed == folder)
 }
 
 /// Matched login item candidate ranked for a specific tab URL and Workspace folder preference.
@@ -4112,6 +4159,64 @@ impl VaultwardenVault {
         }
         Ok(item)
     }
+
+    pub fn mcp_candidates_for_url(
+        &self,
+        tab_url: &str,
+        preferred_folder: Option<&str>,
+        allowed_folders: &[String],
+    ) -> Result<Vec<McpLoginCandidateSummary>, VaultError> {
+        let matched = self.candidates_for_url(tab_url, preferred_folder)?;
+        Ok(matched
+            .into_iter()
+            .filter(|m| is_item_allowed_for_mcp(m.item, allowed_folders))
+            .map(|m| McpLoginCandidateSummary {
+                cipher_id: m.item.cipher_id.clone(),
+                name: m.item.name.clone(),
+                username: m
+                    .item
+                    .username
+                    .as_ref()
+                    .map(|u| u.expose_secret().to_owned()),
+                folder_name: m
+                    .item
+                    .folder_name
+                    .as_deref()
+                    .map_or_default(str::trim)
+                    .to_owned(),
+                has_password: m.item.password.is_some(),
+                has_totp: m.item.totp_seed.is_some(),
+                match_kind: m.match_kind.as_str().to_owned(),
+                preferred_folder_matched: m.preferred_folder_matched,
+            })
+            .collect())
+    }
+
+    pub fn verify_mcp_autofill_target(
+        &self,
+        cipher_id: Option<&str>,
+        current_webview_url: &str,
+        preferred_folder: Option<&str>,
+        allowed_folders: &[String],
+    ) -> Result<&VaultLoginItem, VaultError> {
+        if let Some(id) = cipher_id {
+            let item = self.verify_autofill_target(id, current_webview_url)?;
+            if !is_item_allowed_for_mcp(item, allowed_folders) {
+                return Err(VaultError::McpFolderNotAllowed);
+            }
+            return Ok(item);
+        }
+
+        let matched = self.candidates_for_url(current_webview_url, preferred_folder)?;
+        if matched.is_empty() {
+            return Err(VaultError::ItemNotFound(current_webview_url.to_owned()));
+        }
+        matched
+            .into_iter()
+            .find(|m| is_item_allowed_for_mcp(m.item, allowed_folders))
+            .map(|m| m.item)
+            .ok_or(VaultError::McpFolderNotAllowed)
+    }
 }
 
 impl Drop for VaultwardenVault {
@@ -5115,5 +5220,123 @@ mod tests {
             encrypt_cipher_utf8("legacy", &legacy).is_err(),
             "legacy unauthenticated AES-256-CBC key must be rejected for encryption"
         );
+    }
+
+    fn make_mcp_test_item(
+        cipher_id: &str,
+        name: &str,
+        folder_name: Option<&str>,
+        url: &str,
+    ) -> VaultLoginItem {
+        VaultLoginItem {
+            cipher_id: cipher_id.to_owned(),
+            name: name.to_owned(),
+            folder_id: folder_name.map(|f| format!("folder-{f}")),
+            folder_name: folder_name.map(str::to_owned),
+            organization_id: None,
+            uris: vec![VaultLoginUri {
+                raw_url: url.to_owned(),
+                origin: WebOrigin::from_url_str(url).expect("valid test url"),
+                match_mode: UriMatchMode::Default,
+            }],
+            username: Some(SecretString::new(format!("{cipher_id}@example.com"))),
+            password: Some(SecretString::new(format!("pw-secret-{cipher_id}"))),
+            totp_seed: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
+        }
+    }
+
+    fn make_mcp_test_vault(items: Vec<VaultLoginItem>) -> VaultwardenVault {
+        VaultwardenVault {
+            resume: None,
+            unlocked: Some(UnlockedVault {
+                server_url: BITWARDEN_US_VAULT_URL.to_owned(),
+                email: "tester@example.com".to_owned(),
+                access_token: SecretString::new("tok-secret"),
+                user_key: SymmetricKey::aes256_cbc([0x11; 32]),
+                org_keys: HashMap::new(),
+                folders: vec![
+                    VaultFolder {
+                        id: "folder-AI".to_owned(),
+                        name: "AI".to_owned(),
+                    },
+                    VaultFolder {
+                        id: "folder-Personal".to_owned(),
+                        name: "Personal".to_owned(),
+                    },
+                ],
+                items,
+                raw_ciphers: HashMap::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn mcp_folder_boundary_filters_candidates_and_rejects_disallowed_targets() {
+        let url = "https://app.example.com/login";
+        let ai_item = make_mcp_test_item("cipher-ai", "AI Account", Some("AI"), url);
+        let personal_item =
+            make_mcp_test_item("cipher-personal", "Personal Account", Some("Personal"), url);
+        let uncat_item = make_mcp_test_item("cipher-none", "Uncategorized Account", None, url);
+        let allowed = vec!["AI".to_owned()];
+
+        assert!(is_item_allowed_for_mcp(&ai_item, &allowed), "AI allowed");
+        assert!(
+            !is_item_allowed_for_mcp(&personal_item, &allowed),
+            "Personal denied"
+        );
+        assert!(
+            !is_item_allowed_for_mcp(&uncat_item, &allowed),
+            "None denied"
+        );
+        assert!(
+            !is_item_allowed_for_mcp(&ai_item, &[]),
+            "empty list denies all"
+        );
+
+        let vault = make_mcp_test_vault(vec![ai_item, personal_item, uncat_item]);
+        let candidates = vault
+            .mcp_candidates_for_url(url, Some("AI"), &allowed)
+            .expect("list mcp candidates");
+        assert_eq!(candidates.len(), 1, "only AI candidate returned");
+        assert_eq!(candidates[0].cipher_id, "cipher-ai", "AI cipher matched");
+        assert_eq!(candidates[0].folder_name, "AI", "folder_name populated");
+        let serialized = serde_json::to_string(&candidates).expect("serialize candidates");
+        assert!(
+            !serialized.contains("pw-secret") && !serialized.contains("JBSWY3DPEHPK3PXP"),
+            "candidate summary JSON must never contain passwords or TOTP seeds"
+        );
+
+        for denied in [Some("cipher-personal"), Some("cipher-none")] {
+            assert_eq!(
+                vault
+                    .verify_mcp_autofill_target(denied, url, None, &allowed)
+                    .unwrap_err(),
+                VaultError::McpFolderNotAllowed,
+                "disallowed folder must fail with McpFolderNotAllowed: {denied:?}"
+            );
+        }
+        assert_eq!(
+            vault
+                .verify_mcp_autofill_target(None, url, None, &[])
+                .unwrap_err(),
+            VaultError::McpFolderNotAllowed,
+            "empty allowed list fails with McpFolderNotAllowed"
+        );
+        assert!(
+            matches!(
+                vault.verify_mcp_autofill_target(
+                    None,
+                    "https://other.example.org/login",
+                    None,
+                    &allowed,
+                ),
+                Err(VaultError::ItemNotFound(_))
+            ),
+            "no URL match returns ItemNotFound"
+        );
+        let verified = vault
+            .verify_mcp_autofill_target(None, url, Some("AI"), &allowed)
+            .expect("auto-select allowed AI item");
+        assert_eq!(verified.cipher_id, "cipher-ai", "auto-select picks AI item");
     }
 }

@@ -690,6 +690,16 @@ pub struct AddressActions {
     pub can_share_url: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSettingsViewModel {
+    #[serde(default)]
+    pub mcp_allowed_vault_folders: Vec<String>,
+    #[serde(default)]
+    pub mcp_allowed_vault_folders_text: String,
+    #[serde(default)]
+    pub workspace_mcp_allowed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsPaneViewModel {
     #[serde(flatten)]
     pub clean: CleanSettings,
@@ -702,6 +712,8 @@ pub struct SettingsPaneViewModel {
     pub search_error: String,
     pub version: String,
     pub preferred_folder: String,
+    #[serde(flatten)]
+    pub mcp: McpSettingsViewModel,
     pub release: Option<crate::updater::Release>,
     pub update_primary: bool,
     pub busy: bool,
@@ -1161,14 +1173,52 @@ impl AppController {
         name: &str,
         preferred_folder: Option<String>,
     ) -> Result<Vec<PlatformEffect>, crate::workspace::WorkspaceError> {
+        let current_mcp_allowed = self
+            .persisted
+            .registry
+            .workspace(workspace_id)
+            .ok_or(crate::workspace::WorkspaceError::NotFound(workspace_id))?
+            .is_mcp_allowed();
+        self.configure_workspace_with_mcp(workspace_id, name, preferred_folder, current_mcp_allowed)
+    }
+
+    pub fn configure_workspace_with_mcp(
+        &mut self,
+        workspace_id: Uuid,
+        name: &str,
+        preferred_folder: Option<String>,
+        mcp_allowed: bool,
+    ) -> Result<Vec<PlatformEffect>, crate::workspace::WorkspaceError> {
         self.persisted
             .registry
             .rename_workspace(workspace_id, name)?;
         self.persisted
             .registry
             .set_preferred_vault_folder(workspace_id, preferred_folder)?;
+        self.persisted
+            .registry
+            .set_workspace_mcp_allowed(workspace_id, mcp_allowed)?;
         self.persist();
         Ok(self.sync_all_windows_effects())
+    }
+
+    pub fn set_workspace_mcp_allowed(
+        &mut self,
+        workspace_id: Uuid,
+        mcp_allowed: bool,
+    ) -> Result<Vec<PlatformEffect>, crate::workspace::WorkspaceError> {
+        self.persisted
+            .registry
+            .set_workspace_mcp_allowed(workspace_id, mcp_allowed)?;
+        self.persist();
+        Ok(self.sync_all_windows_effects())
+    }
+
+    pub fn set_mcp_allowed_vault_folders(&mut self, folders: Vec<String>) -> Vec<PlatformEffect> {
+        self.persisted.mcp_allowed_vault_folders =
+            crate::storage::normalize_mcp_allowed_vault_folders(folders);
+        self.persist();
+        self.sync_all_windows_effects()
     }
 
     pub const fn vault(&self) -> &VaultwardenVault {
@@ -4669,6 +4719,7 @@ impl AppController {
         &self,
         session: &WindowSession,
         folder: Option<&str>,
+        workspace_mcp_allowed: bool,
     ) -> SettingsPaneViewModel {
         SettingsPaneViewModel {
             clean: CleanSettings {
@@ -4708,6 +4759,11 @@ impl AppController {
             },
             version: format!("v{}", crate::version()),
             preferred_folder: folder.unwrap_or_default().into(),
+            mcp: McpSettingsViewModel {
+                mcp_allowed_vault_folders: self.persisted.mcp_allowed_vault_folders.clone(),
+                mcp_allowed_vault_folders_text: self.persisted.mcp_allowed_vault_folders.join(", "),
+                workspace_mcp_allowed,
+            },
             update_primary: session.settings_open
                 && self.available_tag().is_some()
                 && session.overlay == ActiveOverlay::None,
@@ -4734,7 +4790,8 @@ impl AppController {
             .unwrap_or_default();
 
         let hamburger_update_highlight = self.available_tag().is_some();
-        let settings = self.settings_model(session, ws.preferred_vault_folder());
+        let settings =
+            self.settings_model(session, ws.preferred_vault_folder(), ws.is_mcp_allowed());
         let vault_ctrl = resolve_vault_toolbar_control(self.vault.is_unlocked(), matched.len());
         let (layout, stacks, stack_rails, sidebar_rows, tabs) =
             self.build_sidebar_projection(ws, live, content_width, content_height);
@@ -8719,6 +8776,96 @@ mod tests {
                 .generated_password
                 .is_none(),
             "lock_vault clears in-memory generated password"
+        );
+    }
+
+    #[test]
+    fn local_mcp_settings_update_persist_and_surface_in_settings_view_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let mut ctrl = AppController::load_from_disk(state_path.clone(), SystemAppearance::Dark);
+        let _ = ctrl.bootstrap_initial_window();
+        let win = ctrl.open_window_ids()[0];
+        let ws_id = ctrl
+            .persisted()
+            .registry
+            .workspace_for_window(win)
+            .expect("workspace for window");
+
+        let vm = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("initial view model");
+        assert!(
+            vm.settings.mcp.workspace_mcp_allowed,
+            "workspace_mcp_allowed defaults to true in settings view model"
+        );
+        assert_eq!(
+            vm.settings.mcp.mcp_allowed_vault_folders,
+            vec!["AI".to_owned()],
+            "mcp_allowed_vault_folders defaults to [\"AI\"]"
+        );
+        assert_eq!(
+            vm.settings.mcp.mcp_allowed_vault_folders_text, "AI",
+            "mcp_allowed_vault_folders_text joins folder list"
+        );
+
+        let _ = ctrl
+            .set_workspace_mcp_allowed(ws_id, false)
+            .expect("disable workspace mcp");
+        let _ = ctrl
+            .configure_workspace(ws_id, "Renamed", Some("Work".into()))
+            .expect("configure workspace preserves mcp_allowed");
+        assert!(
+            !ctrl
+                .persisted()
+                .registry
+                .workspace(ws_id)
+                .expect("workspace exists")
+                .is_mcp_allowed(),
+            "configure_workspace preserves existing mcp_allowed flag"
+        );
+
+        let _ = ctrl
+            .configure_workspace_with_mcp(ws_id, "Agent", Some("AI".into()), true)
+            .expect("re-enable workspace mcp");
+        let _ = ctrl.set_mcp_allowed_vault_folders(vec![
+            " AI ".to_owned(),
+            "Automation".to_owned(),
+            "AI".to_owned(),
+            String::new(),
+        ]);
+
+        let updated_vm = ctrl
+            .build_window_view_model(win, 1280.0, 800.0)
+            .expect("updated view model");
+        assert!(
+            updated_vm.settings.mcp.workspace_mcp_allowed,
+            "updated workspace_mcp_allowed reflected in settings"
+        );
+        assert_eq!(
+            updated_vm.settings.mcp.mcp_allowed_vault_folders,
+            vec!["AI".to_owned(), "Automation".to_owned()],
+            "updated mcp_allowed_vault_folders normalized and reflected"
+        );
+        assert_eq!(
+            updated_vm.settings.mcp.mcp_allowed_vault_folders_text, "AI, Automation",
+            "updated mcp_allowed_vault_folders_text joined with comma-space"
+        );
+        let settings_json = serde_json::to_value(&updated_vm.settings).expect("settings json");
+        assert_eq!(
+            settings_json["workspace_mcp_allowed"], true,
+            "workspace_mcp_allowed serializes as top-level settings key"
+        );
+        assert_eq!(
+            settings_json["mcp_allowed_vault_folders_text"], "AI, Automation",
+            "mcp_allowed_vault_folders_text serializes as top-level settings key"
+        );
+
+        let reloaded = crate::storage::load_state(&state_path).expect("reload persisted state");
+        assert_eq!(
+            reloaded.mcp_allowed_vault_folders,
+            vec!["AI".to_owned(), "Automation".to_owned()],
+            "mcp_allowed_vault_folders persisted to disk"
         );
     }
 }
