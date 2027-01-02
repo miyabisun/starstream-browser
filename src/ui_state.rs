@@ -242,6 +242,56 @@ pub enum ShortcutCommand {
     LockVault,
 }
 
+/// Bitwarden connection target selected via the local admin CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultCliTarget {
+    Default,
+    RegionUs,
+    RegionEu,
+    CustomServer(String),
+}
+
+/// Subcommands under `starstream-browser vault`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultCliCommand {
+    Status,
+    Unlock {
+        email: String,
+        target: VaultCliTarget,
+        two_factor_code: Option<String>,
+        password_stdin: bool,
+    },
+    Lock,
+    Sync,
+    AllowFolder(String),
+    DisallowFolder(String),
+}
+
+/// Subcommands under `starstream-browser workspace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceCliCommand {
+    List,
+    Create {
+        name: String,
+        preferred_folder: Option<String>,
+    },
+    Delete {
+        target: String,
+    },
+    SetMcpAccess {
+        target: String,
+        allow: bool,
+    },
+}
+
+/// Local operator administration CLI commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminCliCommand {
+    Status,
+    Vault(VaultCliCommand),
+    Workspace(WorkspaceCliCommand),
+}
+
 /// Parsed command-line action for `starstream-browser`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliAction {
@@ -250,6 +300,10 @@ pub enum CliAction {
     PrintInfoPlist,
     McpStdio {
         url: String,
+    },
+    Admin {
+        state_path: PathBuf,
+        command: AdminCliCommand,
     },
     SmokeVerify {
         out_dir: PathBuf,
@@ -701,9 +755,23 @@ pub fn default_state_path() -> PathBuf {
 
 pub fn cli_usage_text() -> &'static str {
     "Usage: starstream-browser [OPTIONS]\n       \
-     starstream-browser mcp [--url <HTTP_MCP_URL>]\n\n\
+     starstream-browser mcp [--url <HTTP_MCP_URL>]\n       \
+     starstream-browser status [--state <PATH>]\n       \
+     starstream-browser vault <status|unlock|lock|sync|allow-folder|disallow-folder> [ARGS]\n       \
+     starstream-browser workspace <list|create|delete|set-mcp-access> [ARGS]\n\n\
      Commands:\n  \
-       mcp [--url <HTTP_MCP_URL>]          Run MCP stdio bridge to a local Starstream HTTP MCP server\n\n\
+       mcp [--url <HTTP_MCP_URL>]          Run MCP stdio bridge to a local Starstream HTTP MCP server\n  \
+       status [--state <PATH>]             Show headless daemon, vault, and workspace status\n  \
+       vault status [--state <PATH>]       Show Bitwarden lock state and MCP-allowed folders\n  \
+       vault unlock --email <EMAIL> [--region <us|eu> | --server <URL>] [--two-factor-code <CODE>] [--password-stdin]\n  \
+       vault lock [--state <PATH>]         Lock Bitwarden and delete sealed session\n  \
+       vault sync [--state <PATH>]         Resync unlocked Bitwarden vault\n  \
+       vault allow-folder <FOLDER>         Allow a Bitwarden folder for MCP autofill\n  \
+       vault disallow-folder <FOLDER>      Remove a Bitwarden folder from MCP autofill\n  \
+       workspace list [--state <PATH>]     List workspaces and MCP access flags\n  \
+       workspace create <NAME> [--preferred-folder <FOLDER>]\n  \
+       workspace delete <UUID_OR_NAME>     Delete a workspace and purge its site data\n  \
+       workspace set-mcp-access <UUID_OR_NAME> <allow|deny>\n\n\
      Options:\n  \
        --state <PATH>                      Path to persisted browser state JSON (env: STARSTREAM_STATE_PATH)\n  \
        --mcp-listen <HOST:PORT|off>        Override local MCP HTTP listen address (default: 127.0.0.1:45921)\n  \
@@ -765,6 +833,433 @@ fn validate_smoke_capture_png_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn resolve_admin_state_path(
+    explicit_state: Option<PathBuf>,
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> PathBuf {
+    explicit_state
+        .or_else(|| env_state_path.filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or(default_state_path)
+}
+
+fn parse_state_option(iter: &mut std::slice::Iter<'_, String>) -> Result<PathBuf, String> {
+    let Some(val) = iter.next() else {
+        return Err("--state requires a file path argument".into());
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err("--state path cannot be empty".into());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn parse_vault_unlock_args(
+    args: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let mut email: Option<String> = None;
+    let mut region: Option<VaultCliTarget> = None;
+    let mut server: Option<String> = None;
+    let mut two_factor_code: Option<String> = None;
+    let mut password_stdin = false;
+    let mut explicit_state: Option<PathBuf> = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--password" || arg.starts_with("--password=") {
+            return Err(
+                "passing --password on the command line is prohibited; use --password-stdin or interactive prompt"
+                    .into(),
+            );
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--email" => {
+                let Some(val) = iter.next() else {
+                    return Err("--email requires an address".into());
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--email cannot be empty".into());
+                }
+                email = Some(trimmed.to_owned());
+            }
+            "--region" => {
+                let Some(val) = iter.next() else {
+                    return Err("--region requires 'us' or 'eu'".into());
+                };
+                region = Some(match val.trim().to_ascii_lowercase().as_str() {
+                    "us" => VaultCliTarget::RegionUs,
+                    "eu" => VaultCliTarget::RegionEu,
+                    other => return Err(format!("--region must be 'us' or 'eu', got: {other}")),
+                });
+            }
+            "--server" => {
+                let Some(val) = iter.next() else {
+                    return Err("--server requires a URL".into());
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--server URL cannot be empty".into());
+                }
+                server = Some(trimmed.to_owned());
+            }
+            "--two-factor-code" => {
+                let Some(val) = iter.next() else {
+                    return Err("--two-factor-code requires a code".into());
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--two-factor-code cannot be empty".into());
+                }
+                two_factor_code = Some(trimmed.to_owned());
+            }
+            "--password-stdin" => password_stdin = true,
+            "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+            other => return Err(format!("unrecognized vault unlock option: {other}")),
+        }
+    }
+
+    if region.is_some() && server.is_some() {
+        return Err("--region and --server cannot be used together".into());
+    }
+    let Some(email) = email else {
+        return Err("vault unlock requires --email <EMAIL>".into());
+    };
+    let target = if let Some(url) = server {
+        VaultCliTarget::CustomServer(url)
+    } else {
+        region.unwrap_or(VaultCliTarget::Default)
+    };
+    Ok(CliAction::Admin {
+        state_path: resolve_admin_state_path(explicit_state, env_state_path, default_state_path),
+        command: AdminCliCommand::Vault(VaultCliCommand::Unlock {
+            email,
+            target,
+            two_factor_code,
+            password_stdin,
+        }),
+    })
+}
+
+fn parse_vault_cli_args(
+    args: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(
+            "vault requires a subcommand: status, unlock, lock, sync, allow-folder, disallow-folder"
+                .into(),
+        );
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "unlock" => parse_vault_unlock_args(rest, env_state_path, default_state_path),
+        "status" | "lock" | "sync" => {
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other => return Err(format!("unrecognized vault {sub} option: {other}")),
+                }
+            }
+            let cmd = match sub.as_str() {
+                "status" => VaultCliCommand::Status,
+                "lock" => VaultCliCommand::Lock,
+                _ => VaultCliCommand::Sync,
+            };
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Vault(cmd),
+            })
+        }
+        "allow-folder" | "disallow-folder" => {
+            let mut folder: Option<String> = None;
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other if other.starts_with('-') => {
+                        return Err(format!("unrecognized vault {sub} option: {other}"));
+                    }
+                    other => {
+                        if folder.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument for vault {sub}: {other}"
+                            ));
+                        }
+                        let trimmed = other.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!("vault {sub} requires a non-empty folder name"));
+                        }
+                        folder = Some(trimmed.to_owned());
+                    }
+                }
+            }
+            let Some(folder) = folder else {
+                return Err(format!("vault {sub} requires <FOLDER>"));
+            };
+            let cmd = if sub == "allow-folder" {
+                VaultCliCommand::AllowFolder(folder)
+            } else {
+                VaultCliCommand::DisallowFolder(folder)
+            };
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Vault(cmd),
+            })
+        }
+        other => Err(format!("unrecognized vault subcommand: {other}")),
+    }
+}
+
+fn parse_workspace_create_args(
+    rest: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let mut name: Option<String> = None;
+    let mut preferred_folder: Option<String> = None;
+    let mut explicit_state = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--preferred-folder" => {
+                let Some(val) = iter.next() else {
+                    return Err("--preferred-folder requires a folder name".into());
+                };
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    preferred_folder = Some(trimmed.to_owned());
+                }
+            }
+            "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized workspace create option: {other}"));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument for workspace create: {other}"
+                    ));
+                }
+                let trimmed = other.trim();
+                if trimmed.is_empty() {
+                    return Err("workspace name cannot be empty".into());
+                }
+                name = Some(trimmed.to_owned());
+            }
+        }
+    }
+    let Some(name) = name else {
+        return Err("workspace create requires <NAME>".into());
+    };
+    Ok(CliAction::Admin {
+        state_path: resolve_admin_state_path(explicit_state, env_state_path, default_state_path),
+        command: AdminCliCommand::Workspace(WorkspaceCliCommand::Create {
+            name,
+            preferred_folder,
+        }),
+    })
+}
+
+fn parse_workspace_set_mcp_args(
+    rest: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut explicit_state = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unrecognized workspace set-mcp-access option: {other}"
+                ));
+            }
+            other => positional.push(other.trim().to_owned()),
+        }
+    }
+    if positional.len() != 2 || positional[0].is_empty() {
+        return Err("workspace set-mcp-access requires <UUID_OR_NAME> <allow|deny>".into());
+    }
+    let allow = match positional[1].to_ascii_lowercase().as_str() {
+        "allow" => true,
+        "deny" => false,
+        other => {
+            return Err(format!(
+                "workspace set-mcp-access requires 'allow' or 'deny', got: {other}"
+            ));
+        }
+    };
+    Ok(CliAction::Admin {
+        state_path: resolve_admin_state_path(explicit_state, env_state_path, default_state_path),
+        command: AdminCliCommand::Workspace(WorkspaceCliCommand::SetMcpAccess {
+            target: positional.remove(0),
+            allow,
+        }),
+    })
+}
+
+fn parse_workspace_cli_args(
+    args: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("workspace requires a subcommand: list, create, delete, set-mcp-access".into());
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "list" => {
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other => return Err(format!("unrecognized workspace list option: {other}")),
+                }
+            }
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Workspace(WorkspaceCliCommand::List),
+            })
+        }
+        "create" => parse_workspace_create_args(rest, env_state_path, default_state_path),
+        "delete" => {
+            let mut target: Option<String> = None;
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other if other.starts_with('-') => {
+                        return Err(format!("unrecognized workspace delete option: {other}"));
+                    }
+                    other => {
+                        if target.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument for workspace delete: {other}"
+                            ));
+                        }
+                        let trimmed = other.trim();
+                        if trimmed.is_empty() {
+                            return Err("workspace target cannot be empty".into());
+                        }
+                        target = Some(trimmed.to_owned());
+                    }
+                }
+            }
+            let Some(target) = target else {
+                return Err("workspace delete requires <UUID_OR_NAME>".into());
+            };
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Workspace(WorkspaceCliCommand::Delete { target }),
+            })
+        }
+        "set-mcp-access" => parse_workspace_set_mcp_args(rest, env_state_path, default_state_path),
+        other => Err(format!("unrecognized workspace subcommand: {other}")),
+    }
+}
+
+fn parse_admin_cli_args(
+    subcommand: &str,
+    rest: &[String],
+    env_state_path: Option<PathBuf>,
+    default_state_path: PathBuf,
+) -> Result<CliAction, String> {
+    match subcommand {
+        "status" => {
+            let mut explicit_state = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-V" | "--version" => return Ok(CliAction::Version),
+                    "--state" => explicit_state = Some(parse_state_option(&mut iter)?),
+                    other => return Err(format!("unrecognized status option: {other}")),
+                }
+            }
+            Ok(CliAction::Admin {
+                state_path: resolve_admin_state_path(
+                    explicit_state,
+                    env_state_path,
+                    default_state_path,
+                ),
+                command: AdminCliCommand::Status,
+            })
+        }
+        "vault" => parse_vault_cli_args(rest, env_state_path, default_state_path),
+        "workspace" => parse_workspace_cli_args(rest, env_state_path, default_state_path),
+        other => Err(format!("unrecognized subcommand: {other}")),
+    }
+}
+
+fn parse_mcp_subcommand_args<I, S>(iter: &mut I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut explicit_url: Option<String> = None;
+    while let Some(raw_arg) = iter.next() {
+        match raw_arg.as_ref() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--url" => {
+                let Some(val) = iter.next() else {
+                    return Err("--url requires an HTTP(S) MCP endpoint URL".into());
+                };
+                explicit_url = Some(validate_mcp_url_arg(val.as_ref())?);
+            }
+            other => return Err(format!("unrecognized mcp option: {other}")),
+        }
+    }
+    let url = match explicit_url {
+        Some(u) => u,
+        None => validate_mcp_url_arg(&default_mcp_stdio_url())?,
+    };
+    Ok(CliAction::McpStdio { url })
+}
+
 pub fn parse_cli_args<I, S>(
     args: I,
     env_state_path: Option<PathBuf>,
@@ -779,25 +1274,18 @@ where
 
     if iter.peek().is_some_and(|arg| arg.as_ref() == "mcp") {
         let _ = iter.next();
-        let mut explicit_url: Option<String> = None;
-        while let Some(raw_arg) = iter.next() {
-            match raw_arg.as_ref() {
-                "-h" | "--help" => return Ok(CliAction::Help),
-                "-V" | "--version" => return Ok(CliAction::Version),
-                "--url" => {
-                    let Some(val) = iter.next() else {
-                        return Err("--url requires an HTTP(S) MCP endpoint URL".into());
-                    };
-                    explicit_url = Some(validate_mcp_url_arg(val.as_ref())?);
-                }
-                other => return Err(format!("unrecognized mcp option: {other}")),
-            }
-        }
-        let url = match explicit_url {
-            Some(u) => u,
-            None => validate_mcp_url_arg(&default_mcp_stdio_url())?,
-        };
-        return Ok(CliAction::McpStdio { url });
+        return parse_mcp_subcommand_args(&mut iter);
+    }
+
+    if let Some(sub) = iter
+        .peek()
+        .map(AsRef::as_ref)
+        .filter(|s| matches!(*s, "status" | "vault" | "workspace"))
+        .map(str::to_owned)
+    {
+        let _ = iter.next();
+        let rest: Vec<String> = iter.map(|s| s.as_ref().to_owned()).collect();
+        return parse_admin_cli_args(&sub, &rest, env_state_path, default_state_path);
     }
 
     let mut explicit_state: Option<PathBuf> = None;
@@ -1839,6 +2327,191 @@ mod tests {
             )
             .is_err(),
             "unknown option under mcp subcommand must return Err"
+        );
+    }
+
+    #[test]
+    fn parses_admin_cli_subcommands_and_rejects_password_argument() {
+        let default_path = PathBuf::from("/tmp/default-state.json");
+        let env_path = Some(PathBuf::from("/tmp/env-state.json"));
+
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "status"],
+                env_path.clone(),
+                default_path.clone()
+            )
+            .expect("status parses"),
+            CliAction::Admin {
+                state_path: PathBuf::from("/tmp/env-state.json"),
+                command: AdminCliCommand::Status,
+            },
+            "status uses STARSTREAM_STATE_PATH when --state is omitted"
+        );
+
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "vault",
+                    "unlock",
+                    "--email",
+                    "alice@example.com",
+                    "--server",
+                    "http://127.0.0.1:8080",
+                    "--two-factor-code",
+                    "123456",
+                    "--password-stdin",
+                    "--state",
+                    "/tmp/custom.json",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .expect("vault unlock parses"),
+            CliAction::Admin {
+                state_path: PathBuf::from("/tmp/custom.json"),
+                command: AdminCliCommand::Vault(VaultCliCommand::Unlock {
+                    email: "alice@example.com".into(),
+                    target: VaultCliTarget::CustomServer("http://127.0.0.1:8080".into()),
+                    two_factor_code: Some("123456".into()),
+                    password_stdin: true,
+                }),
+            },
+            "vault unlock parses all supported flags"
+        );
+
+        // Passing --password on CLI arguments must always be rejected for security.
+        assert!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "vault",
+                    "unlock",
+                    "--email",
+                    "alice@example.com",
+                    "--password",
+                    "secret",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .is_err(),
+            "--password flag must be rejected"
+        );
+        assert!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "vault",
+                    "unlock",
+                    "--email",
+                    "alice@example.com",
+                    "--password=secret",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .is_err(),
+            "--password=VALUE flag must be rejected"
+        );
+
+        // Mutually exclusive --region and --server must be rejected.
+        assert!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "vault",
+                    "unlock",
+                    "--email",
+                    "alice@example.com",
+                    "--region",
+                    "us",
+                    "--server",
+                    "https://vault.example.com",
+                ],
+                None,
+                default_path,
+            )
+            .is_err(),
+            "--region and --server cannot be combined"
+        );
+    }
+
+    #[test]
+    fn parses_admin_folder_and_workspace_subcommands() {
+        let default_path = PathBuf::from("/tmp/default-state.json");
+
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "vault", "allow-folder", "AI"],
+                None,
+                default_path.clone(),
+            )
+            .expect("vault allow-folder parses"),
+            CliAction::Admin {
+                state_path: default_path.clone(),
+                command: AdminCliCommand::Vault(VaultCliCommand::AllowFolder("AI".into())),
+            },
+            "vault allow-folder parses"
+        );
+        assert_eq!(
+            parse_cli_args(
+                ["starstream-browser", "vault", "disallow-folder", "Personal"],
+                None,
+                default_path.clone(),
+            )
+            .expect("vault disallow-folder parses"),
+            CliAction::Admin {
+                state_path: default_path.clone(),
+                command: AdminCliCommand::Vault(VaultCliCommand::DisallowFolder("Personal".into())),
+            },
+            "vault disallow-folder parses"
+        );
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "workspace",
+                    "create",
+                    "Agent",
+                    "--preferred-folder",
+                    "AI",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .expect("workspace create parses"),
+            CliAction::Admin {
+                state_path: default_path.clone(),
+                command: AdminCliCommand::Workspace(WorkspaceCliCommand::Create {
+                    name: "Agent".into(),
+                    preferred_folder: Some("AI".into()),
+                }),
+            },
+            "workspace create parses"
+        );
+        assert_eq!(
+            parse_cli_args(
+                [
+                    "starstream-browser",
+                    "workspace",
+                    "set-mcp-access",
+                    "Agent",
+                    "deny",
+                ],
+                None,
+                default_path.clone(),
+            )
+            .expect("workspace set-mcp-access parses"),
+            CliAction::Admin {
+                state_path: default_path,
+                command: AdminCliCommand::Workspace(WorkspaceCliCommand::SetMcpAccess {
+                    target: "Agent".into(),
+                    allow: false,
+                }),
+            },
+            "workspace set-mcp-access parses deny"
         );
     }
 }

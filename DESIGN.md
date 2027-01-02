@@ -233,3 +233,11 @@ Bitwarden 保管庫シートは「一覧・検索」「パスワード生成」�
 ## 禁止する表現と配置
 
 上部クロームが 2 段を超えて膨らみ通常窓の 15% や最小窓の 25% を超える配置、1 画面に Primary ボタンを 2 個以上置く構成、黄・琥珀系を主操作に使う配色は採用しない。入力欄への外側輪郭の重ね描きによる二重枠、`filter: brightness()` や主色ティントによるホバー表現、固定帯とシート内での同一状態の重複表示、可視ラベルを欠く入力欄も禁止する。
+
+## Linux ヘッドレス構成（WebKit2GTK + MCP）
+
+Linux 版はウィンドウ外枠を描画せず、macOS 版と同一の `AppController`・`TabManager`・`WorkspaceRegistry`・`VaultwardenVault`・`url_clean`・`McpHttpServer` コアを `WebKit2GTK`（`webkit2gtk-4.1` + `gtk+-3.0`）上でヘッドレス駆動する。
+
+- **オフスクリーン描画**: 各ライブタブを `1280×800` の `GtkOffscreenWindow` と `WebKitWebView` に配置し、`DISPLAY` / `WAYLAND_DISPLAY` 未設定環境では `0700` 一時ディレクトリ内の Unix ソケット経由で `broadwayd` を自動起動・自動終了する（TCP ポートは開かない）。`gtk-xft-dpi = 96 * 1024` とハードウェアアクセラレーション無効化を適用して正確な `1280×800` 座標・PNG スナップショットを保つ。
+- **Workspace データ分離**: Workspace UUID ごとに `<state_dir>/workspaces/<uuid>/{data,cache,cookies.sqlite}` へ独立した `WebKitWebsiteDataManager` と `WebKitWebContext` を割り当て、Workspace 削除時に WebKit データとディレクトリを消去する。
+- **端末拘束セッションと管理ソケット**: Bitwarden セッションは `/etc/machine-id` 由来の鍵で封緘して `0600` の `vault-session.sealed` に保存し、ローカル運用者 CLI は `0600` の Unix ドメインソケット `admin.sock` 経由で稼働中デーモンへ操作を送る。

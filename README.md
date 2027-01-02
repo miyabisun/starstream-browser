@@ -1,12 +1,15 @@
 # starstream-browser
 
-starstream-browser（Starstream）は、Workspace ごとに Cookie とサイトデータを分離する機能と、Bitwarden 連携の自動ログインを備えた macOS 向け軽量ブラウザです。
+starstream-browser（Starstream）は、Workspace ごとに Cookie とサイトデータを分離する機能、Bitwarden 連携の自動ログイン、および MCP（Model Context Protocol）サーバーを備えた軽量ブラウザです。macOS 向けネイティブ GUI（AppKit + `WKWebView`）と、同一の共通コアで動作する Linux ヘッドレス版（`WebKit2GTK`）を提供しています。
 
-ウィンドウごとに保持する `WKWebView` は通常 2 枚まで、展開中のタブスタックでページを見比べるときは 16 枚までです。メモリを解放したタブも URL とスクロール位置を記録しているので、選び直すと元の位置へ戻れます。
+ウィンドウごとに保持する WebView は通常 2 枚まで、展開中のタブスタックでページを見比べるときは 16 枚までです。メモリを解放したタブも URL とスクロール位置を記録しているので、選び直すと元の位置へ戻れます。
 
 ## 動作要件
 
-macOS 14（Sonoma）以降の Mac（Apple シリコンまたは Intel）で動作します。自動ログイン機能は公式 Bitwarden クラウド（US / EU）および HTTPS で到達できる独自サーバー（セルフホスト Vaultwarden など。ローカル開発用の loopback 接続のみ HTTP 可）に対応し、V1 アカウント暗号と V2（COSE）アカウント暗号の双方を復号できます。
+- **macOS（GUI）**: macOS 14（Sonoma）以降の Mac（Apple シリコンまたは Intel）
+- **Linux（ヘッドレス）**: `x86_64` Linux、`webkit2gtk-4.1` および `gtk3`（`broadwayd` を含む。例: Debian / Ubuntu は `libwebkit2gtk-4.1-0 libgtk-3-0 libgtk-3-bin`、Arch Linux は `webkit2gtk-4.1 gtk3`）
+
+自動ログイン機能は公式 Bitwarden クラウド（US / EU）および HTTPS で到達できる独自サーバー（セルフホスト Vaultwarden など。ローカル開発用の loopback 接続のみ HTTP 可）に対応し、V1 アカウント暗号と V2（COSE）アカウント暗号の双方を復号できます。
 
 ブラウザでは LAN や Tailscale 上の Web サービスを HTTP で開けます。macOS がローカルネットワークへのアクセスを求めたら、接続先を確認して許可してください。
 
@@ -33,12 +36,31 @@ shasum -a 256 -c "$asset.sha256" &&
 /usr/local/bin/starstream-browser --version
 ```
 
+### Linux（ヘッドレス）のインストール
+
+[GitHub Releases](https://github.com/miyabisun/starstream-browser/releases) から `starstream-browser-x86_64-unknown-linux-gnu.tar.gz` と同名の `.sha256` ファイルをダウンロードし、チェックサムを照合してから展開・配置します。
+
+```sh
+archive=starstream-browser-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c "$archive.sha256" &&
+  tar -xzf "$archive" starstream-browser &&
+  install -d ~/.local/bin &&
+  install -m 755 starstream-browser ~/.local/bin/starstream-browser
+~/.local/bin/starstream-browser --version
+```
+
 ### ソースからのビルド
 
-Xcode Command Line Tools と Rust を用意し、リポジトリのルートで次を実行します。
+**macOS**: Xcode Command Line Tools と Rust を用意し、リポジトリのルートで次を実行します。
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --locked
+```
+
+**Linux**: `libwebkit2gtk-4.1-dev`・`libgtk-3-dev`・`pkg-config`（Arch Linux では `webkit2gtk-4.1`・`gtk3`・`pkgconf`）と Rust を用意し、次を実行します。
+
+```sh
+cargo build --release --locked --bin starstream-browser
 ```
 
 `Starstream.app` バンドルを手元で組み立てる場合は、固定ランチャー（`starstream-launcher`）、コア動的ライブラリ（`libstarstream_browser.dylib`）、および `--print-info-plist` を使います。
@@ -191,9 +213,41 @@ Web ページのフォームにあるファイル参照ボタンを押すと、F
 | `Cmd+Shift+L` | Bitwarden 解錠または自動入力を実行 |
 | `Cmd+Option+L` | Bitwarden を今すぐ施錠 |
 
+### Linux ヘッドレス起動・管理 CLI・MCP 接続
+
+Linux で `starstream-browser` を起動すると、`DISPLAY` や `WAYLAND_DISPLAY` が未設定の環境では内部の Unix ソケット専用 `broadwayd` を自動起動し、`1280×800` のオフスクリーン `WebKitWebView` とローカル MCP HTTP サーバー（既定 `http://127.0.0.1:45921/mcp`）を待ち受けます。
+
+```sh
+starstream-browser --mcp-listen 127.0.0.1:45921
+```
+
+稼働中のデーモンに対する Bitwarden の解錠・施錠・フォルダ許可や Workspace 管理は、ローカル運用者 CLI（所有者限定 `0600` の `admin.sock` 経由）から行います。マスターパスワードはプロセス一覧への露出を防ぐためコマンドライン引数では受け付けず、`--password-stdin` または端末プロンプトで入力します。
+
+```sh
+# 稼働状態と Workspace 一覧の確認
+starstream-browser status
+starstream-browser workspace list
+
+# Bitwarden 解錠（標準入力からマスターパスワードを読み取り）
+printf '%s\n' "$MASTER_PASSWORD" | starstream-browser vault unlock \
+  --email alice@example.com --region us --password-stdin
+
+# MCP 自動ログインに許可する Bitwarden フォルダの設定（既定: AI）
+starstream-browser vault allow-folder AI
+starstream-browser vault disallow-folder Personal
+
+# Workspace の作成と MCP 操作許可の切り替え
+starstream-browser workspace create Automation --preferred-folder AI
+starstream-browser workspace set-mcp-access Automation allow
+```
+
+MCP クライアントは `http://127.0.0.1:45921/mcp`（Streamable HTTP）へ直接接続するか、stdio トランスポートを使う場合は `starstream-browser mcp`（任意で `--url` または環境変数 `STARSTREAM_MCP_URL`）を接続コマンドに指定します。
+
 ## データの保存と保護
 
-構成ファイルは既定で `~/Library/Application Support/starstream-browser/state.json` に所有者限定権限（`0600`）でアトミック保存されます。このファイルに記録するのはテーマ設定、URL コピーのルールと同期先・リビジョン、URL 共有の送信先エンドポイント URL、検索エンジンとカスタム URL テンプレート、接続先設定（Bitwarden リージョンまたは独自サーバー URL）、解錠状態を維持するかどうか、メールアドレスの入力補助、非秘密の端末識別 UUID、Workspace 名とウィンドウ位置、仮想タブの URL・タイトル・スクロール位置・固定状態・ファビコンの保存キー、およびタブスタックの構成と開閉状態のみです。
+構成ファイルは既定で macOS では `~/Library/Application Support/starstream-browser/state.json`、Linux では `~/.local/share/starstream-browser/state.json` に所有者限定権限（`0600`）でアトミック保存されます。このファイルに記録するのはテーマ設定、URL コピーのルールと同期先・リビジョン、URL 共有の送信先エンドポイント URL、検索エンジンとカスタム URL テンプレート、接続先設定（Bitwarden リージョンまたは独自サーバー URL）、解錠状態を維持するかどうか、メールアドレスの入力補助、非秘密の端末識別 UUID、Workspace 名とウィンドウ位置、仮想タブの URL・タイトル・スクロール位置・固定状態・ファビコンの保存キー、およびタブスタックの構成と開閉状態のみです。
+
+Linux 版では同じディレクトリに Workspace ごとのサイトデータ（`workspaces/<uuid>/`）、`/etc/machine-id` で端末拘束封緘した Bitwarden セッション（`vault-session.sealed`、`0600`）、およびローカル管理ソケット（`admin.sock`、`0600`）を配置します。
 
 ページのファビコンは 32×32px の PNG に変換し、設定ファイルと同じ階層の `favicons/` に保存します。休止中のタブや再起動直後のタブにも保存済みの画像を表示します。
 
@@ -203,12 +257,17 @@ Web ページのフォームにあるファイル参照ボタンを押すと、F
 
 ## CLI オプション
 
-| オプション | 動作 |
+| コマンド / オプション | 動作 |
 | --- | --- |
+| `mcp [--url <URL>]` | ローカル MCP HTTP サーバーへの stdio ブリッジを起動 |
+| `status [--state <PATH>]` | デーモン・Bitwarden・Workspace の状態を表示 |
+| `vault <status\|unlock\|lock\|sync\|allow-folder\|disallow-folder>` | Bitwarden 解錠・施錠・再同期・MCP 許可フォルダを管理 |
+| `workspace <list\|create\|delete\|set-mcp-access>` | Workspace の一覧・作成・削除・MCP 操作許可を管理 |
 | `--state <path>` | 状態保存 JSON のパスを指定（環境変数 `STARSTREAM_STATE_PATH`） |
+| `--mcp-listen <HOST:PORT\|off>` | ローカル MCP HTTP サーバーの待ち受けアドレスを指定（既定 `127.0.0.1:45921`） |
 | `--smoke-background` | ウィンドウを透明にして背面に置く（`STARSTREAM_SMOKE_BACKGROUND=1` と同じ） |
-| `--smoke-verify <DIR>` | バックグラウンドで検証し、画像と計測結果を保存 |
-| `--smoke-capture-window-png <PATH>` | バックグラウンドで起動時のウィンドウを撮影 |
+| `--smoke-verify <DIR>` | バックグラウンドで検証し、画像と計測結果を保存（macOS） |
+| `--smoke-capture-window-png <PATH>` | バックグラウンドで起動時のウィンドウを撮影（macOS） |
 | `--print-info-plist` | `Starstream.app` 用の `Info.plist` XML を標準出力へ出力 |
 | `-V`, `--version` | バージョンを表示 |
 | `-h`, `--help` | 使い方を表示 |

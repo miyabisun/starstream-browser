@@ -9,6 +9,8 @@ pub mod autofill;
 pub mod controller;
 pub mod download;
 pub mod favicon;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mcp;
@@ -72,56 +74,102 @@ where
             0
         }
         CliAction::McpStdio { url } => mcp::run_stdio_bridge(&url),
+        CliAction::Admin {
+            state_path,
+            command,
+        } => run_admin_action(&state_path, command),
         CliAction::SmokeVerify {
             out_dir,
             state_path,
-        } => {
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(err) = macos::smoke::run_smoke_verify(&out_dir, state_path) {
-                    eprintln!("smoke-verify failed: {err}");
-                    return 1;
-                }
-                println!("smoke-verify succeeded: {}", out_dir.display());
-                0
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (out_dir, state_path);
-                eprintln!("smoke-verify requires macOS AppKit and WKWebView");
-                1
-            }
-        }
+        } => run_smoke_verify_action(&out_dir, state_path),
         CliAction::RunApp {
             state_path,
             background,
             smoke_capture_png,
             mcp_listen,
-        } => {
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(err) = macos::run_native_app(
-                    state_path,
-                    smoke_capture_png.as_deref(),
-                    background
-                        || std::env::var("STARSTREAM_SMOKE_BACKGROUND").as_deref() == Ok("1"),
-                    mcp_listen.as_deref(),
-                ) {
-                    eprintln!("starstream-browser error: {err}");
-                    return 1;
-                }
-                0
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (state_path, smoke_capture_png, background, mcp_listen);
-                println!(
-                    "starstream-browser {} (native GUI shell requires macOS 14+)",
-                    version()
-                );
-                0
-            }
+        } => run_app_action(
+            &state_path,
+            background,
+            smoke_capture_png.as_deref(),
+            mcp_listen.as_deref(),
+        ),
+    }
+}
+
+fn run_admin_action(
+    state_path: &std::path::Path,
+    command: crate::ui_state::AdminCliCommand,
+) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(err) = linux::run_admin_cli(state_path, command) {
+            eprintln!("error: {err}");
+            return 1;
         }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state_path, command);
+        eprintln!("admin CLI commands are currently supported on Linux headless daemons");
+        1
+    }
+}
+
+fn run_smoke_verify_action(out_dir: &std::path::Path, state_path: Option<PathBuf>) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = macos::smoke::run_smoke_verify(out_dir, state_path) {
+            eprintln!("smoke-verify failed: {err}");
+            return 1;
+        }
+        println!("smoke-verify succeeded: {}", out_dir.display());
+        0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (out_dir, state_path);
+        eprintln!("smoke-verify requires macOS AppKit and WKWebView");
+        1
+    }
+}
+
+fn run_app_action(
+    state_path: &std::path::Path,
+    background: bool,
+    smoke_capture_png: Option<&std::path::Path>,
+    mcp_listen: Option<&str>,
+) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = macos::run_native_app(
+            state_path.to_path_buf(),
+            smoke_capture_png,
+            background || std::env::var("STARSTREAM_SMOKE_BACKGROUND").as_deref() == Ok("1"),
+            mcp_listen,
+        ) {
+            eprintln!("starstream-browser error: {err}");
+            return 1;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (smoke_capture_png, background);
+        if let Err(err) = linux::run_headless_daemon(state_path, mcp_listen) {
+            eprintln!("starstream-browser error: {err}");
+            return 1;
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (state_path, smoke_capture_png, background, mcp_listen);
+        println!(
+            "starstream-browser {} (native shell requires macOS 14+ or Linux WebKit2GTK)",
+            version()
+        );
+        0
     }
 }
 

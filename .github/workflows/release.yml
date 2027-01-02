@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-macos:
     runs-on: macos-15-intel
     env:
       APP_ARCHIVE: Starstream-universal-apple-darwin.app.zip
@@ -85,8 +85,7 @@ jobs:
           shasum -a 256 "$APP_ARCHIVE" > "$APP_ARCHIVE.sha256"
           shasum -a 256 "$CORE_ASSET" > "$CORE_ASSET.sha256"
           shasum -a 256 "$BIN_ASSET" > "$BIN_ASSET.sha256"
-      - name: Upload workflow_dispatch artifact
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: starstream-browser-universal-apple-darwin
@@ -98,18 +97,84 @@ jobs:
             dist/${{ env.BIN_ASSET }}
             dist/${{ env.BIN_ASSET }}.sha256
           retention-days: 7
-      - name: Publish GitHub release
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    env:
+      LINUX_ARCHIVE: starstream-browser-x86_64-unknown-linux-gnu.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify release tag
         if: github.event_name == 'push'
+        run: |
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::タグ $GITHUB_REF_NAME と Cargo.toml のバージョン $version が一致しません"
+            exit 1
+          fi
+      - name: Install WebKit2GTK and GTK3 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+      - name: Install Rust
+        run: |
+          toolchain=$(awk -F '"' '/^channel = / {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package Linux headless binary
+        run: |
+          cargo build --release --locked --bin starstream-browser
+          ./target/release/starstream-browser --version
+          rm -rf dist staging
+          mkdir -p dist staging
+          install -m 755 target/release/starstream-browser staging/starstream-browser
+          install -m 644 LICENSE staging/LICENSE
+          tar -C staging -czf "dist/$LINUX_ARCHIVE" starstream-browser LICENSE
+          cd dist
+          sha256sum "$LINUX_ARCHIVE" > "$LINUX_ARCHIVE.sha256"
+          sha256sum -c "$LINUX_ARCHIVE.sha256"
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: starstream-browser-x86_64-unknown-linux-gnu
+          path: |
+            dist/${{ env.LINUX_ARCHIVE }}
+            dist/${{ env.LINUX_ARCHIVE }}.sha256
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    env:
+      APP_ARCHIVE: Starstream-universal-apple-darwin.app.zip
+      CORE_ASSET: starstream-core-universal-apple-darwin.dylib
+      BIN_ASSET: starstream-browser-universal-apple-darwin
+      LINUX_ARCHIVE: starstream-browser-x86_64-unknown-linux-gnu.tar.gz
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: starstream-browser-universal-apple-darwin
+          path: release-assets
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: starstream-browser-x86_64-unknown-linux-gnu
+          path: release-assets
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
-            "dist/$APP_ARCHIVE" \
-            "dist/$APP_ARCHIVE.sha256" \
-            "dist/$CORE_ASSET" \
-            "dist/$CORE_ASSET.sha256" \
-            "dist/$BIN_ASSET" \
-            "dist/$BIN_ASSET.sha256" \
+            "release-assets/$APP_ARCHIVE" \
+            "release-assets/$APP_ARCHIVE.sha256" \
+            "release-assets/$CORE_ASSET" \
+            "release-assets/$CORE_ASSET.sha256" \
+            "release-assets/$BIN_ASSET" \
+            "release-assets/$BIN_ASSET.sha256" \
+            "release-assets/$LINUX_ARCHIVE" \
+            "release-assets/$LINUX_ARCHIVE.sha256" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             --verify-tag

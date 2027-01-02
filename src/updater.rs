@@ -24,6 +24,18 @@ pub const BASE: &str = env!("CARGO_PKG_REPOSITORY");
 pub const APP_ASSET: &str = "Starstream-universal-apple-darwin.app.zip";
 pub const CORE_ASSET: &str = "starstream-core-universal-apple-darwin.dylib";
 pub const BIN_ASSET: &str = "starstream-browser-universal-apple-darwin";
+pub const LINUX_ARCHIVE_ASSET: &str = "starstream-browser-x86_64-unknown-linux-gnu.tar.gz";
+
+/// Returns the expected GitHub Release asset name for a given target OS and install layout.
+pub const fn release_asset_for_os(target_os: &str, is_app_bundle: bool) -> &'static str {
+    if matches!(target_os.as_bytes(), b"linux") {
+        LINUX_ARCHIVE_ASSET
+    } else if is_app_bundle {
+        CORE_ASSET
+    } else {
+        BIN_ASSET
+    }
+}
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1040,6 +1052,25 @@ mod tests {
             ensure_runtime_dir(&link_rt),
             Err(UpdaterError::InvalidBundle),
             "symlink runtime dir rejected"
+        );
+    }
+
+    #[test]
+    fn resolves_linux_and_macos_release_assets() {
+        assert_eq!(
+            release_asset_for_os("linux", false),
+            LINUX_ARCHIVE_ASSET,
+            "Linux resolves to tar.gz release archive"
+        );
+        assert_eq!(
+            release_asset_for_os("macos", true),
+            CORE_ASSET,
+            "macOS app bundle resolves to universal core dylib"
+        );
+        assert_eq!(
+            release_asset_for_os("macos", false),
+            BIN_ASSET,
+            "macOS standalone binary resolves to universal binary"
         );
     }
 }
